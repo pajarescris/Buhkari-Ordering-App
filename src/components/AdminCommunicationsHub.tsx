@@ -1,0 +1,1749 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bell,
+  BellRing,
+  Calendar,
+  Check,
+  CheckCheck,
+  Edit3,
+  History,
+  Image as ImageIcon,
+  Megaphone,
+  MessageSquare,
+  RefreshCw,
+  Search,
+  Send,
+  Sparkles,
+  Trash2,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
+import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
+import { apiRequest } from '../lib/api';
+import {
+  BRAND_LOGO_URL,
+  formatDateTime,
+  getTimestampMs,
+  IMAGE_PRESETS,
+} from '../lib/catalog';
+import { db, formatUserFriendlyError, handleFirestoreError, OperationType } from '../lib/firebase';
+import { registerDeviceForPush } from '../lib/fcm';
+import {
+  deletePromotion,
+  deleteStoreAnnouncement,
+  dispatchPromotionCampaign,
+  getMessagesCollectionRef,
+  isSafeImageUrl,
+  loadSharedAdminCustomerDirectory,
+  markConversationReadByAdmin,
+  savePromotion,
+  sendAdminReplyOrAnnouncement,
+  sendCustomerAnnouncement,
+  togglePromotionActive,
+  updateConversationStatus,
+} from '../lib/messaging';
+import {
+  FIELD_LIMITS,
+  type AdminCustomerRecord,
+  type Conversation,
+  type CustomerMessage,
+  type MessageCategory,
+  type Promotion,
+  type PromotionTargetAudience,
+  type PushDispatchLog,
+  type StoreAnnouncement,
+} from '../types';
+
+export type AdminCommsMode = 'messages' | 'promotions' | 'notifications';
+
+interface AdminCommunicationsHubProps {
+  mode: AdminCommsMode;
+  adminUid: string;
+  conversations: Conversation[];
+  promotions: Promotion[];
+  onNotify: (text: string, tone?: 'success' | 'error') => void;
+}
+
+const EXAMPLE_PROMO_TEMPLATES = [
+  {
+    label: 'Special Offer',
+    title: 'BUHKARI HOUSE SPECIAL OFFER!',
+    description:
+      'Craving delicious Biryani, Bukhari, or Kabsa? Order today and enjoy our latest special offers!',
+  },
+  {
+    label: 'New Menu Alert',
+    title: 'NEW MENU ALERT!',
+    description:
+      'Discover our delicious new Arabian rice specialties. Order now through BUHKARI HOUSE!',
+  },
+  {
+    label: 'Thank You Message',
+    title: 'THANK YOU FOR ORDERING!',
+    description:
+      'Thank you for choosing BUHKARI HOUSE. We appreciate your support and look forward to serving you again!',
+  },
+];
+
+function getTodayIso(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function getDefaultExpiryIso(): string {
+  const d = new Date();
+  d.setDate(d.getDate() + 14);
+  return d.toISOString().slice(0, 10);
+}
+
+export function AdminCommunicationsHub({
+  mode,
+  adminUid,
+  conversations,
+  promotions,
+  onNotify,
+}: AdminCommunicationsHubProps) {
+  const [customers, setCustomers] = useState<AdminCustomerRecord[]>([]);
+  const [loadingCustomers, setLoadingCustomers] = useState(false);
+
+  const [historyLogs, setHistoryLogs] = useState<PushDispatchLog[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+
+  // Messaging state
+  const [convFilter, setConvFilter] = useState<'all' | 'unread' | 'open' | 'resolved'>('all');
+  const [convSearch, setConvSearch] = useState('');
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
+  const [threadMessages, setThreadMessages] = useState<CustomerMessage[]>([]);
+  const [loadingThread, setLoadingThread] = useState(false);
+  const [replyDraft, setReplyDraft] = useState('');
+  const [replyCategory, setReplyCategory] = useState<MessageCategory>('general');
+  const [sendingReply, setSendingReply] = useState(false);
+  const [showNewChatPicker, setShowNewChatPicker] = useState(false);
+  const [newChatSearch, setNewChatSearch] = useState('');
+  const threadBottomRef = useRef<HTMLDivElement | null>(null);
+
+  // Promotion form state
+  const [editingPromo, setEditingPromo] = useState<Promotion | null>(null);
+  const [promoForm, setPromoForm] = useState({
+    title: '',
+    description: '',
+    imageUrl: '',
+    startDate: getTodayIso(),
+    expirationDate: getDefaultExpiryIso(),
+    scheduledAt: '',
+    targetAudience: 'all' as PromotionTargetAudience,
+    targetCustomerIds: [] as string[],
+    isActive: true,
+  });
+  const [promoCustomerSearch, setPromoCustomerSearch] = useState('');
+  const [sendPromoOnSave, setSendPromoOnSave] = useState(true);
+  const [uploadingBanner, setUploadingBanner] = useState(false);
+  const [savingPromo, setSavingPromo] = useState(false);
+  const [busyPromoId, setBusyPromoId] = useState<string | null>(null);
+
+  // General Announcement state (Notifications tab)
+  const [announcementForm, setAnnouncementForm] = useState({
+    title: '',
+    message: '',
+    targetAudience: 'all' as PromotionTargetAudience,
+    targetCustomerIds: [] as string[],
+  });
+  const [sendingAnnouncement, setSendingAnnouncement] = useState(false);
+  const [announcements, setAnnouncements] = useState<StoreAnnouncement[]>([]);
+  const [busyAnnouncementId, setBusyAnnouncementId] = useState<string | null>(null);
+  const [enablingAdminPush, setEnablingAdminPush] = useState(false);
+
+  const loadCustomers = useCallback(async (): Promise<AdminCustomerRecord[]> => {
+    setLoadingCustomers(true);
+    try {
+      let sqlList: AdminCustomerRecord[] = [];
+      try {
+        const res = await apiRequest<AdminCustomerRecord[]>('/api/admin/customers', {
+          requireAuth: true,
+        });
+        if (Array.isArray(res)) sqlList = res;
+      } catch (sqlErr) {
+        console.warn('Cloud SQL customer directory fallback note:', sqlErr);
+      }
+
+      const merged = await loadSharedAdminCustomerDirectory(sqlList);
+      setCustomers(merged);
+      return merged;
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+      return [];
+    } finally {
+      setLoadingCustomers(false);
+    }
+  }, [onNotify]);
+
+  const loadHistory = useCallback(async () => {
+    setLoadingHistory(true);
+    try {
+      const list = await apiRequest<PushDispatchLog[]>('/api/admin/notification-history', {
+        requireAuth: true,
+      });
+      if (Array.isArray(list)) setHistoryLogs(list);
+    } catch (err) {
+      console.warn('Notification history load note:', err);
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCustomers();
+  }, [loadCustomers]);
+
+  useEffect(() => {
+    if (mode !== 'notifications') return;
+    void loadHistory();
+
+    const unsub = onSnapshot(
+      query(collection(db, 'ANNOUNCEMENTS'), limit(50)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as StoreAnnouncement)
+          .sort(
+            (a, b) =>
+              (getTimestampMs(b.createdAt) || Date.now()) -
+              (getTimestampMs(a.createdAt) || Date.now())
+          );
+        setAnnouncements(list);
+      },
+      (err) => {
+        console.warn('Admin announcements listener note:', err);
+      }
+    );
+    return () => unsub();
+  }, [mode, loadHistory]);
+
+  // Customer map for quick preference/profile lookup
+  const customerMap = useMemo(
+    () => new Map(customers.map((c) => [c.uid, c])),
+    [customers]
+  );
+
+  // Conversations sorted with unread conversations prominently first
+  const filteredConversations = useMemo(() => {
+    const q = convSearch.trim().toLowerCase();
+    return [...conversations]
+      .filter((c) => {
+        if (convFilter === 'unread' && c.unreadAdminCount <= 0) return false;
+        if (convFilter === 'open' && c.conversationStatus !== 'open') return false;
+        if (convFilter === 'resolved' && c.conversationStatus !== 'resolved') return false;
+        if (q) {
+          return (
+            c.customerName.toLowerCase().includes(q) ||
+            c.customerMobile.toLowerCase().includes(q) ||
+            c.customerEmail.toLowerCase().includes(q)
+          );
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (a.unreadAdminCount > 0 && b.unreadAdminCount === 0) return -1;
+        if (a.unreadAdminCount === 0 && b.unreadAdminCount > 0) return 1;
+        return getTimestampMs(b.lastMessageTimestamp) - getTimestampMs(a.lastMessageTimestamp);
+      });
+  }, [conversations, convFilter, convSearch]);
+
+  const selectedConversation = useMemo(
+    () => conversations.find((c) => c.customerId === selectedCustomerId) || null,
+    [conversations, selectedCustomerId]
+  );
+
+  const selectedCustomerRecord = useMemo(
+    () => (selectedCustomerId ? customerMap.get(selectedCustomerId) || null : null),
+    [customerMap, selectedCustomerId]
+  );
+
+  // Subscribe to selected customer's real-time message thread
+  useEffect(() => {
+    if (mode !== 'messages' || !selectedCustomerId) {
+      setThreadMessages([]);
+      return;
+    }
+
+    setLoadingThread(true);
+    const q = query(
+      getMessagesCollectionRef(),
+      where('customerId', '==', selectedCustomerId),
+      limit(150)
+    );
+
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as CustomerMessage)
+          .sort((a, b) => getTimestampMs(a.timestamp) - getTimestampMs(b.timestamp));
+        setThreadMessages(list);
+        setLoadingThread(false);
+      },
+      (err) => {
+        setLoadingThread(false);
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'CUSTOMER_MESSAGES');
+        } catch (wrapped) {
+          onNotify(formatUserFriendlyError(wrapped), 'error');
+        }
+      }
+    );
+
+    return () => unsub();
+  }, [mode, selectedCustomerId, onNotify]);
+
+  // Auto-scroll admin chat thread
+  useEffect(() => {
+    threadBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [threadMessages.length]);
+
+  // Auto-mark customer's messages read when Admin opens the thread
+  useEffect(() => {
+    if (mode !== 'messages' || !selectedCustomerId) return;
+    const hasUnreadCustomerMsgs = threadMessages.some(
+      (m) => m.senderRole === 'customer' && m.readStatus === 'unread'
+    );
+    const hasUnreadCounter = Boolean(
+      selectedConversation && selectedConversation.unreadAdminCount > 0
+    );
+    if (!hasUnreadCustomerMsgs && !hasUnreadCounter) return;
+
+    void markConversationReadByAdmin(
+      selectedCustomerId,
+      threadMessages,
+      hasUnreadCounter
+    ).catch((err) => {
+      console.warn('Admin read receipt sync note:', err);
+    });
+  }, [mode, selectedCustomerId, threadMessages, selectedConversation]);
+
+  const handleSendAdminReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCustomerId || !replyDraft.trim() || sendingReply) return;
+
+    const targetName =
+      selectedConversation?.customerName || selectedCustomerRecord?.displayName || 'Customer';
+    const targetMobile =
+      selectedConversation?.customerMobile || selectedCustomerRecord?.mobileNumber || '';
+    const targetEmail =
+      selectedConversation?.customerEmail ||
+      selectedCustomerRecord?.email ||
+      'customer@buhkarihouse.app';
+
+    setSendingReply(true);
+    try {
+      await sendAdminReplyOrAnnouncement({
+        adminUid,
+        customerId: selectedCustomerId,
+        customerName: targetName,
+        customerMobile: targetMobile,
+        customerEmail: targetEmail,
+        messageText: replyDraft,
+        messageCategory: replyCategory,
+        existingConversation: selectedConversation,
+        customerAllowsMessageNotifications:
+          selectedCustomerRecord?.preferences.messageNotifications !== false,
+      });
+      setReplyDraft('');
+      setReplyCategory('general');
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setSendingReply(false);
+    }
+  };
+
+  // Promotion Banner File Upload
+  const handleBannerFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 3 * 1024 * 1024) {
+      onNotify('Banner image must be 3 MB or smaller (JPG, PNG, or WebP).', 'error');
+      return;
+    }
+
+    setUploadingBanner(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read image file.'));
+        reader.readAsDataURL(file);
+      });
+
+      const res = await apiRequest<{ imageUrl: string }>('/api/admin/promotions/upload-banner', {
+        method: 'POST',
+        requireAuth: true,
+        body: { dataUrl },
+      });
+
+      setPromoForm((f) => ({ ...f, imageUrl: res.imageUrl }));
+      onNotify('Promotional banner uploaded successfully.');
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setUploadingBanner(false);
+      e.target.value = '';
+    }
+  };
+
+  const resetPromoForm = () => {
+    setEditingPromo(null);
+    setSendPromoOnSave(true);
+    setPromoForm({
+      title: '',
+      description: '',
+      imageUrl: '',
+      startDate: getTodayIso(),
+      expirationDate: getDefaultExpiryIso(),
+      scheduledAt: '',
+      targetAudience: 'all',
+      targetCustomerIds: [],
+      isActive: true,
+    });
+  };
+
+  const handleSavePromotion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingPromo) return;
+    setSavingPromo(true);
+    try {
+      const savedPromotionId = await savePromotion({
+        promotionId: editingPromo?.promotionId,
+        ...promoForm,
+        sentCount: editingPromo?.sentCount ?? 0,
+        lastSentAtMs: editingPromo?.lastSentAtMs ?? 0,
+      });
+
+      const shouldNotifyNow = sendPromoOnSave && promoForm.isActive;
+      if (shouldNotifyNow) {
+        const latestCustomers = await loadCustomers();
+        const promoPayload: Promotion = {
+          promotionId: savedPromotionId,
+          title: promoForm.title.trim(),
+          description: promoForm.description.trim(),
+          imageUrl: promoForm.imageUrl.trim(),
+          startDate: promoForm.startDate,
+          expirationDate: promoForm.expirationDate,
+          scheduledAt: promoForm.scheduledAt,
+          targetAudience: promoForm.targetAudience,
+          targetCustomerIds: promoForm.targetCustomerIds,
+          isActive: promoForm.isActive,
+          sentCount: editingPromo?.sentCount ?? 0,
+          lastSentAtMs: editingPromo?.lastSentAtMs ?? 0,
+          createdAt: editingPromo?.createdAt ?? null,
+          updatedAt: null,
+        };
+        const result = await dispatchPromotionCampaign({
+          promotion: promoPayload,
+          eligibleCustomers: latestCustomers.filter((c) => !c.isAdmin),
+          adminPreviewUid: adminUid,
+        });
+        onNotify(
+          `Saved & sent "${promoForm.title}" to ${result.inboxDeliveredCount} customer inbox(es) (${result.pushSentCount} push delivered, ${result.skippedOptOutCount} opted out).`
+        );
+      } else {
+        onNotify(
+          editingPromo
+            ? `Updated promotion "${promoForm.title}".`
+            : `Saved promotion "${promoForm.title}". Click "Send Notification Now" when ready.`
+        );
+      }
+      resetPromoForm();
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setSavingPromo(false);
+    }
+  };
+
+  const handleDispatchPromotion = async (promo: Promotion) => {
+    if (busyPromoId) return;
+    setBusyPromoId(promo.promotionId);
+    try {
+      const latestCustomers = await loadCustomers();
+      const result = await dispatchPromotionCampaign({
+        promotion: promo,
+        eligibleCustomers: latestCustomers.filter((c) => !c.isAdmin),
+        adminPreviewUid: adminUid,
+      });
+      onNotify(
+        `Sent "${promo.title}" to ${result.inboxDeliveredCount} customer inbox(es) (${result.pushSentCount} push delivered, ${result.skippedOptOutCount} opted out).`
+      );
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyPromoId(null);
+    }
+  };
+
+  const handleTogglePromo = async (promo: Promotion) => {
+    if (busyPromoId) return;
+    setBusyPromoId(promo.promotionId);
+    try {
+      await togglePromotionActive(promo.promotionId, !promo.isActive);
+      onNotify(
+        `"${promo.title}" ${!promo.isActive ? 'activated' : 'deactivated'}.`
+      );
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyPromoId(null);
+    }
+  };
+
+  const handleDeletePromo = async (promo: Promotion) => {
+    if (busyPromoId) return;
+    setBusyPromoId(promo.promotionId);
+    try {
+      await deletePromotion(promo.promotionId);
+      if (editingPromo?.promotionId === promo.promotionId) {
+        resetPromoForm();
+      }
+      onNotify(`Deleted promotion "${promo.title}".`);
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyPromoId(null);
+    }
+  };
+
+  const handleSendAnnouncement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (sendingAnnouncement) return;
+    setSendingAnnouncement(true);
+    try {
+      const latestCustomers = await loadCustomers();
+      const result = await sendCustomerAnnouncement({
+        ...announcementForm,
+        customers: latestCustomers.filter((c) => !c.isAdmin),
+        adminPreviewUid: adminUid,
+      });
+      onNotify(
+        `Announcement published and delivered to ${result.inboxDeliveredCount} customer inbox(es) (${result.pushSentCount} push delivered, ${result.skippedOptOutCount} opted out).`
+      );
+      setAnnouncementForm({
+        title: '',
+        message: '',
+        targetAudience: 'all',
+        targetCustomerIds: [],
+      });
+      void loadHistory();
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setSendingAnnouncement(false);
+    }
+  };
+
+  const handleDeleteAnnouncement = async (ann: StoreAnnouncement) => {
+    if (busyAnnouncementId) return;
+    setBusyAnnouncementId(ann.announcementId);
+    try {
+      await deleteStoreAnnouncement(ann.announcementId);
+      onNotify(`Removed announcement "${ann.title}".`);
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyAnnouncementId(null);
+    }
+  };
+
+  const handleEnableAdminDevicePush = async () => {
+    if (enablingAdminPush) return;
+    setEnablingAdminPush(true);
+    try {
+      const res = await registerDeviceForPush('admin');
+      onNotify(res.message, res.status === 'enabled' ? 'success' : 'error');
+    } finally {
+      setEnablingAdminPush(false);
+    }
+  };
+
+  const nonAdminCustomers = useMemo(
+    () => customers.filter((c) => !c.isAdmin),
+    [customers]
+  );
+
+  const unreadConvCount = useMemo(
+    () => conversations.filter((c) => c.unreadAdminCount > 0).length,
+    [conversations]
+  );
+
+  const toggleTargetCustomer = (
+    uid: string,
+    currentList: string[],
+    setter: (next: string[]) => void
+  ) => {
+    if (currentList.includes(uid)) {
+      setter(currentList.filter((id) => id !== uid));
+    } else if (currentList.length < FIELD_LIMITS.maxTargetCustomers) {
+      setter([...currentList, uid]);
+    }
+  };
+
+  // ================= MODE 1: ADMIN MESSAGING DASHBOARD =================
+  if (mode === 'messages') {
+    const filteredNewChatCustomers = nonAdminCustomers.filter((c) => {
+      const q = newChatSearch.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        c.displayName.toLowerCase().includes(q) ||
+        c.mobileNumber.toLowerCase().includes(q) ||
+        c.email.toLowerCase().includes(q)
+      );
+    });
+
+    return (
+      <div className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h1 className="font-display text-2xl font-bold text-zinc-900">
+              Customer Messaging Center
+            </h1>
+            <p className="text-xs sm:text-sm text-zinc-500 mt-0.5">
+              Reply to customer inquiries in real time, review unread threads, and send individual announcements.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowNewChatPicker((v) => !v)}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <MessageSquare className="w-4 h-4" />
+              <span>Message Customer</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Optional Customer Directory Picker to initiate direct message / announcement */}
+        {showNewChatPicker && (
+          <div className="bg-white border border-zinc-200 rounded-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-sm font-bold text-zinc-900">
+                Select a Customer to Message or Send Individual Announcement
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowNewChatPicker(false)}
+                className="p-1.5 text-zinc-500 hover:bg-zinc-100 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <input
+              type="search"
+              value={newChatSearch}
+              onChange={(e) => setNewChatSearch(e.target.value)}
+              placeholder="Search customer by name, mobile number, or email..."
+              className="w-full min-h-[40px] px-3.5 py-2 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+            />
+            <div className="max-h-48 overflow-y-auto divide-y divide-zinc-100">
+              {loadingCustomers ? (
+                <p className="text-xs text-zinc-500 py-3">Loading customer directory...</p>
+              ) : filteredNewChatCustomers.length === 0 ? (
+                <p className="text-xs text-zinc-500 py-3">
+                  No registered customers match your search yet.
+                </p>
+              ) : (
+                filteredNewChatCustomers.map((c) => (
+                  <button
+                    key={c.uid}
+                    type="button"
+                    onClick={() => {
+                      setSelectedCustomerId(c.uid);
+                      setShowNewChatPicker(false);
+                    }}
+                    className="w-full text-left py-2.5 px-2 hover:bg-zinc-50 rounded-lg flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-zinc-900 truncate">
+                        {c.displayName}
+                      </p>
+                      <p className="text-xs text-zinc-500 truncate">
+                        {c.mobileNumber || 'No mobile'} · {c.email}
+                      </p>
+                    </div>
+                    <span className="text-xs font-semibold text-[#991B1B] shrink-0">Open Chat</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Split-Pane Messaging Workspace */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+          {/* Left Pane: Conversations List */}
+          <div className="lg:col-span-4 bg-white border border-zinc-200 rounded-2xl overflow-hidden flex flex-col max-h-[680px]">
+            <div className="p-3.5 border-b border-zinc-200 space-y-2.5">
+              <div className="relative">
+                <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={convSearch}
+                  onChange={(e) => setConvSearch(e.target.value)}
+                  placeholder="Search name or mobile..."
+                  className="w-full min-h-[40px] pl-9 pr-3 py-2 rounded-xl bg-zinc-50 border border-zinc-200 text-xs sm:text-sm focus:outline-none focus:bg-white focus:border-[#991B1B]"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 overflow-x-auto">
+                {(
+                  [
+                    ['all', `All (${conversations.length})`],
+                    ['unread', `Unread (${unreadConvCount})`],
+                    ['open', 'Open'],
+                    ['resolved', 'Resolved'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setConvFilter(key)}
+                    className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                      convFilter === key
+                        ? key === 'unread'
+                          ? 'bg-[#991B1B] text-white'
+                          : 'bg-[#141416] text-white'
+                        : 'bg-zinc-100 text-zinc-700 hover:bg-zinc-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-zinc-100">
+              {filteredConversations.length === 0 ? (
+                <div className="p-8 text-center space-y-2">
+                  <MessageSquare className="w-8 h-8 text-zinc-300 mx-auto" />
+                  <p className="text-sm font-semibold text-zinc-700">No conversations found</p>
+                  <p className="text-xs text-zinc-500">
+                    Customer messages will appear here immediately in real time.
+                  </p>
+                </div>
+              ) : (
+                filteredConversations.map((conv) => {
+                  const isSelected = conv.customerId === selectedCustomerId;
+                  const isUnread = conv.unreadAdminCount > 0;
+                  return (
+                    <button
+                      key={conv.conversationId}
+                      type="button"
+                      onClick={() => setSelectedCustomerId(conv.customerId)}
+                      className={`w-full text-left p-3.5 transition-colors flex items-start justify-between gap-2.5 ${
+                        isSelected
+                          ? 'bg-red-50/70 border-l-4 border-[#991B1B]'
+                          : isUnread
+                          ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                          : 'hover:bg-zinc-50'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-2">
+                          <p
+                            className={`text-sm truncate ${
+                              isUnread ? 'font-bold text-zinc-950' : 'font-semibold text-zinc-800'
+                            }`}
+                          >
+                            {conv.customerName}
+                          </p>
+                          {conv.conversationStatus === 'resolved' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-500 font-medium">
+                              Resolved
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-zinc-500 font-mono-num truncate">
+                          {conv.customerMobile || conv.customerEmail}
+                        </p>
+                        <p
+                          className={`text-xs truncate ${
+                            isUnread ? 'text-zinc-900 font-medium' : 'text-zinc-500'
+                          }`}
+                        >
+                          {conv.lastSenderRole === 'admin' ? 'You: ' : ''}
+                          {conv.lastMessage}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-col items-end gap-1.5 shrink-0">
+                        <span className="text-[10px] text-zinc-400 whitespace-nowrap">
+                          {formatDateTime(conv.lastMessageTimestamp)}
+                        </span>
+                        {isUnread && (
+                          <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                            {conv.unreadAdminCount}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Right Pane: Individual Conversation Thread */}
+          <div className="lg:col-span-8 bg-white border border-zinc-200 rounded-2xl overflow-hidden flex flex-col h-[560px] lg:h-[680px]">
+            {!selectedCustomerId ? (
+              <div className="flex-1 flex flex-col items-center justify-center text-center p-8 space-y-3">
+                <MessageSquare className="w-10 h-10 text-zinc-300" />
+                <div className="space-y-1 max-w-sm">
+                  <p className="font-display text-lg font-bold text-zinc-900">
+                    Select a customer conversation
+                  </p>
+                  <p className="text-xs text-zinc-500">
+                    Open any conversation on the left to read full history, reply in real time, or click "Message Customer" to start a new thread.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* Thread Header */}
+                <div className="px-4 py-3.5 border-b border-zinc-200 bg-zinc-50 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                  <div className="min-w-0">
+                    <h2 className="text-sm sm:text-base font-bold text-zinc-900 truncate">
+                      {selectedConversation?.customerName ||
+                        selectedCustomerRecord?.displayName ||
+                        'Customer'}
+                    </h2>
+                    <p className="text-xs text-zinc-500 truncate">
+                      {selectedConversation?.customerMobile ||
+                        selectedCustomerRecord?.mobileNumber ||
+                        'No mobile on file'}{' '}
+                      ·{' '}
+                      {selectedConversation?.customerEmail || selectedCustomerRecord?.email || ''}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {selectedConversation && selectedConversation.unreadAdminCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void markConversationReadByAdmin(
+                            selectedCustomerId,
+                            threadMessages,
+                            true
+                          )
+                        }
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-100"
+                      >
+                        Mark Read
+                      </button>
+                    )}
+                    {selectedConversation && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void updateConversationStatus(
+                            selectedCustomerId,
+                            selectedConversation.conversationStatus === 'open'
+                              ? 'resolved'
+                              : 'open'
+                          )
+                            .then(() =>
+                              onNotify(
+                                selectedConversation.conversationStatus === 'open'
+                                  ? 'Conversation marked as resolved.'
+                                  : 'Conversation reopened.'
+                              )
+                            )
+                            .catch((err) => onNotify(formatUserFriendlyError(err), 'error'))
+                        }
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-100"
+                      >
+                        {selectedConversation.conversationStatus === 'open'
+                          ? 'Mark Resolved'
+                          : 'Reopen'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Messages History */}
+                <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#FAFAFA]">
+                  {loadingThread ? (
+                    <p className="text-xs text-zinc-500 text-center py-6">
+                      Loading conversation history...
+                    </p>
+                  ) : threadMessages.length === 0 ? (
+                    <p className="text-xs text-zinc-500 text-center py-8">
+                      No messages yet. Send a message or direct announcement below.
+                    </p>
+                  ) : (
+                    threadMessages.map((msg) => {
+                      const isAdminMsg = msg.senderRole === 'admin';
+                      return (
+                        <div
+                          key={msg.messageId}
+                          className={`flex items-end gap-2 ${
+                            isAdminMsg ? 'justify-end' : 'justify-start'
+                          }`}
+                        >
+                          {!isAdminMsg && (
+                            <div className="w-7 h-7 rounded-full bg-zinc-200 text-zinc-700 text-xs font-bold flex items-center justify-center shrink-0 mb-1">
+                              {(selectedConversation?.customerName || 'C').slice(0, 1).toUpperCase()}
+                            </div>
+                          )}
+                          <div
+                            className={`max-w-[80%] rounded-2xl px-4 py-2.5 space-y-1 shadow-xs ${
+                              isAdminMsg
+                                ? 'bg-[#141416] text-white rounded-br-sm'
+                                : 'bg-white text-zinc-900 border border-zinc-200 rounded-bl-sm'
+                            }`}
+                          >
+                            {msg.messageCategory === 'announcement' && (
+                              <div className="flex items-center gap-1 text-[10px] font-semibold text-amber-300">
+                                <Sparkles className="w-3 h-3" />
+                                <span>Individual Announcement</span>
+                              </div>
+                            )}
+                            <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+                              {msg.messageText}
+                            </p>
+                            <div
+                              className={`flex items-center justify-end gap-1.5 text-[10px] ${
+                                isAdminMsg ? 'text-zinc-400' : 'text-zinc-400'
+                              }`}
+                            >
+                              <span>
+                                {getTimestampMs(msg.timestamp)
+                                  ? formatDateTime(msg.timestamp)
+                                  : 'Sending...'}
+                              </span>
+                              {isAdminMsg && (
+                                <span className="inline-flex items-center gap-0.5">
+                                  {msg.readStatus === 'read' ? (
+                                    <>
+                                      <CheckCheck className="w-3.5 h-3.5 text-amber-400" />
+                                      <span>Read</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Check className="w-3.5 h-3.5" />
+                                      <span>Sent</span>
+                                    </>
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          {isAdminMsg && (
+                            <img
+                              src={BRAND_LOGO_URL}
+                              alt="Admin"
+                              className="w-7 h-7 rounded-full object-cover border border-amber-500/40 shrink-0 mb-1"
+                            />
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={threadBottomRef} />
+                </div>
+
+                {/* Admin Reply Composer */}
+                <form
+                  onSubmit={handleSendAdminReply}
+                  className="p-3.5 bg-white border-t border-zinc-200 space-y-2 shrink-0"
+                >
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setReplyCategory('general')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                        replyCategory !== 'announcement'
+                          ? 'bg-[#141416] text-white'
+                          : 'bg-zinc-100 text-zinc-600'
+                      }`}
+                    >
+                      Support Reply
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReplyCategory('announcement')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                        replyCategory === 'announcement'
+                          ? 'bg-amber-600 text-white'
+                          : 'bg-zinc-100 text-zinc-600'
+                      }`}
+                    >
+                      Direct Announcement
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      maxLength={FIELD_LIMITS.messageText}
+                      value={replyDraft}
+                      onChange={(e) => setReplyDraft(e.target.value)}
+                      placeholder={
+                        replyCategory === 'announcement'
+                          ? 'Send a personal announcement to this customer...'
+                          : 'Write a reply to customer...'
+                      }
+                      className="flex-1 min-h-[46px] px-4 py-2 rounded-xl bg-zinc-50 border border-zinc-200 text-sm focus:outline-none focus:bg-white focus:border-[#991B1B]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={sendingReply || !replyDraft.trim()}
+                      className="min-h-[46px] px-4 sm:px-5 rounded-xl bg-[#991B1B] text-white text-sm font-semibold hover:bg-[#7F1D1D] disabled:bg-zinc-200 disabled:text-zinc-500 flex items-center gap-1.5 shrink-0"
+                    >
+                      <Send className="w-4 h-4" />
+                      <span>{sendingReply ? 'Sending...' : 'Send'}</span>
+                    </button>
+                  </div>
+                </form>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ================= MODE 2: ADMIN PROMOTIONAL CAMPAIGNS =================
+  if (mode === 'promotions') {
+    const searchableCustomers = nonAdminCustomers.filter((c) => {
+      const q = promoCustomerSearch.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        c.displayName.toLowerCase().includes(q) ||
+        c.mobileNumber.toLowerCase().includes(q) ||
+        c.email.toLowerCase().includes(q)
+      );
+    });
+
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-zinc-900">
+            Promotional Campaigns
+          </h1>
+          <p className="text-xs sm:text-sm text-zinc-500 mt-0.5">
+            Create special offers, upload banners, schedule validity windows, and send notifications to all or selected customers.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left: Promotion Composer Form */}
+          <form
+            onSubmit={handleSavePromotion}
+            className="lg:col-span-5 bg-white border border-zinc-200 rounded-2xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-zinc-900">
+                {editingPromo ? 'Edit Promotion' : 'Compose Promotional Message'}
+              </h2>
+              {editingPromo && (
+                <button
+                  type="button"
+                  onClick={resetPromoForm}
+                  className="text-xs font-semibold text-zinc-500 hover:text-zinc-900"
+                >
+                  Cancel Edit
+                </button>
+              )}
+            </div>
+
+            {/* Optional Copy Templates (No invented prices or discounts) */}
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium text-zinc-500">Quick message starters:</p>
+              <div className="flex flex-wrap gap-1.5">
+                {EXAMPLE_PROMO_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.label}
+                    type="button"
+                    onClick={() =>
+                      setPromoForm((f) => ({
+                        ...f,
+                        title: tpl.title,
+                        description: tpl.description,
+                      }))
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-[11px] font-semibold text-zinc-800"
+                  >
+                    {tpl.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-zinc-700">Promotional Title *</span>
+              <input
+                required
+                minLength={2}
+                maxLength={FIELD_LIMITS.promotionTitle}
+                placeholder="e.g., BUHKARI HOUSE SPECIAL OFFER!"
+                value={promoForm.title}
+                onChange={(e) => setPromoForm((f) => ({ ...f, title: e.target.value }))}
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-zinc-700">Promotional Description *</span>
+              <textarea
+                required
+                rows={3}
+                minLength={4}
+                maxLength={FIELD_LIMITS.promotionDescription}
+                placeholder="Write your promotional message or new menu announcement..."
+                value={promoForm.description}
+                onChange={(e) => setPromoForm((f) => ({ ...f, description: e.target.value }))}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+              />
+            </label>
+
+            {/* Banner Image Upload + Dish Photo Presets */}
+            <div className="space-y-2">
+              <span className="text-xs font-medium text-zinc-700 block">
+                Promotional Banner Image (Optional)
+              </span>
+              <div className="flex items-center gap-2">
+                <label className="min-h-[42px] px-3.5 py-2 rounded-xl bg-zinc-100 hover:bg-zinc-200 text-xs font-semibold text-zinc-800 cursor-pointer inline-flex items-center gap-1.5">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{uploadingBanner ? 'Uploading...' : 'Upload Banner'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    disabled={uploadingBanner}
+                    onChange={handleBannerFileChange}
+                    className="hidden"
+                  />
+                </label>
+                {promoForm.imageUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setPromoForm((f) => ({ ...f, imageUrl: '' }))}
+                    className="text-xs text-zinc-500 hover:text-[#991B1B]"
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {IMAGE_PRESETS.slice(0, 4).map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() => setPromoForm((f) => ({ ...f, imageUrl: preset.url }))}
+                    className={`px-2 py-1 rounded-lg border text-[11px] font-medium ${
+                      promoForm.imageUrl === preset.url
+                        ? 'border-[#991B1B] bg-red-50 text-[#991B1B]'
+                        : 'border-zinc-200 text-zinc-600 hover:bg-zinc-50'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <input
+                type="text"
+                maxLength={FIELD_LIMITS.imageUrl}
+                placeholder="Or paste an https:// banner image URL"
+                value={promoForm.imageUrl}
+                onChange={(e) => setPromoForm((f) => ({ ...f, imageUrl: e.target.value }))}
+                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 text-xs focus:outline-none focus:border-[#991B1B]"
+              />
+
+              {promoForm.imageUrl && isSafeImageUrl(promoForm.imageUrl) && (
+                <div className="aspect-[16/9] rounded-xl overflow-hidden border border-zinc-200 bg-zinc-100">
+                  <img
+                    src={promoForm.imageUrl}
+                    alt="Banner preview"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Dates & Optional Schedule */}
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-zinc-700">Start Date *</span>
+                <input
+                  required
+                  type="date"
+                  value={promoForm.startDate}
+                  onChange={(e) => setPromoForm((f) => ({ ...f, startDate: e.target.value }))}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-zinc-200 text-xs focus:outline-none focus:border-[#991B1B]"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-zinc-700">Expiration Date *</span>
+                <input
+                  required
+                  type="date"
+                  value={promoForm.expirationDate}
+                  onChange={(e) => setPromoForm((f) => ({ ...f, expirationDate: e.target.value }))}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-zinc-200 text-xs focus:outline-none focus:border-[#991B1B]"
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-zinc-700">
+                Scheduled Send Date & Time (Optional)
+              </span>
+              <input
+                type="datetime-local"
+                value={promoForm.scheduledAt}
+                onChange={(e) => setPromoForm((f) => ({ ...f, scheduledAt: e.target.value }))}
+                className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-zinc-200 text-xs focus:outline-none focus:border-[#991B1B]"
+              />
+            </label>
+
+            {/* Target Audience */}
+            <div className="space-y-2">
+              <span className="text-xs font-medium text-zinc-700 block">Target Audience</span>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPromoForm((f) => ({ ...f, targetAudience: 'all', targetCustomerIds: [] }))
+                  }
+                  className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-semibold border ${
+                    promoForm.targetAudience === 'all'
+                      ? 'bg-[#141416] text-white border-[#141416]'
+                      : 'bg-white text-zinc-700 border-zinc-200'
+                  }`}
+                >
+                  All Customers ({nonAdminCustomers.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPromoForm((f) => ({ ...f, targetAudience: 'selected' }))}
+                  className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-semibold border ${
+                    promoForm.targetAudience === 'selected'
+                      ? 'bg-[#141416] text-white border-[#141416]'
+                      : 'bg-white text-zinc-700 border-zinc-200'
+                  }`}
+                >
+                  Selected ({promoForm.targetCustomerIds.length})
+                </button>
+              </div>
+
+              {promoForm.targetAudience === 'selected' && (
+                <div className="border border-zinc-200 rounded-xl p-3 space-y-2 bg-zinc-50">
+                  <input
+                    type="search"
+                    value={promoCustomerSearch}
+                    onChange={(e) => setPromoCustomerSearch(e.target.value)}
+                    placeholder="Filter customers by name or mobile..."
+                    className="w-full min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-zinc-200 text-xs focus:outline-none"
+                  />
+                  <div className="max-h-40 overflow-y-auto divide-y divide-zinc-200/70">
+                    {searchableCustomers.map((c) => {
+                      const checked = promoForm.targetCustomerIds.includes(c.uid);
+                      return (
+                        <label
+                          key={c.uid}
+                          className="py-2 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                toggleTargetCustomer(c.uid, promoForm.targetCustomerIds, (next) =>
+                                  setPromoForm((f) => ({ ...f, targetCustomerIds: next }))
+                                )
+                              }
+                              className="rounded border-zinc-300 text-[#991B1B]"
+                            />
+                            <div className="min-w-0">
+                              <p className="font-semibold text-zinc-900 truncate">
+                                {c.displayName}
+                              </p>
+                              <p className="text-[11px] text-zinc-500 truncate">
+                                {c.mobileNumber || c.email}
+                              </p>
+                            </div>
+                          </div>
+                          {!c.preferences.promotionalNotifications && (
+                            <span className="text-[10px] text-amber-700 font-medium shrink-0">
+                              Opted out
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <label className="flex items-center gap-2 text-xs font-medium text-zinc-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={promoForm.isActive}
+                  onChange={(e) => setPromoForm((f) => ({ ...f, isActive: e.target.checked }))}
+                  className="rounded border-zinc-300 text-[#991B1B]"
+                />
+                <span>Display as active promotion on customer homepage</span>
+              </label>
+
+              {promoForm.isActive && (
+                <label className="flex items-center gap-2 text-xs font-medium text-zinc-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sendPromoOnSave}
+                    onChange={(e) => setSendPromoOnSave(e.target.checked)}
+                    className="rounded border-zinc-300 text-[#991B1B]"
+                  />
+                  <span>Send to Customer Notifications immediately on save</span>
+                </label>
+              )}
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingPromo}
+              className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#7F1D1D] disabled:bg-zinc-300"
+            >
+              {savingPromo
+                ? 'Saving & Sending...'
+                : editingPromo
+                ? sendPromoOnSave && promoForm.isActive
+                  ? 'Update & Notify Customers'
+                  : 'Update Promotion'
+                : sendPromoOnSave && promoForm.isActive
+                ? 'Save & Send to Customers'
+                : 'Save Promotional Campaign'}
+            </button>
+          </form>
+
+          {/* Right: Configured Promotions List */}
+          <div className="lg:col-span-7 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-zinc-900">
+                Configured Promotions ({promotions.length})
+              </h2>
+              <span className="text-xs text-zinc-500">
+                Respects customer promotional opt-out preferences
+              </span>
+            </div>
+
+            {promotions.length === 0 ? (
+              <div className="bg-white border border-zinc-200 rounded-2xl p-10 text-center space-y-2">
+                <Sparkles className="w-9 h-9 text-zinc-300 mx-auto" />
+                <p className="font-display text-lg font-bold text-zinc-900">
+                  No promotional campaigns yet
+                </p>
+                <p className="text-xs text-zinc-500 max-w-sm mx-auto">
+                  Compose your first BUHKARI HOUSE offer or new menu alert on the left, then send it directly to customers.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {promotions.map((promo) => (
+                  <article
+                    key={promo.promotionId}
+                    className="bg-white border border-zinc-200 rounded-2xl overflow-hidden flex flex-col sm:flex-row"
+                  >
+                    {promo.imageUrl && isSafeImageUrl(promo.imageUrl) ? (
+                      <div className="sm:w-44 aspect-[16/9] sm:aspect-auto bg-zinc-100 shrink-0">
+                        <img
+                          src={promo.imageUrl}
+                          alt={promo.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                    ) : (
+                      <div className="sm:w-28 bg-zinc-50 flex items-center justify-center p-4 text-zinc-300 shrink-0">
+                        <ImageIcon className="w-7 h-7" />
+                      </div>
+                    )}
+
+                    <div className="p-4 flex-1 min-w-0 space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h3 className="text-sm font-bold text-zinc-900">{promo.title}</h3>
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                                promo.isActive
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-zinc-100 text-zinc-500'
+                              }`}
+                            >
+                              {promo.isActive ? 'Active' : 'Inactive'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-zinc-600 mt-1 leading-relaxed">
+                            {promo.description}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
+                        <span className="inline-flex items-center gap-1">
+                          <Calendar className="w-3.5 h-3.5" />
+                          {promo.startDate.slice(0, 10)} → {promo.expirationDate.slice(0, 10)}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <Users className="w-3.5 h-3.5" />
+                          {promo.targetAudience === 'all'
+                            ? 'All Customers'
+                            : `${promo.targetCustomerIds.length} Selected`}
+                        </span>
+                        {promo.scheduledAt && (
+                          <span className="text-amber-700 font-medium">
+                            Scheduled: {promo.scheduledAt.replace('T', ' ')}
+                          </span>
+                        )}
+                        <span className="font-mono-num">Sent: {promo.sentCount}</span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-100">
+                        <button
+                          type="button"
+                          disabled={busyPromoId === promo.promotionId}
+                          onClick={() => handleDispatchPromotion(promo)}
+                          className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] disabled:bg-zinc-300 flex items-center gap-1.5"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>
+                            {busyPromoId === promo.promotionId
+                              ? 'Sending...'
+                              : 'Send Notification Now'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPromo(promo);
+                            setSendPromoOnSave(false);
+                            setPromoForm({
+                              title: promo.title,
+                              description: promo.description,
+                              imageUrl: promo.imageUrl,
+                              startDate: promo.startDate.slice(0, 10),
+                              expirationDate: promo.expirationDate.slice(0, 10),
+                              scheduledAt: promo.scheduledAt || '',
+                              targetAudience: promo.targetAudience,
+                              targetCustomerIds: promo.targetCustomerIds || [],
+                              isActive: promo.isActive,
+                            });
+                          }}
+                          className="min-h-[38px] px-3 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 flex items-center gap-1"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={busyPromoId === promo.promotionId}
+                          onClick={() => handleTogglePromo(promo)}
+                          className="min-h-[38px] px-3 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                        >
+                          {promo.isActive ? 'Deactivate' : 'Activate'}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={busyPromoId === promo.promotionId}
+                          onClick={() => handleDeletePromo(promo)}
+                          aria-label="Delete promotion"
+                          className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-zinc-200 text-zinc-500 hover:text-[#991B1B] hover:border-red-200 flex items-center justify-center"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ================= MODE 3: NOTIFICATION MANAGEMENT & NOTIFICATION HISTORY =================
+  const promoOptInCount = nonAdminCustomers.filter(
+    (c) => c.preferences.promotionalNotifications
+  ).length;
+  const pushReadyDevices = customers.reduce((sum, c) => sum + (c.pushTokenCount || 0), 0);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-zinc-900">
+            Notification Management & History
+          </h1>
+          <p className="text-xs sm:text-sm text-zinc-500 mt-0.5">
+            Send store announcements, monitor push notification delivery history, and enable alerts on this admin device.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          disabled={enablingAdminPush}
+          onClick={handleEnableAdminDevicePush}
+          className="min-h-[42px] px-4 py-2 rounded-xl bg-[#141416] text-white text-xs font-semibold hover:bg-zinc-800 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+        >
+          <BellRing className="w-4 h-4 text-amber-300" />
+          <span>{enablingAdminPush ? 'Enabling...' : 'Enable Admin Push Alerts'}</span>
+        </button>
+      </div>
+
+      {/* Audience & Push Summary Metrics */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="bg-white border border-zinc-200 rounded-2xl p-4">
+          <p className="text-xs text-zinc-500">Registered Customers</p>
+          <p className="font-mono-num text-xl font-bold text-zinc-900 mt-1">
+            {nonAdminCustomers.length}
+          </p>
+        </div>
+        <div className="bg-white border border-zinc-200 rounded-2xl p-4">
+          <p className="text-xs text-zinc-500">Promotions Opt-In</p>
+          <p className="font-mono-num text-xl font-bold text-emerald-700 mt-1">
+            {promoOptInCount}
+          </p>
+        </div>
+        <div className="bg-white border border-zinc-200 rounded-2xl p-4">
+          <p className="text-xs text-zinc-500">Push-Registered Devices</p>
+          <p className="font-mono-num text-xl font-bold text-[#991B1B] mt-1">
+            {pushReadyDevices}
+          </p>
+        </div>
+        <div className="bg-white border border-zinc-200 rounded-2xl p-4">
+          <p className="text-xs text-zinc-500">Logged Dispatches</p>
+          <p className="font-mono-num text-xl font-bold text-zinc-900 mt-1">
+            {historyLogs.length}
+          </p>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: Store / Account Announcement Composer */}
+        <form
+          onSubmit={handleSendAnnouncement}
+          className="lg:col-span-5 bg-white border border-zinc-200 rounded-2xl p-5 space-y-4"
+        >
+          <div className="flex items-center gap-2">
+            <Megaphone className="w-4 h-4 text-[#991B1B]" />
+            <h2 className="text-base font-bold text-zinc-900">Send Store Announcement</h2>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-zinc-700">Announcement Title *</span>
+            <input
+              required
+              minLength={2}
+              maxLength={FIELD_LIMITS.notificationTitle}
+              placeholder="e.g., Holiday Delivery Hours Update"
+              value={announcementForm.title}
+              onChange={(e) => setAnnouncementForm((f) => ({ ...f, title: e.target.value }))}
+              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-zinc-700">Announcement Message *</span>
+            <textarea
+              required
+              rows={3}
+              minLength={4}
+              maxLength={FIELD_LIMITS.notificationMessage}
+              placeholder="Share service announcements, newly opened delivery areas, or account notices..."
+              value={announcementForm.message}
+              onChange={(e) => setAnnouncementForm((f) => ({ ...f, message: e.target.value }))}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+            />
+          </label>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setAnnouncementForm((f) => ({
+                  ...f,
+                  targetAudience: 'all',
+                  targetCustomerIds: [],
+                }))
+              }
+              className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-semibold border ${
+                announcementForm.targetAudience === 'all'
+                  ? 'bg-[#141416] text-white border-[#141416]'
+                  : 'bg-white text-zinc-700 border-zinc-200'
+              }`}
+            >
+              All Customers
+            </button>
+            <button
+              type="button"
+              onClick={() => setAnnouncementForm((f) => ({ ...f, targetAudience: 'selected' }))}
+              className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-semibold border ${
+                announcementForm.targetAudience === 'selected'
+                  ? 'bg-[#141416] text-white border-[#141416]'
+                  : 'bg-white text-zinc-700 border-zinc-200'
+              }`}
+            >
+              Selected ({announcementForm.targetCustomerIds.length})
+            </button>
+          </div>
+
+          {announcementForm.targetAudience === 'selected' && (
+            <div className="max-h-36 overflow-y-auto border border-zinc-200 rounded-xl p-2.5 bg-zinc-50 divide-y divide-zinc-200/70">
+              {nonAdminCustomers.map((c) => (
+                <label
+                  key={c.uid}
+                  className="py-1.5 flex items-center gap-2 text-xs cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={announcementForm.targetCustomerIds.includes(c.uid)}
+                    onChange={() =>
+                      toggleTargetCustomer(c.uid, announcementForm.targetCustomerIds, (next) =>
+                        setAnnouncementForm((f) => ({ ...f, targetCustomerIds: next }))
+                      )
+                    }
+                    className="rounded border-zinc-300 text-[#991B1B]"
+                  />
+                  <span className="font-medium text-zinc-900 truncate">{c.displayName}</span>
+                  <span className="text-zinc-400 truncate">{c.mobileNumber || c.email}</span>
+                </label>
+              ))}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={sendingAnnouncement}
+            className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#7F1D1D] disabled:bg-zinc-300 flex items-center justify-center gap-2"
+          >
+            <Bell className="w-4 h-4" />
+            <span>{sendingAnnouncement ? 'Sending...' : 'Send Announcement Now'}</span>
+          </button>
+        </form>
+
+        {/* Right: Active Store Announcements & Notification Dispatch History */}
+        <div className="lg:col-span-7 space-y-4">
+          <div className="bg-white border border-zinc-200 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Megaphone className="w-4 h-4 text-[#991B1B]" />
+                <h2 className="text-base font-bold text-zinc-900">
+                  Published Store Announcements ({announcements.length})
+                </h2>
+              </div>
+              <span className="text-[11px] text-zinc-500">
+                Synced live to all customer inboxes
+              </span>
+            </div>
+
+            {announcements.length === 0 ? (
+              <p className="text-xs text-zinc-500 py-4 text-center">
+                No store announcements published yet. Send one on the left to notify customers immediately.
+              </p>
+            ) : (
+              <div className="divide-y divide-zinc-100 max-h-[260px] overflow-y-auto">
+                {announcements.map((ann) => (
+                  <div key={ann.announcementId} className="py-3 flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="text-sm font-semibold text-zinc-900">{ann.title}</p>
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700">
+                          {ann.targetAudience === 'all'
+                            ? 'All Customers'
+                            : `${ann.targetCustomerIds.length} Selected`}
+                        </span>
+                      </div>
+                      <p className="text-xs text-zinc-600 leading-relaxed">{ann.message}</p>
+                      <p className="text-[11px] text-zinc-400">
+                        {formatDateTime(ann.createdAt)} · Sent to {ann.sentCount} inbox(es)
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyAnnouncementId === ann.announcementId}
+                      onClick={() => handleDeleteAnnouncement(ann)}
+                      aria-label="Remove announcement"
+                      title="Remove announcement"
+                      className="min-h-[34px] min-w-[34px] rounded-lg border border-zinc-200 text-zinc-400 hover:text-[#991B1B] hover:border-red-200 flex items-center justify-center shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white border border-zinc-200 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <History className="w-4 h-4 text-zinc-600" />
+                <h2 className="text-base font-bold text-zinc-900">Notification History</h2>
+              </div>
+              <button
+                type="button"
+                disabled={loadingHistory}
+                onClick={() => void loadHistory()}
+                className="min-h-[36px] px-3 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingHistory ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            {loadingHistory ? (
+              <p className="text-xs text-zinc-500 py-6 text-center">Loading notification history...</p>
+            ) : historyLogs.length === 0 ? (
+              <div className="py-8 text-center space-y-2">
+                <Bell className="w-8 h-8 text-zinc-300 mx-auto" />
+                <p className="text-sm font-semibold text-zinc-700">No push dispatches logged yet</p>
+                <p className="text-xs text-zinc-500">
+                  Order status alerts, admin replies, promotions, and announcements will appear here automatically.
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-zinc-100 max-h-[400px] overflow-y-auto">
+                {historyLogs.map((log) => (
+                  <div key={log.dedupeKey} className="py-3 space-y-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded bg-zinc-100 text-zinc-700 shrink-0">
+                          {log.notificationType}
+                        </span>
+                        <p className="text-sm font-semibold text-zinc-900 truncate">{log.title}</p>
+                      </div>
+                      <span className="text-[11px] text-zinc-400 whitespace-nowrap shrink-0">
+                        {formatDateTime(log.createdAt)}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-600 line-clamp-2">{log.body}</p>
+                    <div className="flex items-center gap-3 text-[11px] text-zinc-400">
+                      <span>Targets: {log.targetCount}</span>
+                      <span>Push Sent: {log.sentCount}</span>
+                      <span>Status: {log.deliveryStatus.replace(/_/g, ' ')}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

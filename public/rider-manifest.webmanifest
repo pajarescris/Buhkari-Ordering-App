@@ -1,0 +1,33 @@
+{
+  "id": "/rider/",
+  "name": "BUHKARI Rider",
+  "short_name": "BH Rider",
+  "description": "Official BUHKARI HOUSE delivery rider portal for Bailen, Cavite Cash on Delivery operations.",
+  "start_url": "/rider/login",
+  "scope": "/rider/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#141416",
+  "background_color": "#141416",
+  "categories": ["business", "food"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

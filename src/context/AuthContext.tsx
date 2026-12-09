@@ -1,0 +1,599 @@
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import {
+  browserLocalPersistence,
+  browserSessionPersistence,
+  createUserWithEmailAndPassword,
+  deleteUser,
+  EmailAuthProvider,
+  linkWithCredential,
+  onAuthStateChanged,
+  reauthenticateWithCredential,
+  sendPasswordResetEmail,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+  updateProfile,
+  verifyBeforeUpdateEmail,
+  type User,
+} from 'firebase/auth';
+import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import {
+  auth,
+  db,
+  formatUserFriendlyError,
+  googleProvider,
+  isValidEmailAddress,
+  normalizePhoneToE164,
+} from '../lib/firebase';
+import { apiRequest } from '../lib/api';
+import {
+  linkRiderAuthUidInFirestore,
+  subscribeToOwnRiderProfile,
+} from '../lib/riderService';
+import { FIELD_LIMITS, type Rider, type UserProfile } from '../types';
+
+interface SessionResponse {
+  profile: UserProfile;
+  isAdmin: boolean;
+  riderProfile: Rider | null;
+}
+
+interface AvailabilityResponse {
+  emailTaken: boolean;
+  mobileTaken: boolean;
+}
+
+export interface ManualSignupInput {
+  fullName: string;
+  mobileNumber: string;
+  email: string;
+  password: string;
+  rememberMe?: boolean;
+}
+
+interface AuthContextValue {
+  user: User | null;
+  profile: UserProfile | null;
+  riderProfile: Rider | null;
+  riderProfileLoading: boolean;
+  isAdmin: boolean;
+  isRider: boolean;
+  isInactiveRider: boolean;
+  hasPasswordProvider: boolean;
+  isLegacyPhoneOnlyUser: boolean;
+  loading: boolean;
+  authError: string | null;
+  signInWithGoogle: () => Promise<void>;
+  registerWithEmailPassword: (input: ManualSignupInput) => Promise<void>;
+  signInWithEmailPassword: (email: string, password: string, rememberMe: boolean) => Promise<void>;
+  sendPasswordReset: (email: string) => Promise<void>;
+  requestEmailChange: (newEmail: string, currentPassword: string) => Promise<void>;
+  linkEmailPasswordToLegacyAccount: (
+    email: string,
+    password: string,
+    fullName?: string
+  ) => Promise<void>;
+  signOut: () => Promise<void>;
+  updateProfileContact: (displayName: string, mobileNumber: string) => Promise<void>;
+  refreshSession: () => Promise<void>;
+  clearAuthError: () => void;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+async function syncCustomerProfileToFirestore(params: {
+  uid: string;
+  displayName: string;
+  email: string;
+  mobileNumber: string;
+  photoURL?: string;
+}) {
+  try {
+    const userRef = doc(db, 'users', params.uid);
+    const snap = await getDoc(userRef);
+    const cleanName = params.displayName.trim().slice(0, FIELD_LIMITS.displayName) || 'Customer';
+    const cleanEmail = params.email.trim().toLowerCase().slice(0, FIELD_LIMITS.email);
+    const cleanMobile = params.mobileNumber.trim().slice(0, FIELD_LIMITS.mobileNumber);
+    const cleanPhoto = (params.photoURL || '').trim().slice(0, 500);
+
+    if (!snap.exists()) {
+      await setDoc(userRef, {
+        uid: params.uid,
+        displayName: cleanName,
+        email: cleanEmail,
+        mobileNumber: cleanMobile,
+        role: 'customer',
+        accountStatus: 'active',
+        ...(cleanPhoto ? { photoURL: cleanPhoto } : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const existingData = snap.data() as Record<string, unknown>;
+      const patch: Record<string, unknown> = {
+        displayName: cleanName,
+        mobileNumber: cleanMobile,
+        updatedAt: serverTimestamp(),
+      };
+      if (cleanEmail && existingData.email !== cleanEmail) {
+        patch.email = cleanEmail;
+      }
+      if (cleanPhoto && existingData.photoURL !== cleanPhoto) {
+        patch.photoURL = cleanPhoto;
+      }
+      await updateDoc(userRef, patch);
+    }
+  } catch (err) {
+    // Firestore sync is secondary to Firebase Auth & Cloud SQL — log clearly without breaking login
+    console.warn('Firestore customer profile sync note:', err);
+  }
+}
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [user, setUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [sqlRiderProfile, setSqlRiderProfile] = useState<Rider | null>(null);
+  const [firestoreRiderProfile, setFirestoreRiderProfile] = useState<Rider | null>(null);
+  const [riderProfileLoading, setRiderProfileLoading] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const registrationInFlightRef = useRef(false);
+
+  const loadSessionFromServer = useCallback(async () => {
+    const data = await apiRequest<SessionResponse>('/api/me', {
+      requireAuth: true,
+    });
+    setProfile(data.profile);
+    setIsAdmin(Boolean(data.isAdmin));
+    setSqlRiderProfile(data.riderProfile);
+    return data;
+  }, []);
+
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, async (firebaseUser) => {
+      // Skip intermediate state updates while manual registration is completing
+      // updateProfile + /api/me/register + Firestore profile write, so the auth modal
+      // never closes prematurely or hides errors if registration rolls back.
+      if (registrationInFlightRef.current) {
+        return;
+      }
+
+      setUser(firebaseUser);
+      if (!firebaseUser || (!firebaseUser.email && !firebaseUser.phoneNumber)) {
+        setProfile(null);
+        setSqlRiderProfile(null);
+        setFirestoreRiderProfile(null);
+        setRiderProfileLoading(false);
+        setIsAdmin(false);
+        setLoading(false);
+        return;
+      }
+
+      if (firebaseUser.email) {
+        setRiderProfileLoading(true);
+      }
+
+      try {
+        const session = await loadSessionFromServer();
+        if (session?.profile) {
+          void syncCustomerProfileToFirestore({
+            uid: firebaseUser.uid,
+            displayName: session.profile.displayName || firebaseUser.displayName || 'Customer',
+            email: firebaseUser.email || session.profile.email || '',
+            mobileNumber: session.profile.mobileNumber || firebaseUser.phoneNumber || '',
+            photoURL: firebaseUser.photoURL || '',
+          });
+        }
+      } catch (err) {
+        // Non-fatal for Firestore-authoritative Rider Portal if SQL API is transiently unreachable
+        console.warn('Session server sync note:', err);
+        setAuthError(formatUserFriendlyError(err));
+      } finally {
+        setLoading(false);
+      }
+    });
+
+    return () => unsubAuth();
+  }, [loadSessionFromServer]);
+
+  // Real-time Firestore listener for the authenticated user's own `/riders/{emailId}` document.
+  // Authoritative across both dev and deployed hosts; immediately detects activation/deactivation
+  // and online/offline availability changes.
+  useEffect(() => {
+    if (!user?.email) {
+      setFirestoreRiderProfile(null);
+      setRiderProfileLoading(false);
+      return;
+    }
+
+    setRiderProfileLoading(true);
+    const unsub = subscribeToOwnRiderProfile(
+      user.email,
+      (fsRider) => {
+        setFirestoreRiderProfile(fsRider);
+        setRiderProfileLoading(false);
+        if (fsRider && fsRider.isActive && (!fsRider.uid || !fsRider.authUid)) {
+          void linkRiderAuthUidInFirestore(fsRider, user.uid);
+        }
+      },
+      () => {
+        setRiderProfileLoading(false);
+      }
+    );
+
+    return () => unsub();
+  }, [user?.email, user?.uid]);
+
+  const signInWithGoogle = async () => {
+    setAuthError(null);
+    try {
+      await setPersistence(auth, browserLocalPersistence);
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      setAuthError(formatUserFriendlyError(err));
+    }
+  };
+
+  const registerWithEmailPassword = useCallback(async (input: ManualSignupInput) => {
+    setAuthError(null);
+
+    const cleanName = input.fullName.trim().slice(0, FIELD_LIMITS.displayName);
+    const cleanEmail = input.email.trim().toLowerCase().slice(0, FIELD_LIMITS.email);
+    const canonicalMobile = normalizePhoneToE164(input.mobileNumber);
+
+    if (cleanName.length < 2) {
+      throw new Error('Please enter your full name (at least 2 characters).');
+    }
+    if (!isValidEmailAddress(cleanEmail)) {
+      throw new Error('Please enter a valid email address.');
+    }
+    if (!canonicalMobile) {
+      throw new Error('Please enter a valid Philippine mobile number (e.g., 0917 123 4567).');
+    }
+    if (input.password.length < 8) {
+      throw new Error('Password must be at least 8 characters long.');
+    }
+
+    // 1. Pre-check duplicate email & duplicate mobile number on server before creating auth account
+    let availability: AvailabilityResponse;
+    try {
+      availability = await apiRequest<AvailabilityResponse>('/api/auth/check-availability', {
+        method: 'POST',
+        body: { email: cleanEmail, mobileNumber: canonicalMobile },
+      });
+    } catch (firstErr) {
+      // Retry once on transient cold-start / network blip
+      await new Promise((resolve) => window.setTimeout(resolve, 600));
+      availability = await apiRequest<AvailabilityResponse>('/api/auth/check-availability', {
+        method: 'POST',
+        body: { email: cleanEmail, mobileNumber: canonicalMobile },
+      }).catch(() => {
+        throw firstErr;
+      });
+    }
+    if (availability.emailTaken) {
+      throw new Error('This email address is already registered. Please sign in instead.');
+    }
+    if (availability.mobileTaken) {
+      throw new Error('This mobile number is already registered to another customer account.');
+    }
+
+    registrationInFlightRef.current = true;
+    let createdFirebaseUser: User | null = null;
+    try {
+      await setPersistence(
+        auth,
+        input.rememberMe === false ? browserSessionPersistence : browserLocalPersistence
+      );
+
+      // 2. Create account securely in Firebase Authentication (password never stored in DB)
+      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, input.password);
+      createdFirebaseUser = cred.user;
+
+      await updateProfile(cred.user, { displayName: cleanName });
+      await cred.user.getIdToken(true);
+
+      // 3. Persist profile in Cloud SQL with server-enforced duplicate mobile protection (retry once on transient cold-start)
+      let session: SessionResponse;
+      try {
+        session = await apiRequest<SessionResponse>('/api/me/register', {
+          method: 'POST',
+          requireAuth: true,
+          body: {
+            displayName: cleanName,
+            mobileNumber: canonicalMobile,
+          },
+        });
+      } catch (regErr) {
+        const msg = regErr instanceof Error ? regErr.message.toLowerCase() : '';
+        if (msg.includes('already registered') || msg.includes('valid ')) {
+          throw regErr;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 700));
+        await cred.user.getIdToken(true);
+        session = await apiRequest<SessionResponse>('/api/me/register', {
+          method: 'POST',
+          requireAuth: true,
+          body: {
+            displayName: cleanName,
+            mobileNumber: canonicalMobile,
+          },
+        });
+      }
+
+      // 4. Persist Customer Profile in Firestore (/users/{uid})
+      await syncCustomerProfileToFirestore({
+        uid: cred.user.uid,
+        displayName: cleanName,
+        email: cleanEmail,
+        mobileNumber: canonicalMobile,
+      });
+
+      setUser(cred.user);
+      setProfile(session.profile);
+      setIsAdmin(Boolean(session.isAdmin));
+      setSqlRiderProfile(session.riderProfile);
+    } catch (err) {
+      // Roll back freshly created Firebase Auth user if server registration rejected (e.g., race duplicate mobile)
+      if (createdFirebaseUser) {
+        try {
+          await deleteUser(createdFirebaseUser);
+        } catch {
+          try {
+            await firebaseSignOut(auth);
+          } catch {
+            // Ignore secondary signout errors
+          }
+        }
+      }
+      const friendly = formatUserFriendlyError(err);
+      setAuthError(friendly);
+      throw new Error(friendly);
+    } finally {
+      registrationInFlightRef.current = false;
+    }
+  }, []);
+
+  const signInWithEmailPassword = useCallback(
+    async (email: string, password: string, rememberMe: boolean) => {
+      setAuthError(null);
+      const cleanEmail = email.trim().toLowerCase();
+      if (!isValidEmailAddress(cleanEmail)) {
+        throw new Error('Please enter a valid email address.');
+      }
+      if (!password) {
+        throw new Error('Please enter your password.');
+      }
+
+      try {
+        await setPersistence(
+          auth,
+          rememberMe ? browserLocalPersistence : browserSessionPersistence
+        );
+        await signInWithEmailAndPassword(auth, cleanEmail, password);
+      } catch (err) {
+        const friendly = formatUserFriendlyError(err);
+        setAuthError(friendly);
+        throw new Error(friendly);
+      }
+    },
+    []
+  );
+
+  const sendPasswordReset = useCallback(async (email: string) => {
+    setAuthError(null);
+    const cleanEmail = email.trim().toLowerCase();
+    if (!isValidEmailAddress(cleanEmail)) {
+      throw new Error('Please enter a valid registered email address.');
+    }
+    try {
+      await sendPasswordResetEmail(auth, cleanEmail);
+    } catch (err) {
+      const friendly = formatUserFriendlyError(err);
+      setAuthError(friendly);
+      throw new Error(friendly);
+    }
+  }, []);
+
+  const requestEmailChange = useCallback(async (newEmail: string, currentPassword: string) => {
+    setAuthError(null);
+    const currentUser = auth.currentUser;
+    if (!currentUser || !currentUser.email) {
+      throw new Error('Please sign in with your email and password account first.');
+    }
+
+    const cleanNewEmail = newEmail.trim().toLowerCase().slice(0, FIELD_LIMITS.email);
+    if (!isValidEmailAddress(cleanNewEmail)) {
+      throw new Error('Please enter a valid new email address.');
+    }
+    if (cleanNewEmail === currentUser.email.toLowerCase()) {
+      throw new Error('New email address must be different from your current email.');
+    }
+    if (!currentPassword) {
+      throw new Error('Please enter your current password to confirm this email change.');
+    }
+
+    const availability = await apiRequest<AvailabilityResponse>('/api/auth/check-availability', {
+      method: 'POST',
+      body: { email: cleanNewEmail, mobileNumber: '' },
+    });
+    if (availability.emailTaken) {
+      throw new Error('That email address is already registered to another account.');
+    }
+
+    try {
+      const credential = EmailAuthProvider.credential(currentUser.email, currentPassword);
+      await reauthenticateWithCredential(currentUser, credential);
+      await verifyBeforeUpdateEmail(currentUser, cleanNewEmail);
+    } catch (err) {
+      const friendly = formatUserFriendlyError(err);
+      setAuthError(friendly);
+      throw new Error(friendly);
+    }
+  }, []);
+
+  const linkEmailPasswordToLegacyAccount = useCallback(
+    async (email: string, password: string, fullName?: string) => {
+      setAuthError(null);
+      const currentUser = auth.currentUser;
+      if (!currentUser) {
+        throw new Error('You must be signed in to upgrade your account.');
+      }
+
+      const cleanEmail = email.trim().toLowerCase().slice(0, FIELD_LIMITS.email);
+      if (!isValidEmailAddress(cleanEmail)) {
+        throw new Error('Please enter a valid email address.');
+      }
+      if (password.length < 8) {
+        throw new Error('Password must be at least 8 characters long.');
+      }
+
+      const availability = await apiRequest<AvailabilityResponse>('/api/auth/check-availability', {
+        method: 'POST',
+        body: { email: cleanEmail, mobileNumber: '' },
+      });
+      if (availability.emailTaken) {
+        throw new Error('This email address is already registered to another account.');
+      }
+
+      try {
+        const credential = EmailAuthProvider.credential(cleanEmail, password);
+        await linkWithCredential(currentUser, credential);
+        const targetName =
+          fullName?.trim() || profile?.displayName || currentUser.displayName || 'Customer';
+        if (targetName && targetName !== currentUser.displayName) {
+          await updateProfile(currentUser, { displayName: targetName });
+        }
+        await currentUser.getIdToken(true);
+
+        const targetMobile =
+          profile?.mobileNumber || currentUser.phoneNumber || '';
+        const session = targetMobile
+          ? await apiRequest<SessionResponse>('/api/me/register', {
+              method: 'POST',
+              requireAuth: true,
+              body: {
+                displayName: targetName,
+                mobileNumber: targetMobile,
+              },
+            })
+          : await loadSessionFromServer();
+
+        await syncCustomerProfileToFirestore({
+          uid: currentUser.uid,
+          displayName: session.profile.displayName,
+          email: cleanEmail,
+          mobileNumber: session.profile.mobileNumber,
+        });
+
+        setUser({ ...currentUser } as User);
+        setProfile(session.profile);
+        setIsAdmin(Boolean(session.isAdmin));
+        setSqlRiderProfile(session.riderProfile);
+      } catch (err) {
+        const friendly = formatUserFriendlyError(err);
+        setAuthError(friendly);
+        throw new Error(friendly);
+      }
+    },
+    [loadSessionFromServer, profile?.displayName, profile?.mobileNumber]
+  );
+
+  const signOut = async () => {
+    setAuthError(null);
+    try {
+      await firebaseSignOut(auth);
+    } catch (err) {
+      setAuthError(formatUserFriendlyError(err));
+    }
+  };
+
+  const updateProfileContact = async (displayName: string, mobileNumber: string) => {
+    const updated = await apiRequest<UserProfile>('/api/me', {
+      method: 'PATCH',
+      requireAuth: true,
+      body: { displayName, mobileNumber },
+    });
+    setProfile(updated);
+
+    const currentUser = auth.currentUser;
+    if (currentUser) {
+      if (updated.displayName && updated.displayName !== currentUser.displayName) {
+        try {
+          await updateProfile(currentUser, { displayName: updated.displayName });
+        } catch {
+          // Ignore non-fatal Auth profile display name sync error
+        }
+      }
+      await syncCustomerProfileToFirestore({
+        uid: currentUser.uid,
+        displayName: updated.displayName,
+        email: currentUser.email || updated.email || '',
+        mobileNumber: updated.mobileNumber,
+        photoURL: currentUser.photoURL || '',
+      });
+    }
+  };
+
+  const refreshSession = useCallback(async () => {
+    if (!auth.currentUser) return;
+    await loadSessionFromServer();
+  }, [loadSessionFromServer]);
+
+  const riderProfile = firestoreRiderProfile ?? sqlRiderProfile;
+  const isRider = Boolean(
+    riderProfile &&
+      riderProfile.isActive &&
+      riderProfile.accountStatus !== 'inactive'
+  );
+  const isInactiveRider = Boolean(
+    riderProfile &&
+      (!riderProfile.isActive || riderProfile.accountStatus === 'inactive')
+  );
+  const hasPasswordProvider = Boolean(
+    user?.providerData?.some((p) => p.providerId === 'password')
+  );
+  const isLegacyPhoneOnlyUser = Boolean(user && !user.email && user.phoneNumber);
+
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
+  }, []);
+
+  return (
+    <AuthContext.Provider
+      value={{
+        user,
+        profile,
+        riderProfile,
+        riderProfileLoading,
+        isAdmin,
+        isRider,
+        isInactiveRider,
+        hasPasswordProvider,
+        isLegacyPhoneOnlyUser,
+        loading,
+        authError,
+        signInWithGoogle,
+        registerWithEmailPassword,
+        signInWithEmailPassword,
+        sendPasswordReset,
+        requestEmailChange,
+        linkEmailPasswordToLegacyAccount,
+        signOut,
+        updateProfileContact,
+        refreshSession,
+        clearAuthError,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used inside AuthProvider');
+  return ctx;
+}

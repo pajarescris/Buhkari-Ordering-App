@@ -1,0 +1,3146 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Banknote,
+  BarChart3,
+  Check,
+  CheckCircle2,
+  Download,
+  Edit3,
+  Eye,
+  Loader2,
+  MapPin,
+  Package,
+  Plus,
+  Smartphone,
+  Store,
+  Tag,
+  Trash2,
+  Truck,
+  Upload,
+  Users,
+  UtensilsCrossed,
+  X,
+} from 'lucide-react';
+import { collection, limit, onSnapshot, query } from 'firebase/firestore';
+import { useAuth } from '../context/AuthContext';
+import {
+  BRAND_LOGO_URL,
+  formatDateTime,
+  formatPHP,
+  getTimestampMs,
+  IMAGE_PRESETS,
+  ORDER_STATUS_META,
+  sanitizeStr,
+  SIGNATURE_MENU_SEEDS,
+} from '../lib/catalog';
+import { apiRequest } from '../lib/api';
+import {
+  BAILEN_BARANGAYS,
+  BAILEN_BARANGAY_ITEMS,
+  BAILEN_MUNICIPALITY,
+  BAILEN_PROVINCE,
+  formatCompleteDeliveryAddress,
+  normalizeBailenBarangay,
+  resolveBailenBarangayId,
+} from '../lib/bailen';
+import {
+  deleteCategoryFromFirestore,
+  deleteMenuItemFromFirestore,
+  migrateLegacyUploadedDishPhotos,
+  saveCategoryToFirestore,
+  saveMenuItemToFirestore,
+  seedDefaultCategoriesIfEmpty,
+  syncMenuItemsToFirestoreIfNeeded,
+  uploadMenuDishPhoto,
+} from '../lib/catalogSync';
+import {
+  syncAllBailenAreasToFirestore,
+  syncDeliveryAreaToFirestore,
+} from '../lib/deliveryAreasSync';
+import { db, formatUserFriendlyError, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  ensureOrderNotification,
+  mirrorRiderToFirestore,
+  triggerOrderStatusPush,
+} from '../lib/messaging';
+import { formatCoordinates, getOrderCoordinates } from '../lib/maps';
+import { OrderLocationMapCard, OrderLocationMapModal } from './DeliveryMapPicker';
+import {
+  adminResolveDeliveryIssueInFirestore,
+  adminUpdateOrderInFirestore,
+  backfillOrdersToFirestoreIfMissing,
+  isActiveQueueStatus,
+  mergeOrdersWithFirestorePriority,
+  subscribeToAllAdminOrders,
+} from '../lib/ordersSync';
+import {
+  createRiderNotificationInFirestore,
+  subscribeToAllCodCollections,
+  subscribeToAllRiders,
+} from '../lib/riderService';
+import {
+  type AppPortal,
+  type Conversation,
+  type DeliveryArea,
+  FIELD_LIMITS,
+  MENU_CATEGORIES,
+  type MenuCategory,
+  type MenuCategoryItem,
+  type MenuItem,
+  type Order,
+  type OrderStatus,
+  type Promotion,
+  type Rider,
+  type RiderCodCollection,
+} from '../types';
+import { FoodImage } from './FoodImage';
+import { AdminCommunicationsHub } from './AdminCommunicationsHub';
+import { AdminAdsManager } from './AdminAdsManager';
+import { AdminRiderManagementPanel } from './AdminRiderManagementPanel';
+
+type AdminTab =
+  | 'orders'
+  | 'ads'
+  | 'messages'
+  | 'promotions'
+  | 'notifications'
+  | 'areas'
+  | 'riders'
+  | 'menu'
+  | 'reports'
+  | 'android';
+type ReportPeriod = 'daily' | 'weekly' | 'monthly';
+
+interface AdminPortalProps {
+  menuItems: MenuItem[];
+  categories: MenuCategoryItem[];
+  deliveryAreas: DeliveryArea[];
+  onRefreshCatalog: () => Promise<void>;
+  onSwitchPortal: (portal: AppPortal) => void;
+}
+
+export function AdminPortal({
+  menuItems: rawMenuItems,
+  categories: rawCategories,
+  deliveryAreas: rawDeliveryAreas,
+  onRefreshCatalog,
+  onSwitchPortal,
+}: AdminPortalProps) {
+  const menuItems = useMemo(
+    () => (Array.isArray(rawMenuItems) ? rawMenuItems : []),
+    [rawMenuItems]
+  );
+  const categories = useMemo(
+    () => (Array.isArray(rawCategories) && rawCategories.length > 0 ? rawCategories : []),
+    [rawCategories]
+  );
+  const categoryOptions = useMemo(() => {
+    const names = categories.map((c) => c.name);
+    const merged = Array.from(new Set([...(names.length > 0 ? names : MENU_CATEGORIES)]));
+    return merged;
+  }, [categories]);
+  const deliveryAreas = Array.isArray(rawDeliveryAreas) ? rawDeliveryAreas : [];
+  const { user, isRider } = useAuth();
+  const [activeTab, setActiveTab] = useState<AdminTab>('orders');
+  const [firestoreOrders, setFirestoreOrders] = useState<Order[]>([]);
+  const [sqlOrders, setSqlOrders] = useState<Order[]>([]);
+  const orders = useMemo(
+    () => mergeOrdersWithFirestorePriority(firestoreOrders, sqlOrders),
+    [firestoreOrders, sqlOrders]
+  );
+  const backfilledOrderIdsRef = useRef<Set<string>>(new Set());
+  const [firestoreRiders, setFirestoreRiders] = useState<Rider[]>([]);
+  const [sqlRiders, setSqlRiders] = useState<Rider[]>([]);
+  const [codCollections, setCodCollections] = useState<RiderCodCollection[]>([]);
+  const riders = useMemo(() => {
+    const byId = new Map<string, Rider>();
+    for (const r of sqlRiders) byId.set(r.id, r);
+    // Firestore is authoritative for real-time ONLINE/OFFLINE availability, Rider ID, and active status
+    for (const r of firestoreRiders) byId.set(r.id, r);
+    return Array.from(byId.values()).sort((a, b) => a.fullName.localeCompare(b.fullName));
+  }, [firestoreRiders, sqlRiders]);
+  const [loadingOrders, setLoadingOrders] = useState(true);
+  const [ordersListenerError, setOrdersListenerError] = useState<string | null>(null);
+  const [ordersListenerKey, setOrdersListenerKey] = useState(0);
+  const [orderFilter, setOrderFilter] = useState<
+    | 'active'
+    | 'placed'
+    | 'confirmed'
+    | 'preparing'
+    | 'ready_for_delivery'
+    | 'out_for_delivery'
+    | 'delivered'
+    | 'cancelled'
+    | 'all'
+  >('active');
+  const [reportPeriod, setReportPeriod] = useState<ReportPeriod>('daily');
+  const [feedback, setFeedback] = useState<{ text: string; tone: 'success' | 'error' } | null>(
+    null
+  );
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [detailOrderId, setDetailOrderId] = useState<string | null>(null);
+  const [mapLocationOrder, setMapLocationOrder] = useState<Order | null>(null);
+
+  // Cancel order modal state
+  const [cancelTarget, setCancelTarget] = useState<Order | null>(null);
+  const [cancelReason, setCancelReason] = useState('');
+
+  // Delivery Area form state (Bailen Exclusive — 14 Barangays)
+  const areaFormRef = useRef<HTMLElement | null>(null);
+  const [editingArea, setEditingArea] = useState<DeliveryArea | null>(null);
+  const [areaForm, setAreaForm] = useState({
+    province: BAILEN_PROVINCE,
+    city: BAILEN_MUNICIPALITY,
+    barangay: BAILEN_BARANGAYS[0] as string,
+    deliveryFee: '',
+    minOrderAmount: '0',
+    estimatedTime: '30–45 mins',
+    isActive: true,
+  });
+
+  // Menu item form state
+  const [editingMenu, setEditingMenu] = useState<MenuItem | null>(null);
+  const [menuForm, setMenuForm] = useState({
+    name: '',
+    category: 'Bukhari' as MenuCategory,
+    description: '',
+    price: '',
+    servingSize: 'Good for 1',
+    imageUrl: IMAGE_PRESETS[0].url,
+    isAvailable: true,
+    isFeatured: false,
+    sortOrder: '10',
+  });
+  const [uploadingDishPhoto, setUploadingDishPhoto] = useState(false);
+  const dishPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [savingCategory, setSavingCategory] = useState(false);
+  const [seedingMenu, setSeedingMenu] = useState(false);
+  const catalogBackfilledRef = useRef(false);
+
+  // Real-time Customer Conversations & Promotions (Firestore)
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [promotions, setPromotions] = useState<Promotion[]>([]);
+  const prevUnreadByConvRef = useRef<Record<string, number>>({});
+  const convBaselineLoadedRef = useRef(false);
+
+  const notify = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
+    setFeedback({ text, tone });
+  }, []);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const t = window.setTimeout(() => setFeedback(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [feedback]);
+
+  // Real-time Firestore listener for all Customer Conversations + immediate unread alert
+  useEffect(() => {
+    convBaselineLoadedRef.current = false;
+    prevUnreadByConvRef.current = {};
+
+    const unsubConvs = onSnapshot(
+      query(collection(db, 'CONVERSATIONS'), limit(100)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as Conversation)
+          .sort(
+            (a, b) =>
+              getTimestampMs(b.lastMessageTimestamp) - getTimestampMs(a.lastMessageTimestamp)
+          );
+
+        if (convBaselineLoadedRef.current) {
+          for (const c of list) {
+            const prevCount = prevUnreadByConvRef.current[c.conversationId] || 0;
+            if (c.unreadAdminCount > prevCount && c.lastSenderRole === 'customer') {
+              notify(`New message from ${c.customerName}: "${c.lastMessage.slice(0, 80)}"`, 'success');
+            }
+          }
+        } else {
+          convBaselineLoadedRef.current = true;
+        }
+
+        const nextUnreadMap: Record<string, number> = {};
+        for (const c of list) {
+          nextUnreadMap[c.conversationId] = c.unreadAdminCount || 0;
+        }
+        prevUnreadByConvRef.current = nextUnreadMap;
+        setConversations(list);
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'CONVERSATIONS');
+        } catch {
+          // Non-fatal
+        }
+      }
+    );
+
+    const unsubPromos = onSnapshot(
+      query(collection(db, 'PROMOTIONS'), limit(50)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as Promotion)
+          .sort((a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt));
+        setPromotions(list);
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'PROMOTIONS');
+        } catch {
+          // Non-fatal
+        }
+      }
+    );
+
+    return () => {
+      unsubConvs();
+      unsubPromos();
+    };
+  }, [notify]);
+
+  const totalUnreadCustomerMessages = useMemo(
+    () => conversations.reduce((sum, c) => sum + (c.unreadAdminCount || 0), 0),
+    [conversations]
+  );
+
+  // Real-time Firestore subscription to the shared `/orders` collection (authoritative source of truth)
+  useEffect(() => {
+    setOrdersListenerError(null);
+    const unsubOrders = subscribeToAllAdminOrders(
+      (list) => {
+        setFirestoreOrders(list);
+        setOrdersListenerError(null);
+        setLoadingOrders(false);
+      },
+      (err) => {
+        console.error('Admin Firestore Live Delivery Queue listener error:', err);
+        setOrdersListenerError(formatUserFriendlyError(err));
+        setLoadingOrders(false);
+      }
+    );
+    return () => unsubOrders();
+  }, [ordersListenerKey]);
+
+  const refreshAdminData = useCallback(async (silent = false) => {
+    if (silent && typeof document !== 'undefined' && document.hidden) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setLoadingOrders(false);
+      return;
+    }
+    if (!silent) setLoadingOrders(true);
+    try {
+      const [orderList, riderList] = await Promise.all([
+        apiRequest<Order[]>('/api/admin/orders', { requireAuth: true }),
+        apiRequest<Rider[]>('/api/admin/riders', { requireAuth: true }),
+      ]);
+      if (Array.isArray(orderList)) {
+        const sorted = orderList.sort(
+          (a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt)
+        );
+        setSqlOrders(sorted);
+        // Safely mirror any SQL orders missing from shared Firestore (non-destructive, per-order idempotent)
+        const unattempted = sorted.filter((o) => o?.id && !backfilledOrderIdsRef.current.has(o.id));
+        if (unattempted.length > 0) {
+          for (const o of unattempted) backfilledOrderIdsRef.current.add(o.id);
+          void backfillOrdersToFirestoreIfMissing(unattempted);
+        }
+      }
+      if (Array.isArray(riderList)) {
+        const sortedRiders = riderList.sort((a, b) => a.fullName.localeCompare(b.fullName));
+        setSqlRiders(sortedRiders);
+        // Ensure legacy SQL riders exist in Firestore `/riders/{id}` without overwriting newer Firestore state
+        for (const r of sortedRiders) {
+          if (r.isActive) void mirrorRiderToFirestore(r);
+        }
+      }
+    } catch (err) {
+      if (!silent) {
+        notify(formatUserFriendlyError(err), 'error');
+      }
+    } finally {
+      setLoadingOrders(false);
+    }
+  }, [notify]);
+
+  // Real-time Firestore listeners for Riders Directory & COD Collections Ledger
+  useEffect(() => {
+    const unsubRiders = subscribeToAllRiders((liveRiders) => {
+      setFirestoreRiders(liveRiders);
+    });
+    const unsubCod = subscribeToAllCodCollections((liveCod) => {
+      setCodCollections(liveCod);
+    });
+    return () => {
+      unsubRiders();
+      unsubCod();
+    };
+  }, []);
+
+  // Load riders & historical SQL orders, and refresh on reconnect/visibility
+  useEffect(() => {
+    void refreshAdminData(false);
+    const interval = window.setInterval(() => {
+      void refreshAdminData(true);
+    }, 15000);
+    const handleReconnect = () => {
+      if (!document.hidden) {
+        void refreshAdminData(true);
+      }
+    };
+    window.addEventListener('online', handleReconnect);
+    document.addEventListener('visibilitychange', handleReconnect);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('online', handleReconnect);
+      document.removeEventListener('visibilitychange', handleReconnect);
+    };
+  }, [refreshAdminData]);
+
+  // One-time backfill of existing Cloud SQL dishes & default categories into Firestore
+  // so Admin Dashboard and Customer Page stay synchronized on one shared Firestore database.
+  useEffect(() => {
+    if (catalogBackfilledRef.current) return;
+    catalogBackfilledRef.current = true;
+    void seedDefaultCategoriesIfEmpty();
+    void (async () => {
+      try {
+        const sqlMenu = await apiRequest<MenuItem[]>('/api/menu');
+        if (Array.isArray(sqlMenu) && sqlMenu.length > 0) {
+          await syncMenuItemsToFirestoreIfNeeded(sqlMenu);
+          const migrated = await migrateLegacyUploadedDishPhotos(sqlMenu);
+          if (migrated) {
+            await onRefreshCatalog();
+          }
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    })();
+  }, [onRefreshCatalog]);
+
+  // Dashboard Live Metrics
+  const metrics = useMemo(() => {
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayMs = startOfToday.getTime();
+
+    const ordersToday = orders.filter((o) => getTimestampMs(o.createdAt) >= todayMs).length;
+    const activeQueue = orders.filter((o) => isActiveQueueStatus(o.status)).length;
+    const pending = orders.filter((o) => o.status === 'placed').length;
+    const confirmed = orders.filter((o) => o.status === 'confirmed').length;
+    const preparingOnly = orders.filter((o) => o.status === 'preparing').length;
+    const readyForDelivery = orders.filter(
+      (o) => o.status === 'ready_for_delivery' || o.status === 'rider_assigned'
+    ).length;
+    const outForDelivery = orders.filter((o) => o.status === 'out_for_delivery').length;
+    const preparing = preparingOnly + readyForDelivery;
+    const activeDeliveries = orders.filter(
+      (o) => o.status === 'rider_assigned' || o.status === 'out_for_delivery'
+    ).length;
+    const completed = orders.filter((o) => o.status === 'delivered').length;
+    const cancelled = orders.filter((o) => o.status === 'cancelled').length;
+
+    const totalSales = orders
+      .filter((o) => o.status !== 'cancelled')
+      .reduce((sum, o) => sum + o.totalAmount, 0);
+    const codCollected = orders
+      .filter((o) => o.status === 'delivered' && o.paymentStatus === 'collected')
+      .reduce((sum, o) => sum + o.totalAmount, 0);
+    const codOutstanding = orders
+      .filter((o) => o.status !== 'cancelled' && o.paymentStatus === 'pending_collection')
+      .reduce((sum, o) => sum + o.totalAmount, 0);
+    const deliveredUncollectedCount = orders.filter(
+      (o) => o.status === 'delivered' && o.paymentStatus === 'pending_collection'
+    ).length;
+
+    return {
+      ordersToday,
+      activeQueue,
+      pending,
+      confirmed,
+      preparingOnly,
+      readyForDelivery,
+      outForDelivery,
+      preparing,
+      activeDeliveries,
+      completed,
+      cancelled,
+      totalSales,
+      codCollected,
+      codOutstanding,
+      deliveredUncollectedCount,
+    };
+  }, [orders]);
+
+  const activeRiders = useMemo(() => riders.filter((r) => r.isActive), [riders]);
+
+  // Reconcile authoritative 14 Bailen barangays from backend into canonical Firestore
+  // `/deliveryAreas/{barangayId}` documents once on Admin mount (and clean up legacy duplicates).
+  const areasReconciledRef = useRef(false);
+  useEffect(() => {
+    if (areasReconciledRef.current) return;
+    areasReconciledRef.current = true;
+    void (async () => {
+      try {
+        const backendAreas = await apiRequest<DeliveryArea[]>('/api/delivery-areas');
+        if (Array.isArray(backendAreas) && backendAreas.length > 0) {
+          await syncAllBailenAreasToFirestore(backendAreas);
+        }
+      } catch (err) {
+        console.warn('Initial Bailen delivery areas Firestore sync skipped:', err);
+      }
+    })();
+  }, []);
+
+  // Order count per canonical Bailen barangayId for Admin Delivery Areas Management
+  const orderCountByBarangayId = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const order of orders) {
+      const barangayId = resolveBailenBarangayId(order.deliveryAddress?.barangay);
+      if (barangayId) {
+        counts[barangayId] = (counts[barangayId] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [orders]);
+
+  // All 14 official Bailen barangays keyed strictly by canonical barangayId
+  const bailenAreaRows = useMemo(() => {
+    const byBarangayId = new Map<string, DeliveryArea>();
+    for (const area of deliveryAreas) {
+      const id = resolveBailenBarangayId(
+        area.barangayId || area.barangayName || area.barangay || area.id
+      );
+      if (id) {
+        byBarangayId.set(id, area);
+      }
+    }
+    return BAILEN_BARANGAY_ITEMS.map(({ barangayId, barangayName }) => ({
+      barangayId,
+      barangay: barangayName,
+      area: byBarangayId.get(barangayId) ?? null,
+      orderCount: orderCountByBarangayId[barangayId] || 0,
+    }));
+  }, [deliveryAreas, orderCountByBarangayId]);
+
+  const activeBailenAreasCount = useMemo(
+    () => deliveryAreas.filter((a) => a.isActive).length,
+    [deliveryAreas]
+  );
+
+  const configuredBailenAreasCount = useMemo(
+    () => deliveryAreas.filter((a) => a.feeConfigured).length,
+    [deliveryAreas]
+  );
+
+  const loadBarangayIntoForm = useCallback(
+    (barangayNameOrId: string, scrollToForm = false) => {
+      const canonical = normalizeBailenBarangay(barangayNameOrId) ?? BAILEN_BARANGAYS[0];
+      const canonicalId = resolveBailenBarangayId(canonical);
+      const matched =
+        deliveryAreas.find(
+          (a) =>
+            resolveBailenBarangayId(a.barangayId || a.barangayName || a.barangay || a.id) ===
+            canonicalId
+        ) ?? null;
+      setEditingArea(matched);
+      setAreaForm({
+        province: BAILEN_PROVINCE,
+        city: BAILEN_MUNICIPALITY,
+        barangay: canonical,
+        deliveryFee: matched && matched.feeConfigured ? String(matched.deliveryFee) : '',
+        minOrderAmount: String(matched?.minOrderAmount ?? 0),
+        estimatedTime: matched?.estimatedTime || '30–45 mins',
+        isActive: matched ? (matched.feeConfigured ? matched.isActive : true) : true,
+      });
+      if (scrollToForm && areaFormRef.current) {
+        areaFormRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    },
+    [deliveryAreas]
+  );
+
+  const detailOrder = useMemo(
+    () => (detailOrderId ? orders.find((o) => o.id === detailOrderId) || null : null),
+    [orders, detailOrderId]
+  );
+
+  const filteredOrders = useMemo(() => {
+    return orders.filter((o) => {
+      if (orderFilter === 'active') return isActiveQueueStatus(o.status);
+      if (orderFilter === 'placed') return o.status === 'placed';
+      if (orderFilter === 'confirmed') return o.status === 'confirmed';
+      if (orderFilter === 'preparing') return o.status === 'preparing';
+      if (orderFilter === 'ready_for_delivery')
+        return o.status === 'ready_for_delivery' || o.status === 'rider_assigned';
+      if (orderFilter === 'out_for_delivery') return o.status === 'out_for_delivery';
+      if (orderFilter === 'delivered') return o.status === 'delivered';
+      if (orderFilter === 'cancelled') return o.status === 'cancelled';
+      return true;
+    });
+  }, [orders, orderFilter]);
+
+  // Period-filtered report datasets
+  const reportData = useMemo(() => {
+    const now = new Date();
+    const start = new Date(now);
+    if (reportPeriod === 'daily') {
+      start.setHours(0, 0, 0, 0);
+    } else if (reportPeriod === 'weekly') {
+      start.setDate(now.getDate() - 6);
+      start.setHours(0, 0, 0, 0);
+    } else {
+      start.setDate(now.getDate() - 29);
+      start.setHours(0, 0, 0, 0);
+    }
+    const cutoff = start.getTime();
+    const scoped = orders.filter((o) => getTimestampMs(o.createdAt) >= cutoff);
+
+    const deliveredCollected = scoped.filter(
+      (o) => o.status === 'delivered' && o.paymentStatus === 'collected'
+    );
+    const deliveredUncollected = scoped.filter(
+      (o) => o.status === 'delivered' && o.paymentStatus === 'pending_collection'
+    );
+    const nonCancelled = scoped.filter((o) => o.status !== 'cancelled');
+    const cancelledList = scoped.filter((o) => o.status === 'cancelled');
+
+    return {
+      totalOrders: scoped.length,
+      cancelledCount: cancelledList.length,
+      grossSales: nonCancelled.reduce((s, o) => s + o.totalAmount, 0),
+      deliveryFeesTotal: nonCancelled.reduce((s, o) => s + o.deliveryFee, 0),
+      codCollectedTotal: deliveredCollected.reduce((s, o) => s + o.totalAmount, 0),
+      codUncollectedDeliveredTotal: deliveredUncollected.reduce((s, o) => s + o.totalAmount, 0),
+      deliveredCollected,
+      deliveredUncollected,
+    };
+  }, [orders, reportPeriod]);
+
+  // Order workflow actions — write directly to shared Firestore `/orders/{orderId}` first,
+  // confirm Firebase persistence, then mirror to backend SQL & send deduplicated notification + FCM push.
+  const updateOrderStatus = async (order: Order, nextStatus: OrderStatus, note: string) => {
+    if (!user) return;
+    setBusyId(order.id);
+    const cleanNote = sanitizeStr(note, FIELD_LIMITS.historyNote);
+    try {
+      const result = await adminUpdateOrderInFirestore({
+        order,
+        adminUid: user.uid,
+        action: 'status',
+        nextStatus,
+        note: cleanNote,
+      });
+
+      // Best-effort local SQL sync (never fails if order originated on another environment)
+      void apiRequest<Order>(`/api/admin/orders/${order.id}`, {
+        method: 'PATCH',
+        body: {
+          action: 'status',
+          status: nextStatus,
+          note: cleanNote,
+        },
+        requireAuth: true,
+      }).catch(() => {});
+
+      if (result.statusChanged) {
+        await ensureOrderNotification(
+          result.updatedOrder,
+          result.updatedOrder.status,
+          result.previousStatus
+        );
+        void triggerOrderStatusPush(
+          result.updatedOrder,
+          result.updatedOrder.status,
+          result.previousStatus
+        );
+      }
+
+      notify(`Order ${order.orderNumber} updated to ${ORDER_STATUS_META[nextStatus].label}`);
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const assignRiderToOrder = async (order: Order, riderId: string) => {
+    if (!user) return;
+    const rider = activeRiders.find((r) => r.id === riderId);
+    if (!rider) {
+      notify('Selected rider account is inactive or no longer registered.', 'error');
+      return;
+    }
+    const currentAssignedId = order.assignedRiderId || order.riderId || '';
+    if (currentAssignedId === rider.id) return;
+
+    if (!rider.isAvailable) {
+      notify(
+        `${rider.fullName} (${rider.riderId || rider.id}) is currently OFFLINE and cannot receive new assignments.`,
+        'error'
+      );
+      return;
+    }
+
+    setBusyId(order.id);
+    const isReassign = Boolean(currentAssignedId && currentAssignedId !== rider.id);
+    const previousRider = isReassign
+      ? riders.find((r) => r.id === currentAssignedId) || null
+      : null;
+
+    try {
+      await mirrorRiderToFirestore(rider);
+      const result = await adminUpdateOrderInFirestore({
+        order,
+        adminUid: user.uid,
+        action: 'assign_rider',
+        rider,
+      });
+
+      void apiRequest<Order>(`/api/admin/orders/${order.id}`, {
+        method: 'PATCH',
+        body: {
+          action: 'assign_rider',
+          riderId: rider.id,
+        },
+        requireAuth: true,
+      }).catch(() => {});
+
+      const runTag = Date.now().toString(36);
+      // Notify newly assigned rider inside their private Rider Notification Center + Push
+      void createRiderNotificationInFirestore({
+        notificationId: `assign_${order.id}_${rider.id}_${runTag}`,
+        rider,
+        type: isReassign ? 'reassignment' : 'assignment',
+        title: isReassign
+          ? `Order Reassigned to You: ${order.orderNumber}`
+          : `New Delivery Assigned: ${order.orderNumber}`,
+        message: `Deliver to ${order.deliveryAddress?.fullName || order.customerName || 'Customer'} in Brgy. ${order.deliveryAddress?.barangay || order.barangay || 'Bailen'}. COD Total: ${formatPHP(order.totalAmount)}.`,
+        relatedOrderId: order.id,
+        orderNumber: order.orderNumber,
+      });
+
+      if (rider.authUid || rider.uid) {
+        void apiRequest('/api/push/send', {
+          method: 'POST',
+          requireAuth: true,
+          body: {
+            kind: 'rider_assignment',
+            dedupeKey: `assign_${order.id}_${rider.id}_${runTag}`,
+            riderAuthUid: rider.authUid || rider.uid,
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            title: `New Delivery: ${order.orderNumber}`,
+            body: `Brgy. ${order.deliveryAddress?.barangay || order.barangay || 'Bailen'} · COD ${formatPHP(order.totalAmount)}`,
+          },
+        }).catch(() => {});
+      }
+
+      // If reassigned from a previous rider, notify them so they do not attempt pickup
+      if (previousRider) {
+        void createRiderNotificationInFirestore({
+          notificationId: `reassign_removed_${order.id}_${previousRider.id}_${runTag}`,
+          rider: previousRider,
+          type: 'reassignment',
+          title: `Order Reassigned: ${order.orderNumber}`,
+          message: `Order ${order.orderNumber} has been reassigned to ${rider.fullName} by BUHKARI HOUSE dispatch.`,
+          relatedOrderId: order.id,
+          orderNumber: order.orderNumber,
+        });
+      }
+
+      if (result.statusChanged) {
+        await ensureOrderNotification(
+          result.updatedOrder,
+          result.updatedOrder.status,
+          result.previousStatus
+        );
+        void triggerOrderStatusPush(
+          result.updatedOrder,
+          result.updatedOrder.status,
+          result.previousStatus
+        );
+      }
+
+      notify(
+        `${isReassign ? 'Reassigned' : 'Assigned'} ${order.orderNumber} to ${rider.fullName} (${rider.riderId || rider.id})`
+      );
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleResolveDeliveryIssue = async (order: Order) => {
+    setBusyId(order.id);
+    try {
+      await adminResolveDeliveryIssueInFirestore(order);
+      notify(`Delivery issue marked resolved for ${order.orderNumber}.`);
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmCancelOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelTarget || !user) return;
+    setBusyId(cancelTarget.id);
+    const reason = sanitizeStr(
+      cancelReason.trim() || 'Cancelled by restaurant admin',
+      FIELD_LIMITS.cancelReason
+    );
+    const assignedRiderDocId = cancelTarget.assignedRiderId || cancelTarget.riderId || '';
+    const assignedRiderObj = assignedRiderDocId
+      ? riders.find((r) => r.id === assignedRiderDocId) || null
+      : null;
+
+    try {
+      const result = await adminUpdateOrderInFirestore({
+        order: cancelTarget,
+        adminUid: user.uid,
+        action: 'cancel',
+        cancelReason: reason,
+      });
+
+      void apiRequest<Order>(`/api/admin/orders/${cancelTarget.id}`, {
+        method: 'PATCH',
+        body: {
+          action: 'cancel',
+          cancelReason: reason,
+        },
+        requireAuth: true,
+      }).catch(() => {});
+
+      if (assignedRiderObj) {
+        void createRiderNotificationInFirestore({
+          notificationId: `cancel_${cancelTarget.id}_${assignedRiderObj.id}`,
+          rider: assignedRiderObj,
+          type: 'cancellation',
+          title: `Order Cancelled: ${cancelTarget.orderNumber}`,
+          message: `Order ${cancelTarget.orderNumber} was cancelled by administration. Reason: ${reason}`,
+          relatedOrderId: cancelTarget.id,
+          orderNumber: cancelTarget.orderNumber,
+        });
+      }
+
+      if (result.statusChanged) {
+        await ensureOrderNotification(result.updatedOrder, 'cancelled', result.previousStatus);
+        void triggerOrderStatusPush(result.updatedOrder, 'cancelled', result.previousStatus);
+      }
+
+      notify(`Order ${cancelTarget.orderNumber} cancelled`);
+      setCancelTarget(null);
+      setCancelReason('');
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const adminMarkCodCollected = async (order: Order) => {
+    if (!user) return;
+    setBusyId(order.id);
+    try {
+      await adminUpdateOrderInFirestore({
+        order,
+        adminUid: user.uid,
+        action: 'collect_cod',
+      });
+
+      void apiRequest<Order>(`/api/admin/orders/${order.id}`, {
+        method: 'PATCH',
+        body: {
+          action: 'collect_cod',
+        },
+        requireAuth: true,
+      }).catch(() => {});
+
+      notify(`COD collection recorded for ${order.orderNumber}`);
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // Delivery Area Management (Bailen 14 Barangays Exclusive)
+  const handleSaveDeliveryArea = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const canonicalBarangay = normalizeBailenBarangay(areaForm.barangay);
+    const canonicalBarangayId = resolveBailenBarangayId(canonicalBarangay);
+    if (!canonicalBarangay || !canonicalBarangayId) {
+      notify(
+        'Please select one of the 14 official General Emilio Aguinaldo (Bailen), Cavite barangays.',
+        'error'
+      );
+      return;
+    }
+
+    if (areaForm.deliveryFee.trim() === '') {
+      notify(`Please enter the real delivery fee (PHP) for Brgy. ${canonicalBarangay}.`, 'error');
+      return;
+    }
+
+    const fee = Number(areaForm.deliveryFee);
+    const minOrder = Number(areaForm.minOrderAmount || 0);
+
+    if (
+      Number.isNaN(fee) ||
+      !Number.isFinite(fee) ||
+      fee < 0 ||
+      fee > 10000 ||
+      Number.isNaN(minOrder) ||
+      !Number.isFinite(minOrder) ||
+      minOrder < 0
+    ) {
+      notify('Please enter a valid delivery fee (0–10,000 PHP) and minimum order amount.', 'error');
+      return;
+    }
+
+    const existingTarget =
+      editingArea &&
+      resolveBailenBarangayId(
+        editingArea.barangayId || editingArea.barangayName || editingArea.barangay || editingArea.id
+      ) === canonicalBarangayId
+        ? editingArea
+        : deliveryAreas.find(
+            (a) =>
+              resolveBailenBarangayId(a.barangayId || a.barangayName || a.barangay || a.id) ===
+              canonicalBarangayId
+          ) ?? null;
+
+    setBusyId(canonicalBarangayId);
+    try {
+      const cleaned = {
+        barangayId: canonicalBarangayId,
+        barangayName: canonicalBarangay,
+        municipality: BAILEN_MUNICIPALITY,
+        province: BAILEN_PROVINCE,
+        city: BAILEN_MUNICIPALITY,
+        barangay: canonicalBarangay,
+        deliveryFee: Number(fee.toFixed(2)),
+        feeConfigured: true,
+        minOrderAmount: Number(minOrder.toFixed(2)),
+        estimatedTime: sanitizeStr(
+          areaForm.estimatedTime || '30–45 mins',
+          FIELD_LIMITS.estimatedTime
+        ),
+        isActive: areaForm.isActive,
+      };
+
+      const saved = existingTarget
+        ? await apiRequest<DeliveryArea>(`/api/admin/delivery-areas/${existingTarget.id}`, {
+            method: 'PUT',
+            body: cleaned,
+            requireAuth: true,
+          })
+        : await apiRequest<DeliveryArea>('/api/admin/delivery-areas', {
+            method: 'POST',
+            body: cleaned,
+            requireAuth: true,
+          });
+
+      await syncDeliveryAreaToFirestore(saved);
+      await onRefreshCatalog();
+      setEditingArea(saved);
+      setAreaForm({
+        province: BAILEN_PROVINCE,
+        city: BAILEN_MUNICIPALITY,
+        barangay: saved.barangayName || saved.barangay,
+        deliveryFee: String(saved.deliveryFee),
+        minOrderAmount: String(saved.minOrderAmount),
+        estimatedTime: saved.estimatedTime,
+        isActive: saved.isActive,
+      });
+      notify(
+        `Saved Brgy. ${saved.barangayName || saved.barangay} — Delivery Fee ${formatPHP(
+          saved.deliveryFee
+        )} (${saved.isActive ? 'Active' : 'Currently Not Available'})`
+      );
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const toggleAreaActive = async (area: DeliveryArea) => {
+    const canonicalBarangay =
+      normalizeBailenBarangay(area.barangayName || area.barangay || area.barangayId || area.id) ||
+      area.barangay;
+    const canonicalBarangayId =
+      resolveBailenBarangayId(area.barangayId || canonicalBarangay) || area.id;
+
+    if (!area.isActive && !area.feeConfigured) {
+      loadBarangayIntoForm(canonicalBarangay, true);
+      notify(
+        `Enter and save a delivery fee for Brgy. ${canonicalBarangay} before activating it for customer orders.`,
+        'error'
+      );
+      return;
+    }
+
+    setBusyId(canonicalBarangayId);
+    try {
+      const nextActive = !area.isActive;
+      const saved = await apiRequest<DeliveryArea>(`/api/admin/delivery-areas/${area.id}`, {
+        method: 'PUT',
+        body: {
+          barangayId: canonicalBarangayId,
+          barangayName: canonicalBarangay,
+          municipality: BAILEN_MUNICIPALITY,
+          province: BAILEN_PROVINCE,
+          city: BAILEN_MUNICIPALITY,
+          barangay: canonicalBarangay,
+          deliveryFee: area.deliveryFee,
+          feeConfigured: area.feeConfigured,
+          minOrderAmount: area.minOrderAmount,
+          estimatedTime: area.estimatedTime,
+          isActive: nextActive,
+        },
+        requireAuth: true,
+      });
+      await syncDeliveryAreaToFirestore(saved);
+      await onRefreshCatalog();
+      if (
+        editingArea &&
+        resolveBailenBarangayId(
+          editingArea.barangayId || editingArea.barangayName || editingArea.barangay
+        ) === canonicalBarangayId
+      ) {
+        setEditingArea(saved);
+        setAreaForm((f) => ({ ...f, isActive: saved.isActive }));
+      }
+      notify(
+        `Brgy. ${saved.barangayName || saved.barangay} ${
+          saved.isActive
+            ? 'is now Active and Available for Delivery'
+            : 'deactivated (Currently Not Available)'
+        }`
+      );
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // Menu Management CRUD (Dual-write: Cloud SQL for server-side COD checkout validation + Firestore for instant Customer Page sync)
+  const handleDishPhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingDishPhoto(true);
+    try {
+      const uploadedUrl = await uploadMenuDishPhoto(file);
+      setMenuForm((f) => ({ ...f, imageUrl: uploadedUrl }));
+      notify('Dish photo uploaded. Click Add Dish or Update Dish to publish live.');
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setUploadingDishPhoto(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleAddCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = sanitizeStr(newCategoryName, 40);
+    if (cleaned.length < 2) {
+      notify('Enter a category name of at least 2 characters.', 'error');
+      return;
+    }
+    if (categoryOptions.some((c) => c.toLowerCase() === cleaned.toLowerCase())) {
+      notify(`Category "${cleaned}" already exists.`, 'error');
+      return;
+    }
+    setSavingCategory(true);
+    try {
+      await seedDefaultCategoriesIfEmpty();
+      const nextSort = (categories.length + 1) * 10;
+      await saveCategoryToFirestore(cleaned, nextSort);
+      setNewCategoryName('');
+      notify(`Added category "${cleaned}" — live on Customer Page now.`);
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setSavingCategory(false);
+    }
+  };
+
+  const handleDeleteCategory = async (cat: MenuCategoryItem) => {
+    setBusyId(cat.id);
+    try {
+      await deleteCategoryFromFirestore(cat.id);
+      if (menuForm.category === cat.name) {
+        const remaining = categoryOptions.find((c) => c !== cat.name) || 'Bukhari';
+        setMenuForm((f) => ({ ...f, category: remaining }));
+      }
+      notify(`Removed category "${cat.name}" from menu filters.`);
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleLoadSignatureMenu = async () => {
+    setSeedingMenu(true);
+    try {
+      await apiRequest<{ count: number }>('/api/admin/menu/seed', {
+        method: 'POST',
+        body: { items: SIGNATURE_MENU_SEEDS },
+        requireAuth: true,
+      });
+      await seedDefaultCategoriesIfEmpty();
+      const freshItems = await apiRequest<MenuItem[]>('/api/menu');
+      for (const dish of freshItems) {
+        await saveMenuItemToFirestore(dish);
+      }
+      await onRefreshCatalog();
+      notify(`Published ${SIGNATURE_MENU_SEEDS.length} signature BUHKARI HOUSE dishes live to customers.`);
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setSeedingMenu(false);
+    }
+  };
+
+  const handleSaveMenuItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const price = Number(menuForm.price);
+    const sortOrder = Number(menuForm.sortOrder || 10);
+    if (
+      menuForm.name.trim().length < 2 ||
+      menuForm.description.trim().length < 4 ||
+      Number.isNaN(price) ||
+      price <= 0
+    ) {
+      notify('Please enter a valid dish name, description, and positive price.', 'error');
+      return;
+    }
+
+    setBusyId(editingMenu ? editingMenu.id : 'new_dish');
+    try {
+      const cleaned = {
+        name: sanitizeStr(menuForm.name, FIELD_LIMITS.menuName),
+        category: sanitizeStr(menuForm.category, 40) || categoryOptions[0] || 'Bukhari',
+        description: sanitizeStr(menuForm.description, FIELD_LIMITS.menuDescription),
+        price: Number(price.toFixed(2)),
+        servingSize: sanitizeStr(menuForm.servingSize || 'Good for 1', FIELD_LIMITS.servingSize),
+        imageUrl: sanitizeStr(menuForm.imageUrl, FIELD_LIMITS.imageUrl),
+        isAvailable: menuForm.isAvailable,
+        isFeatured: menuForm.isFeatured,
+        sortOrder: Number.isNaN(sortOrder) ? 10 : Math.max(0, Math.floor(sortOrder)),
+      };
+      if (editingMenu) {
+        const updated = await apiRequest<MenuItem>(`/api/admin/menu/${editingMenu.id}`, {
+          method: 'PUT',
+          body: cleaned,
+          requireAuth: true,
+        });
+        await saveMenuItemToFirestore(updated);
+        notify(`Updated "${cleaned.name}" — synced live to Customer Page.`);
+      } else {
+        const created = await apiRequest<MenuItem>('/api/admin/menu', {
+          method: 'POST',
+          body: cleaned,
+          requireAuth: true,
+        });
+        await saveMenuItemToFirestore(created);
+        notify(`Added "${cleaned.name}" — synced live to Customer Page.`);
+      }
+      await onRefreshCatalog();
+      setEditingMenu(null);
+      if (dishPhotoInputRef.current) {
+        dishPhotoInputRef.current.value = '';
+      }
+      setMenuForm({
+        name: '',
+        category: categoryOptions[0] || 'Bukhari',
+        description: '',
+        price: '',
+        servingSize: 'Good for 1',
+        imageUrl: IMAGE_PRESETS[0].url,
+        isAvailable: true,
+        isFeatured: false,
+        sortOrder: '10',
+      });
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const toggleMenuAvailability = async (item: MenuItem) => {
+    setBusyId(item.id);
+    try {
+      const updated = await apiRequest<MenuItem>(`/api/admin/menu/${item.id}`, {
+        method: 'PUT',
+        body: {
+          name: item.name,
+          category: item.category,
+          description: item.description,
+          price: item.price,
+          servingSize: item.servingSize,
+          imageUrl: item.imageUrl,
+          isAvailable: !item.isAvailable,
+          isFeatured: item.isFeatured,
+          sortOrder: item.sortOrder,
+        },
+        requireAuth: true,
+      });
+      await saveMenuItemToFirestore(updated);
+      await onRefreshCatalog();
+      notify(
+        !item.isAvailable
+          ? `${item.name} is now Available on Customer Page.`
+          : `${item.name} marked Sold Out and hidden from Customer Page.`
+      );
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const deleteMenuItem = async (item: MenuItem) => {
+    setBusyId(item.id);
+    try {
+      await apiRequest<{ ok: boolean }>(`/api/admin/menu/${item.id}`, {
+        method: 'DELETE',
+        requireAuth: true,
+      });
+      await deleteMenuItemFromFirestore(item.id);
+      if (editingMenu?.id === item.id) {
+        setEditingMenu(null);
+      }
+      await onRefreshCatalog();
+      notify(`Deleted ${item.name} — removed live from Customer Page.`);
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  // Export CSV report
+  const handleDownloadCsv = () => {
+    const rows = [
+      [
+        'Order Number',
+        'Date',
+        'Customer',
+        'Barangay',
+        'City',
+        'Rider',
+        'Status',
+        'Payment Method',
+        'Payment Status',
+        'Subtotal (PHP)',
+        'Delivery Fee (PHP)',
+        'Total (PHP)',
+        'COD Collected At',
+      ],
+      ...[...reportData.deliveredCollected, ...reportData.deliveredUncollected].map((o) => [
+        o.orderNumber,
+        formatDateTime(o.createdAt),
+        o.deliveryAddress.fullName,
+        o.deliveryAddress.barangay,
+        o.deliveryAddress.city,
+        o.riderName || 'Unassigned',
+        ORDER_STATUS_META[o.status].label,
+        o.paymentMethod,
+        o.paymentStatus === 'collected' ? 'Collected' : 'Uncollected',
+        o.subtotal.toFixed(2),
+        o.deliveryFee.toFixed(2),
+        o.totalAmount.toFixed(2),
+        o.codCollectedAtMs ? formatDateTime(o.codCollectedAtMs) : '',
+      ]),
+    ];
+
+    const csvContent = rows
+      .map((r) => r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `buhkari-house-cod-report-${reportPeriod}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#FAFAFA] text-[#141416] flex flex-col">
+      {/* Admin Top Bar */}
+      <header className="sticky top-0 z-30 bg-[#141416] text-white border-b border-zinc-800 pt-safe">
+        <div className="max-w-7xl mx-auto px-4 md:px-6 h-16 flex items-center justify-between gap-6">
+          <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
+            <img
+              src={BRAND_LOGO_URL}
+              alt="BUHKARI HOUSE crest"
+              className="w-9 h-9 rounded-full object-cover border border-amber-500/40"
+            />
+            <span className="font-display text-lg font-bold tracking-tight whitespace-nowrap shrink-0">
+              BUHKARI HOUSE Admin
+            </span>
+          </div>
+
+          <nav className="hidden lg:flex items-center gap-4 text-xs xl:text-sm font-medium text-zinc-300 overflow-x-auto">
+            {(
+              [
+                ['orders', 'Orders'],
+                ['ads', 'Ads'],
+                ['messages', 'Messages'],
+                ['promotions', 'Promotions'],
+                ['notifications', 'Notifications'],
+                ['areas', 'Areas'],
+                ['riders', 'Riders'],
+                ['menu', 'Menu'],
+                ['reports', 'Reports'],
+                ['android', 'Android'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setActiveTab(key)}
+                className={`py-1 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                  activeTab === key
+                    ? 'text-amber-300 font-semibold border-b-2 border-amber-400'
+                    : 'hover:text-white'
+                }`}
+              >
+                <span>{label}</span>
+                {key === 'messages' && totalUnreadCustomerMessages > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                    {totalUnreadCustomerMessages > 99 ? '99+' : totalUnreadCustomerMessages}
+                  </span>
+                )}
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {isRider && (
+              <button
+                type="button"
+                onClick={() => onSwitchPortal('rider')}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-zinc-800 text-zinc-100 text-xs font-semibold hover:bg-zinc-700 whitespace-nowrap shrink-0"
+              >
+                Rider Portal
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onSwitchPortal('customer')}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#B91C1C] flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Store className="w-3.5 h-3.5" />
+              <span>Customer App</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile/Tablet scrollable admin tab strip */}
+        <div className="lg:hidden border-t border-zinc-800 px-4 py-2 flex items-center gap-2 overflow-x-auto">
+          {(
+            [
+              ['orders', 'Orders'],
+              ['ads', 'Ads'],
+              ['messages', 'Messages'],
+              ['promotions', 'Promotions'],
+              ['notifications', 'Notifications'],
+              ['areas', 'Areas'],
+              ['riders', 'Riders'],
+              ['menu', 'Menu'],
+              ['reports', 'Reports'],
+              ['android', 'Android'],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setActiveTab(key)}
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+                activeTab === key
+                  ? 'bg-amber-500 text-zinc-950'
+                  : 'bg-zinc-900 text-zinc-300'
+              }`}
+            >
+              <span>{label}</span>
+              {key === 'messages' && totalUnreadCustomerMessages > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                  {totalUnreadCustomerMessages > 99 ? '99+' : totalUnreadCustomerMessages}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {/* Feedback Banner */}
+      {feedback && (
+        <div className="max-w-7xl w-full mx-auto px-4 md:px-6 pt-4">
+          <div
+            className={`rounded-xl px-4 py-3 text-sm font-medium flex items-center justify-between gap-3 border ${
+              feedback.tone === 'error'
+                ? 'bg-red-50 border-red-200 text-[#991B1B]'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {feedback.tone === 'error' ? (
+                <AlertCircle className="w-4 h-4 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              aria-label="Close message"
+              className="p-1 opacity-70 hover:opacity-100"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 md:px-6 py-6 space-y-6">
+        {/* ================= ORDERS DISPATCH & LIVE KPI DASHBOARD ================= */}
+        {activeTab === 'orders' && (
+          <div className="space-y-6">
+            {/* KPI Grid */}
+            <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+              <KpiCard label="Orders Today" value={String(metrics.ordersToday)} />
+              <KpiCard
+                label="Pending Review"
+                value={String(metrics.pending)}
+                highlight={metrics.pending > 0}
+              />
+              <KpiCard label="Confirmed" value={String(metrics.confirmed)} />
+              <KpiCard label="Preparing / Ready" value={String(metrics.preparing)} />
+              <KpiCard label="Active Deliveries" value={String(metrics.activeDeliveries)} />
+              <KpiCard label="Completed Deliveries" value={String(metrics.completed)} />
+              <KpiCard label="Cancelled Orders" value={String(metrics.cancelled)} />
+              <KpiCard label="Total Sales" value={formatPHP(metrics.totalSales)} mono />
+              <KpiCard
+                label="COD Collected"
+                value={formatPHP(metrics.codCollected)}
+                mono
+                tone="emerald"
+              />
+              <KpiCard
+                label="Outstanding COD"
+                value={formatPHP(metrics.codOutstanding)}
+                mono
+                tone={metrics.codOutstanding > 0 ? 'amber' : 'default'}
+              />
+            </section>
+
+            {/* Quick Setup Reminders */}
+            {(activeBailenAreasCount === 0 || menuItems.length === 0 || activeRiders.length === 0) && (
+              <section className="bg-white border border-zinc-200 rounded-2xl p-5 space-y-3">
+                <h2 className="text-sm font-bold text-zinc-900">Operations Setup Checklist</h2>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('menu')}
+                    className="p-3.5 rounded-xl border border-zinc-200 hover:border-zinc-400 text-left flex items-center justify-between"
+                  >
+                    <div>
+                      <p className="font-semibold text-zinc-900">1. Menu Catalog</p>
+                      <p className="text-zinc-500 mt-0.5">
+                        {menuItems.length > 0
+                          ? `${menuItems.length} dishes live`
+                          : 'Publish BUHKARI HOUSE dishes'}
+                      </p>
+                    </div>
+                    <UtensilsCrossed className="w-4 h-4 text-zinc-400" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('areas')}
+                    className="p-3.5 rounded-xl border border-zinc-200 hover:border-zinc-400 text-left flex items-center justify-between"
+                  >
+                    <div>
+                      <p className="font-semibold text-zinc-900">2. Bailen Delivery Areas</p>
+                      <p className="text-zinc-500 mt-0.5">
+                        {activeBailenAreasCount > 0
+                          ? `${activeBailenAreasCount} of 14 Bailen barangays active`
+                          : 'Set fees & activate Bailen barangays'}
+                      </p>
+                    </div>
+                    <MapPin className="w-4 h-4 text-zinc-400" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('riders')}
+                    className="p-3.5 rounded-xl border border-zinc-200 hover:border-zinc-400 text-left flex items-center justify-between"
+                  >
+                    <div>
+                      <p className="font-semibold text-zinc-900">3. Delivery Riders</p>
+                      <p className="text-zinc-500 mt-0.5">
+                        {activeRiders.length > 0
+                          ? `${activeRiders.length} active riders`
+                          : 'Register rider accounts'}
+                      </p>
+                    </div>
+                    <Users className="w-4 h-4 text-zinc-400" />
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {/* Order Queue Filter Bar */}
+            <section className="space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <h1 className="font-display text-2xl font-bold text-zinc-900">
+                  Live Delivery Queue
+                </h1>
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                  {(
+                    [
+                      ['active', `Active Queue (${metrics.activeQueue})`],
+                      ['placed', `Order Placed (${metrics.pending})`],
+                      ['confirmed', `Confirmed (${metrics.confirmed})`],
+                      ['preparing', `Preparing (${metrics.preparingOnly})`],
+                      ['ready_for_delivery', `Ready (${metrics.readyForDelivery})`],
+                      ['out_for_delivery', `Out for Delivery (${metrics.outForDelivery})`],
+                      ['delivered', `Delivered (${metrics.completed})`],
+                      ['cancelled', `Cancelled (${metrics.cancelled})`],
+                      ['all', `All History (${orders.length})`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setOrderFilter(key)}
+                      className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 ${
+                        orderFilter === key
+                          ? 'bg-[#141416] text-white'
+                          : 'bg-white border border-zinc-200 text-zinc-600 hover:bg-zinc-50'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {ordersListenerError && (
+                <div className="bg-red-50 border border-red-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 text-sm text-red-900">
+                    <AlertCircle className="w-5 h-5 text-[#991B1B] shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-semibold">Live Delivery Queue connection interrupted</p>
+                      <p className="text-xs text-red-800 mt-0.5">{ordersListenerError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOrdersListenerKey((k) => k + 1)}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D] shrink-0"
+                  >
+                    Reconnect Live Queue
+                  </button>
+                </div>
+              )}
+
+              {loadingOrders && orders.length === 0 ? (
+                <div className="h-40 bg-white border border-zinc-200 rounded-2xl animate-pulse" />
+              ) : filteredOrders.length === 0 ? (
+                <div className="bg-white border border-zinc-200 rounded-2xl p-10 text-center space-y-2">
+                  <Package className="w-9 h-9 text-zinc-400 mx-auto" />
+                  <p className="text-base font-semibold text-zinc-900">
+                    {orderFilter === 'active'
+                      ? 'No active orders in the Live Delivery Queue'
+                      : 'No orders in this filter'}
+                  </p>
+                  <p className="text-sm text-zinc-500">
+                    {orderFilter === 'active'
+                      ? 'New Cash on Delivery customer orders appear here automatically in real time. Completed and cancelled orders are stored in Delivered / Cancelled history.'
+                      : 'New Cash on Delivery customer orders appear here in real time.'}
+                  </p>
+                  {orderFilter === 'active' && orders.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setOrderFilter('all')}
+                      className="mt-2 inline-flex items-center justify-center min-h-[40px] px-4 py-2 rounded-xl border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                    >
+                      View All {orders.length} Historical Orders
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {filteredOrders.map((order) => {
+                    const isBusy = busyId === order.id;
+                    const statusMeta = ORDER_STATUS_META[order.status] || ORDER_STATUS_META.placed;
+                    const customerPhone =
+                      order.customerPhone || order.deliveryAddress.mobileNumber || 'No phone';
+                    return (
+                      <article
+                        key={order.id}
+                        className="bg-white border border-zinc-200 rounded-2xl p-5 space-y-4"
+                      >
+                        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 pb-4 border-b border-zinc-100">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500">
+                              <span className="font-mono-num text-sm font-bold text-zinc-900">
+                                {order.orderNumber}
+                              </span>
+                              <span className="font-mono-num text-[11px] text-zinc-400">
+                                ({order.orderId || order.id})
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>{formatDateTime(order.createdAt)}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-semibold text-[#991B1B]">
+                                {statusMeta.label}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-semibold text-zinc-700">
+                                {order.paymentMethod || 'COD'} (Cash on Delivery)
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span
+                                className={`font-semibold ${
+                                  order.paymentStatus === 'collected'
+                                    ? 'text-emerald-700'
+                                    : 'text-amber-700'
+                                }`}
+                              >
+                                {order.paymentStatus === 'collected'
+                                  ? 'Paid / Collected'
+                                  : 'Pending Collection'}
+                              </span>
+                            </div>
+                            <p className="text-sm font-semibold text-zinc-900">
+                              {order.customerName || order.deliveryAddress.fullName} ·{' '}
+                              <span className="font-mono-num font-normal text-zinc-600">
+                                {customerPhone}
+                              </span>
+                            </p>
+                            <p className="text-xs text-zinc-700 leading-relaxed">
+                              <strong className="text-zinc-900">
+                                Brgy. {order.barangay || order.deliveryAddress.barangay}
+                              </strong>{' '}
+                              · {formatCompleteDeliveryAddress(order.deliveryAddress)}
+                            </p>
+                            {order.deliveryAddress.landmark && (
+                              <p className="text-xs text-zinc-600">
+                                Landmark: <strong>{order.deliveryAddress.landmark}</strong>
+                              </p>
+                            )}
+                            {order.deliveryAddress.instructions && (
+                              <p className="text-xs text-amber-800">
+                                Note: {order.deliveryAddress.instructions}
+                              </p>
+                            )}
+                            {order.status === 'cancelled' && order.cancelReason && (
+                              <p className="text-xs text-[#991B1B] font-medium">
+                                Cancelled: {order.cancelReason}
+                              </p>
+                            )}
+                            {order.deliveryIssueReason && order.deliveryIssueResolved === false && (
+                              <div className="mt-2 rounded-xl bg-amber-50 border border-amber-300 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                                <div className="flex items-start gap-1.5">
+                                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                                  <span>
+                                    <strong>Rider Reported Issue:</strong>{' '}
+                                    {order.deliveryIssueReason.replace(/_/g, ' ')}
+                                    {order.deliveryIssueNote ? ` — ${order.deliveryIssueNote}` : ''}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleResolveDeliveryIssue(order)}
+                                  className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-bold"
+                                >
+                                  Mark Resolved
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="md:text-right shrink-0 space-y-0.5">
+                            <p className="text-xs text-zinc-500">Total COD Payable</p>
+                            <p className="font-mono-num text-xl font-bold text-zinc-900">
+                              {formatPHP(order.totalAmount)}
+                            </p>
+                            <p className="text-xs text-zinc-500 font-mono-num">
+                              Subtotal {formatPHP(order.subtotal)} + Delivery{' '}
+                              {formatPHP(order.deliveryFee)}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Items List */}
+                        <div className="text-xs text-zinc-700 flex flex-wrap gap-x-4 gap-y-1">
+                          {order.items.map((item) => (
+                            <span key={`${order.id}_${item.menuItemId}`}>
+                              <strong className="font-mono-num">{item.quantity}×</strong>{' '}
+                              {item.name} ({formatPHP(item.lineTotal)})
+                            </span>
+                          ))}
+                        </div>
+
+                        {/* Workflow Action Bar */}
+                        <div className="pt-3 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {order.status === 'placed' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  updateOrderStatus(
+                                    order,
+                                    'confirmed',
+                                    'Order confirmed by BUHKARI HOUSE kitchen'
+                                  )
+                                }
+                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D] disabled:opacity-50"
+                              >
+                                Confirm Order
+                              </button>
+                            )}
+
+                            {order.status === 'confirmed' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  updateOrderStatus(
+                                    order,
+                                    'preparing',
+                                    'Kitchen started preparing your food'
+                                  )
+                                }
+                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#141416] text-white text-xs font-bold hover:bg-zinc-800 disabled:opacity-50"
+                              >
+                                Start Preparing Food
+                              </button>
+                            )}
+
+                            {order.status === 'preparing' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  updateOrderStatus(
+                                    order,
+                                    'ready_for_delivery',
+                                    'Order is packed hot and ready for delivery pickup'
+                                  )
+                                }
+                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#141416] text-white text-xs font-bold hover:bg-zinc-800 disabled:opacity-50"
+                              >
+                                Mark as Ready for Delivery
+                              </button>
+                            )}
+
+                            {(order.status === 'ready_for_delivery' ||
+                              order.status === 'rider_assigned') && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  updateOrderStatus(
+                                    order,
+                                    'out_for_delivery',
+                                    'Order dispatched — Out for Delivery'
+                                  )
+                                }
+                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D] disabled:opacity-50"
+                              >
+                                Mark Out for Delivery
+                              </button>
+                            )}
+
+                            {(order.status === 'ready_for_delivery' ||
+                              order.status === 'rider_assigned' ||
+                              order.status === 'out_for_delivery') && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  updateOrderStatus(
+                                    order,
+                                    'delivered',
+                                    'Order marked as delivered by BUHKARI HOUSE admin'
+                                  )
+                                }
+                                className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 disabled:opacity-50 flex items-center gap-1.5"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Mark as Delivered</span>
+                              </button>
+                            )}
+
+                            {/* Rider Assignment / Reassignment Selector (Excludes OFFLINE & Inactive Riders for New Assignments) */}
+                            {order.status !== 'delivered' &&
+                              order.status !== 'cancelled' &&
+                              order.status !== 'placed' && (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <select
+                                    aria-label="Assign delivery rider"
+                                    disabled={isBusy || activeRiders.length === 0}
+                                    value={order.assignedRiderId || order.riderId || ''}
+                                    onChange={(e) => {
+                                      if (e.target.value) {
+                                        void assignRiderToOrder(order, e.target.value);
+                                      }
+                                    }}
+                                    className="min-h-[42px] px-3 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 focus:outline-none focus:border-[#991B1B]"
+                                  >
+                                    <option value="">
+                                      {activeRiders.filter((r) => r.isAvailable).length === 0
+                                        ? 'No ONLINE riders available'
+                                        : 'Assign Online Rider...'}
+                                    </option>
+                                    {activeRiders.map((r) => {
+                                      const activeLoad = orders.filter(
+                                        (o) =>
+                                          (o.assignedRiderId || o.riderId) === r.id &&
+                                          (o.status === 'ready_for_delivery' ||
+                                            o.status === 'rider_assigned' ||
+                                            o.status === 'out_for_delivery')
+                                      ).length;
+                                      const workloadLabel =
+                                        activeLoad === 0
+                                          ? 'Idle'
+                                          : activeLoad <= 2
+                                          ? 'Light'
+                                          : 'Busy';
+                                      const isCurrentlyAssigned =
+                                        (order.assignedRiderId || order.riderId) === r.id;
+                                      return (
+                                        <option
+                                          key={r.id}
+                                          value={r.id}
+                                          disabled={!r.isAvailable && !isCurrentlyAssigned}
+                                        >
+                                          {r.fullName} ({r.riderId || r.id} ·{' '}
+                                          {r.isAvailable ? 'ONLINE' : 'OFFLINE'} · {activeLoad}{' '}
+                                          active · {workloadLabel})
+                                        </option>
+                                      );
+                                    })}
+                                  </select>
+                                  {(order.assignedRiderId || order.riderId) && (
+                                    <span className="text-xs text-zinc-500">
+                                      {order.riderAcknowledged
+                                        ? 'Rider acknowledged'
+                                        : 'Awaiting rider pickup'}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                            {/* Admin COD Reconciliation for Delivered Unpaid Orders */}
+                            {order.status === 'delivered' &&
+                              order.paymentStatus === 'pending_collection' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => adminMarkCodCollected(order)}
+                                  className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 disabled:opacity-50 flex items-center gap-1.5"
+                                >
+                                  <Banknote className="w-4 h-4" />
+                                  <span>Verify COD Collected</span>
+                                </button>
+                              )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            {getOrderCoordinates(order) && (
+                              <button
+                                type="button"
+                                onClick={() => setMapLocationOrder(order)}
+                                className="min-h-[40px] px-3 py-2 rounded-xl bg-[#141416] text-amber-300 text-xs font-bold hover:bg-zinc-800 flex items-center gap-1.5"
+                              >
+                                <MapPin className="w-3.5 h-3.5" />
+                                <span>VIEW CUSTOMER LOCATION</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setDetailOrderId(order.id)}
+                              className="min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>View Details</span>
+                            </button>
+                            {order.status !== 'delivered' && order.status !== 'cancelled' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => {
+                                  setCancelTarget(order);
+                                  setCancelReason('');
+                                }}
+                                className="min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-600 hover:text-[#991B1B] hover:border-red-200"
+                              >
+                                Cancel Order
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* ================= HOMEPAGE ADS SLIDESHOW MANAGER ================= */}
+        {activeTab === 'ads' && (
+          <AdminAdsManager onNotify={notify} onRefreshCatalog={onRefreshCatalog} />
+        )}
+
+        {/* ================= BAILEN 14-BARANGAY DELIVERY AREA MANAGEMENT ================= */}
+        {activeTab === 'areas' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <section
+              ref={areaFormRef}
+              className="lg:col-span-5 bg-white border border-zinc-200 rounded-2xl p-6 space-y-4 lg:sticky lg:top-24"
+            >
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#991B1B]">
+                  Exclusive Service Area
+                </p>
+                <h1 className="font-display text-xl font-bold text-zinc-900 mt-0.5">
+                  Configure Barangay Delivery Fee
+                </h1>
+                <p className="text-xs text-zinc-500 mt-1">
+                  BUHKARI HOUSE delivers exclusively within General Emilio Aguinaldo (Bailen),
+                  Cavite. Set each barangay&apos;s real delivery fee and availability below —
+                  changes sync immediately with Customer Checkout.
+                </p>
+              </div>
+
+              <form onSubmit={handleSaveDeliveryArea} className="space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <span className="text-xs font-medium text-zinc-600">Province (Locked)</span>
+                    <div className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 bg-zinc-50 text-sm font-semibold text-zinc-800 flex items-center">
+                      {BAILEN_PROVINCE}
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <span className="text-xs font-medium text-zinc-600">Municipality (Locked)</span>
+                    <div className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 bg-zinc-50 text-xs font-semibold text-zinc-800 flex items-center leading-tight">
+                      {BAILEN_MUNICIPALITY}
+                    </div>
+                  </div>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-zinc-700">
+                    Barangay (14 Official Bailen Barangays) *
+                  </span>
+                  <select
+                    required
+                    value={areaForm.barangay}
+                    onChange={(e) => loadBarangayIntoForm(e.target.value, false)}
+                    className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl border border-zinc-300 bg-white text-sm font-semibold text-zinc-900 focus:outline-none focus:border-[#991B1B]"
+                  >
+                    {BAILEN_BARANGAYS.map((brgy, index) => {
+                      const matched = bailenAreaRows[index]?.area;
+                      const feeTag = matched?.feeConfigured
+                        ? ` — ${formatPHP(matched.deliveryFee)}`
+                        : ' — Fee not set';
+                      return (
+                        <option key={brgy} value={brgy}>
+                          {index + 1}. {brgy}
+                          {feeTag}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </label>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-zinc-700">
+                      Delivery Fee (PHP) *
+                    </span>
+                    <input
+                      required
+                      type="number"
+                      min={0}
+                      max={10000}
+                      step="1"
+                      placeholder="Enter fee"
+                      value={areaForm.deliveryFee}
+                      onChange={(e) =>
+                        setAreaForm((f) => ({ ...f, deliveryFee: e.target.value }))
+                      }
+                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm font-mono-num focus:outline-none focus:border-[#991B1B]"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-zinc-700">
+                      Minimum Order (PHP)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={50000}
+                      step="1"
+                      placeholder="0"
+                      value={areaForm.minOrderAmount}
+                      onChange={(e) =>
+                        setAreaForm((f) => ({ ...f, minOrderAmount: e.target.value }))
+                      }
+                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm font-mono-num focus:outline-none focus:border-[#991B1B]"
+                    />
+                  </label>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-zinc-700">
+                    Estimated Delivery Time *
+                  </span>
+                  <input
+                    required
+                    minLength={2}
+                    maxLength={FIELD_LIMITS.estimatedTime}
+                    placeholder="30–45 mins"
+                    value={areaForm.estimatedTime}
+                    onChange={(e) =>
+                      setAreaForm((f) => ({ ...f, estimatedTime: e.target.value }))
+                    }
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+                  />
+                </label>
+
+                <label className="flex items-center gap-2.5 py-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={areaForm.isActive}
+                    onChange={(e) => setAreaForm((f) => ({ ...f, isActive: e.target.checked }))}
+                    className="w-4 h-4 accent-[#991B1B]"
+                  />
+                  <span className="text-sm text-zinc-700">
+                    Active for customer delivery in Brgy. {areaForm.barangay}
+                  </span>
+                </label>
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="submit"
+                    disabled={Boolean(busyId)}
+                    className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#7F1D1D] disabled:opacity-50"
+                  >
+                    {busyId ? 'Saving...' : `Save Brgy. ${areaForm.barangay}`}
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section className="lg:col-span-7 bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-zinc-100">
+                <div>
+                  <h2 className="font-display text-xl font-bold text-zinc-900">
+                    Bailen Delivery Areas (14 Barangays)
+                  </h2>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    {BAILEN_MUNICIPALITY}, {BAILEN_PROVINCE}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200">
+                    {activeBailenAreasCount} Active
+                  </span>
+                  <span className="px-2.5 py-1 rounded-lg bg-zinc-100 text-zinc-700">
+                    {configuredBailenAreasCount} / 14 Fee Set
+                  </span>
+                </div>
+              </div>
+
+              <div className="divide-y divide-zinc-100">
+                {bailenAreaRows.map(({ barangayId, barangay, area, orderCount }, idx) => {
+                  const isSelected = resolveBailenBarangayId(areaForm.barangay) === barangayId;
+                  const feeConfigured = Boolean(area?.feeConfigured);
+                  const isActive = Boolean(area?.isActive);
+                  const isBusyRow = busyId === barangayId || Boolean(area && busyId === area.id);
+
+                  return (
+                    <div
+                      key={barangayId}
+                      className={`py-4 px-3 -mx-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                        isSelected ? 'bg-amber-50/60' : 'hover:bg-zinc-50/70'
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono-num text-xs font-bold text-zinc-400 w-5">
+                            {idx + 1}.
+                          </span>
+                          <p className="text-sm font-bold text-zinc-900">Brgy. {barangay}</p>
+                          <span
+                            className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                              isActive && feeConfigured
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : isActive && !feeConfigured
+                                ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                : feeConfigured
+                                ? 'bg-red-50 text-[#991B1B] border border-red-200'
+                                : 'bg-zinc-100 text-zinc-600 border border-zinc-200'
+                            }`}
+                          >
+                            {isActive && feeConfigured
+                              ? 'Active'
+                              : isActive && !feeConfigured
+                              ? 'Active · Fee Missing'
+                              : feeConfigured
+                              ? 'Currently Not Available'
+                              : 'Fee Not Set'}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pl-7 text-xs text-zinc-500">
+                          <span>
+                            Delivery Fee:{' '}
+                            {feeConfigured && area ? (
+                              <strong className="font-mono-num text-zinc-900">
+                                {formatPHP(area.deliveryFee)}
+                              </strong>
+                            ) : (
+                              <strong className="text-amber-800">Not set yet</strong>
+                            )}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            Orders:{' '}
+                            <strong className="font-mono-num text-zinc-900">{orderCount}</strong>
+                          </span>
+                          {feeConfigured && area && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                Min{' '}
+                                <strong className="font-mono-num text-zinc-800">
+                                  {formatPHP(area.minOrderAmount)}
+                                </strong>
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>Est. {area.estimatedTime}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 pl-7 sm:pl-0 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isBusyRow}
+                          onClick={() => loadBarangayIntoForm(barangay, true)}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-100 flex items-center gap-1.5"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusyRow || !area}
+                          onClick={() => {
+                            if (area) void toggleAreaActive(area);
+                          }}
+                          className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-50 ${
+                            isActive
+                              ? 'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                              : feeConfigured
+                              ? 'border-emerald-200 bg-emerald-700 text-white hover:bg-emerald-800'
+                              : 'border-zinc-200 bg-zinc-100 text-zinc-700 hover:bg-zinc-200'
+                          }`}
+                        >
+                          {isActive ? 'Deactivate' : feeConfigured ? 'Activate' : 'Set Fee'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* ================= RIDER MANAGEMENT ================= */}
+        {activeTab === 'riders' && user && (
+          <AdminRiderManagementPanel
+            riders={riders}
+            orders={orders}
+            codCollections={codCollections}
+            adminUid={user.uid}
+            onNotify={notify}
+            onRefreshAdmin={() => refreshAdminData(true)}
+          />
+        )}
+
+        {/* ================= MENU CATALOG MANAGER ================= */}
+        {activeTab === 'menu' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <section className="lg:col-span-5 bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h1 className="font-display text-xl font-bold text-zinc-900">
+                    {editingMenu ? 'Edit Menu Dish' : 'Add Menu Dish'}
+                  </h1>
+                  <p className="text-xs text-zinc-500 mt-1">
+                    Prices set here are strictly validated on the server during checkout.
+                  </p>
+                </div>
+              </div>
+
+              {menuItems.length === 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-2.5">
+                  <p className="text-xs font-semibold text-amber-950">
+                    Quick Start: Publish BUHKARI HOUSE Signature Menu
+                  </p>
+                  <p className="text-xs text-amber-800">
+                    Loads 8 authentic Bukhari, Biryani, Kabsa, Mandi, and Sides dishes with photography into the live menu. You can edit any price or dish afterward.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={seedingMenu}
+                    onClick={handleLoadSignatureMenu}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-amber-900 text-white text-xs font-bold hover:bg-amber-950 disabled:opacity-50"
+                  >
+                    {seedingMenu ? 'Publishing Signature Menu...' : 'Publish Signature Menu (8 Dishes)'}
+                  </button>
+                </div>
+              )}
+
+              <form onSubmit={handleSaveMenuItem} className="space-y-3.5">
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-zinc-700">Dish Name *</span>
+                  <input
+                    required
+                    minLength={2}
+                    maxLength={FIELD_LIMITS.menuName}
+                    placeholder="Signature Chicken Bukhari"
+                    value={menuForm.name}
+                    onChange={(e) => setMenuForm((f) => ({ ...f, name: e.target.value }))}
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+                  />
+                </label>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-zinc-700">Category *</span>
+                    <select
+                      value={menuForm.category}
+                      onChange={(e) =>
+                        setMenuForm((f) => ({ ...f, category: e.target.value as MenuCategory }))
+                      }
+                      className="w-full min-h-[44px] px-3 py-2.5 rounded-xl border border-zinc-200 bg-white text-sm focus:outline-none focus:border-[#991B1B]"
+                    >
+                      {Array.from(new Set([...categoryOptions, menuForm.category].filter(Boolean))).map(
+                        (c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        )
+                      )}
+                    </select>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-zinc-700">Price (PHP) *</span>
+                    <input
+                      required
+                      type="number"
+                      min={1}
+                      max={100000}
+                      step="1"
+                      placeholder="265"
+                      value={menuForm.price}
+                      onChange={(e) => setMenuForm((f) => ({ ...f, price: e.target.value }))}
+                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm font-mono-num focus:outline-none focus:border-[#991B1B]"
+                    />
+                  </label>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-zinc-700">Serving Size *</span>
+                  <input
+                    required
+                    maxLength={FIELD_LIMITS.servingSize}
+                    placeholder="Good for 1"
+                    value={menuForm.servingSize}
+                    onChange={(e) => setMenuForm((f) => ({ ...f, servingSize: e.target.value }))}
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-zinc-700">Description *</span>
+                  <textarea
+                    required
+                    rows={3}
+                    minLength={4}
+                    maxLength={FIELD_LIMITS.menuDescription}
+                    placeholder="Describe spices, rice, and accompaniments..."
+                    value={menuForm.description}
+                    onChange={(e) => setMenuForm((f) => ({ ...f, description: e.target.value }))}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+                  />
+                </label>
+
+                <div className="space-y-2.5">
+                  <span className="text-xs font-medium text-zinc-700 block">Dish Photo</span>
+
+                  <input
+                    ref={dishPhotoInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={handleDishPhotoSelected}
+                    className="hidden"
+                  />
+
+                  <button
+                    type="button"
+                    disabled={uploadingDishPhoto}
+                    onClick={() => dishPhotoInputRef.current?.click()}
+                    className="w-full min-h-[46px] px-4 py-2.5 rounded-xl border border-dashed border-zinc-300 hover:border-[#991B1B] bg-zinc-50 hover:bg-red-50/40 text-xs font-semibold text-zinc-700 flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                  >
+                    {uploadingDishPhoto ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin text-[#991B1B]" />
+                        <span>Uploading dish photo...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="w-4 h-4 text-[#991B1B]" />
+                        <span>Upload Dish Photo (JPG, PNG, WebP · max 5 MB)</span>
+                      </>
+                    )}
+                  </button>
+
+                  {menuForm.imageUrl && (
+                    <div className="rounded-xl overflow-hidden border border-zinc-200 bg-zinc-50 p-2 flex items-center gap-3">
+                      <FoodImage
+                        src={menuForm.imageUrl}
+                        alt={menuForm.name || 'Dish preview'}
+                        aspectClass="w-16 h-16 rounded-lg shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-zinc-800">Selected Dish Photo</p>
+                        <p className="text-[11px] text-zinc-500 truncate">
+                          {menuForm.imageUrl.startsWith('fsmedia://')
+                            ? 'Uploaded to shared cloud photo library'
+                            : menuForm.imageUrl}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-zinc-500">
+                      Or choose a kitchen photo preset
+                    </span>
+                    <select
+                      value={
+                        IMAGE_PRESETS.some((p) => p.url === menuForm.imageUrl)
+                          ? menuForm.imageUrl
+                          : ''
+                      }
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setMenuForm((f) => ({ ...f, imageUrl: e.target.value }));
+                        }
+                      }}
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-zinc-200 bg-white text-xs text-zinc-700 focus:outline-none focus:border-[#991B1B]"
+                    >
+                      <option value="">Custom uploaded photo / URL</option>
+                      {IMAGE_PRESETS.map((p) => (
+                        <option key={p.url} value={p.url}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <label className="flex items-center gap-2 cursor-pointer text-sm text-zinc-700">
+                  <input
+                    type="checkbox"
+                    checked={menuForm.isAvailable}
+                    onChange={(e) => setMenuForm((f) => ({ ...f, isAvailable: e.target.checked }))}
+                    className="w-4 h-4 accent-[#991B1B]"
+                  />
+                  <span>Available for ordering (visible on Customer Page)</span>
+                </label>
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="submit"
+                    disabled={Boolean(busyId) || uploadingDishPhoto}
+                    className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#7F1D1D] flex items-center justify-center gap-1.5 disabled:opacity-50"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>{editingMenu ? 'Update Dish' : 'Add Dish to Menu'}</span>
+                  </button>
+                  {editingMenu && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingMenu(null);
+                        setMenuForm({
+                          name: '',
+                          category: categoryOptions[0] || 'Bukhari',
+                          description: '',
+                          price: '',
+                          servingSize: 'Good for 1',
+                          imageUrl: IMAGE_PRESETS[0].url,
+                          isAvailable: true,
+                          isFeatured: false,
+                          sortOrder: '10',
+                        });
+                      }}
+                      className="min-h-[46px] px-4 py-2.5 rounded-xl border border-zinc-200 text-sm font-semibold text-zinc-700"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              {/* Dynamic Menu Categories Manager */}
+              <div className="pt-5 border-t border-zinc-200 space-y-3">
+                <div className="flex items-center gap-2">
+                  <Tag className="w-4 h-4 text-[#991B1B]" />
+                  <h2 className="text-sm font-bold text-zinc-900">Menu Categories</h2>
+                </div>
+                <p className="text-[11px] text-zinc-500">
+                  Add or remove menu categories — customer category filter tabs update automatically.
+                </p>
+                <form onSubmit={handleAddCategory} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    minLength={2}
+                    maxLength={40}
+                    placeholder="e.g., Grilled Specialties"
+                    value={newCategoryName}
+                    onChange={(e) => setNewCategoryName(e.target.value)}
+                    className="flex-1 min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 text-xs focus:outline-none focus:border-[#991B1B]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingCategory || newCategoryName.trim().length < 2}
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#141416] text-white text-xs font-semibold hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {savingCategory ? 'Adding...' : 'Add'}
+                  </button>
+                </form>
+                <div className="flex flex-wrap gap-1.5">
+                  {categories.map((cat) => (
+                    <span
+                      key={cat.id}
+                      className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg bg-zinc-100 border border-zinc-200 text-xs font-medium text-zinc-800"
+                    >
+                      <span>{cat.name}</span>
+                      <button
+                        type="button"
+                        disabled={busyId === cat.id}
+                        onClick={() => handleDeleteCategory(cat)}
+                        aria-label={`Remove ${cat.name} category`}
+                        className="p-0.5 rounded text-zinc-400 hover:text-[#991B1B] hover:bg-white"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </section>
+
+            <section className="lg:col-span-7 bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
+              <h2 className="font-display text-xl font-bold text-zinc-900">
+                Live Menu Items ({menuItems.length})
+              </h2>
+
+              {menuItems.length === 0 ? (
+                <p className="text-sm text-zinc-500 py-8 text-center">
+                  No menu items published yet. Publish the signature menu or add custom dishes on the left.
+                </p>
+              ) : (
+                <div className="divide-y divide-zinc-100">
+                  {menuItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="py-3.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <FoodImage
+                          src={item.imageUrl}
+                          alt={item.name}
+                          aspectClass="w-14 h-14 rounded-xl shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-zinc-900 truncate">{item.name}</p>
+                          <p className="text-xs text-zinc-500">
+                            {item.category} ·{' '}
+                            <span className="font-mono-num font-semibold text-zinc-900">
+                              {formatPHP(item.price)}
+                            </span>{' '}
+                            ·{' '}
+                            <span
+                              className={
+                                item.isAvailable
+                                  ? 'text-emerald-700 font-medium'
+                                  : 'text-[#991B1B] font-medium'
+                              }
+                            >
+                              {item.isAvailable ? 'Available' : 'Sold Out'}
+                            </span>
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => toggleMenuAvailability(item)}
+                          className="min-h-[36px] px-2.5 py-1 rounded-lg border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                        >
+                          {item.isAvailable ? 'Mark Sold Out' : 'Restock'}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Edit dish"
+                          onClick={() => {
+                            setEditingMenu(item);
+                            setMenuForm({
+                              name: item.name,
+                              category: item.category,
+                              description: item.description,
+                              price: String(item.price),
+                              servingSize: item.servingSize,
+                              imageUrl: item.imageUrl || IMAGE_PRESETS[0].url,
+                              isAvailable: item.isAvailable,
+                              isFeatured: item.isFeatured,
+                              sortOrder: String(item.sortOrder),
+                            });
+                          }}
+                          className="min-w-[36px] min-h-[36px] rounded-lg border border-zinc-200 flex items-center justify-center text-zinc-600 hover:bg-zinc-50"
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Delete dish"
+                          onClick={() => deleteMenuItem(item)}
+                          className="min-w-[36px] min-h-[36px] rounded-lg border border-zinc-200 flex items-center justify-center text-zinc-500 hover:text-[#991B1B]"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* ================= DAILY / WEEKLY / MONTHLY REPORTS ================= */}
+        {activeTab === 'reports' && (
+          <div className="space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-zinc-900">
+                  Sales & COD Collection Reports
+                </h1>
+                <p className="text-sm text-zinc-500 mt-0.5">
+                  Reconcile delivered orders with collected cash versus uncollected rider remittances.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1 p-1 bg-zinc-200/70 rounded-xl">
+                  {(
+                    [
+                      ['daily', 'Daily'],
+                      ['weekly', 'Weekly'],
+                      ['monthly', 'Monthly'],
+                    ] as const
+                  ).map(([period, label]) => (
+                    <button
+                      key={period}
+                      type="button"
+                      onClick={() => setReportPeriod(period)}
+                      className={`min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                        reportPeriod === period
+                          ? 'bg-white text-zinc-900 shadow-sm'
+                          : 'text-zinc-600 hover:text-zinc-900'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleDownloadCsv}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-[#141416] text-white text-xs font-semibold hover:bg-zinc-800 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Export CSV</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Report Totals */}
+            <section className="grid grid-cols-2 md:grid-cols-5 gap-3">
+              <KpiCard label="Total Orders" value={String(reportData.totalOrders)} />
+              <KpiCard label="Gross Sales" value={formatPHP(reportData.grossSales)} mono />
+              <KpiCard
+                label="Delivery Fees"
+                value={formatPHP(reportData.deliveryFeesTotal)}
+                mono
+              />
+              <KpiCard
+                label="Delivered COD Collected"
+                value={formatPHP(reportData.codCollectedTotal)}
+                mono
+                tone="emerald"
+              />
+              <KpiCard
+                label="Delivered Uncollected COD"
+                value={formatPHP(reportData.codUncollectedDeliveredTotal)}
+                mono
+                tone={reportData.codUncollectedDeliveredTotal > 0 ? 'amber' : 'default'}
+              />
+            </section>
+
+            {/* Separated Table 1: Delivered Orders with Uncollected COD */}
+            <section className="bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-base font-bold text-zinc-900">
+                    Delivered Orders — Uncollected COD Payments (
+                    {reportData.deliveredUncollected.length})
+                  </h2>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Orders marked delivered that have not yet been confirmed as COD collected.
+                  </p>
+                </div>
+                <span className="font-mono-num text-sm font-bold text-amber-700">
+                  {formatPHP(reportData.codUncollectedDeliveredTotal)}
+                </span>
+              </div>
+
+              {reportData.deliveredUncollected.length === 0 ? (
+                <p className="text-sm text-zinc-500 py-4">
+                  Zero uncollected delivered orders for this period.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-zinc-200 text-zinc-500">
+                      <tr>
+                        <th className="py-2.5 pr-4 font-semibold">Order #</th>
+                        <th className="py-2.5 pr-4 font-semibold">Date</th>
+                        <th className="py-2.5 pr-4 font-semibold">Customer</th>
+                        <th className="py-2.5 pr-4 font-semibold">Rider</th>
+                        <th className="py-2.5 pr-4 font-semibold text-right">Amount Due</th>
+                        <th className="py-2.5 font-semibold text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-100">
+                      {reportData.deliveredUncollected.map((order) => (
+                        <tr key={order.id}>
+                          <td className="py-3 pr-4 font-mono-num font-bold text-zinc-900">
+                            {order.orderNumber}
+                          </td>
+                          <td className="py-3 pr-4 text-zinc-600">
+                            {formatDateTime(order.createdAt)}
+                          </td>
+                          <td className="py-3 pr-4 text-zinc-800">
+                            {order.deliveryAddress.fullName}
+                          </td>
+                          <td className="py-3 pr-4 text-zinc-700">
+                            {order.riderName || 'Unassigned'}
+                          </td>
+                          <td className="py-3 pr-4 text-right font-mono-num font-bold text-amber-800">
+                            {formatPHP(order.totalAmount)}
+                          </td>
+                          <td className="py-3 text-right">
+                            <button
+                              type="button"
+                              disabled={busyId === order.id}
+                              onClick={() => adminMarkCodCollected(order)}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800"
+                            >
+                              Mark Collected
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* Separated Table 2: Delivered Orders with Collected COD */}
+            <section className="bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-base font-bold text-zinc-900">
+                    Delivered Orders — Collected COD Payments (
+                    {reportData.deliveredCollected.length})
+                  </h2>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Completed deliveries with verified Cash on Delivery collection.
+                  </p>
+                </div>
+                <span className="font-mono-num text-sm font-bold text-emerald-700">
+                  {formatPHP(reportData.codCollectedTotal)}
+                </span>
+              </div>
+
+              {reportData.deliveredCollected.length === 0 ? (
+                <p className="text-sm text-zinc-500 py-4">
+                  No collected COD deliveries recorded in this period yet.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-zinc-200 text-zinc-500">
+                      <tr>
+                        <th className="py-2.5 pr-4 font-semibold">Order #</th>
+                        <th className="py-2.5 pr-4 font-semibold">Order Date</th>
+                        <th className="py-2.5 pr-4 font-semibold">Customer</th>
+                        <th className="py-2.5 pr-4 font-semibold">Rider</th>
+                        <th className="py-2.5 pr-4 font-semibold">Collected At</th>
+                        <th className="py-2.5 font-semibold text-right">COD Collected</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-100">
+                      {reportData.deliveredCollected.map((order) => (
+                        <tr key={order.id}>
+                          <td className="py-3 pr-4 font-mono-num font-bold text-zinc-900">
+                            {order.orderNumber}
+                          </td>
+                          <td className="py-3 pr-4 text-zinc-600">
+                            {formatDateTime(order.createdAt)}
+                          </td>
+                          <td className="py-3 pr-4 text-zinc-800">
+                            {order.deliveryAddress.fullName}
+                          </td>
+                          <td className="py-3 pr-4 text-zinc-700">
+                            {order.riderName || 'Unassigned'}
+                          </td>
+                          <td className="py-3 pr-4 font-mono-num text-zinc-600">
+                            {formatDateTime(order.codCollectedAtMs)}
+                          </td>
+                          <td className="py-3 text-right font-mono-num font-bold text-emerald-700">
+                            {formatPHP(order.totalAmount)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* ================= ANDROID CAPACITOR PACKAGING GUIDE ================= */}
+        {activeTab === 'android' && (
+          <section className="max-w-3xl bg-white border border-zinc-200 rounded-2xl p-6 space-y-5">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#141416] text-amber-400 flex items-center justify-center shrink-0">
+                <Smartphone className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="font-display text-2xl font-bold text-zinc-900">
+                  Android Studio & Capacitor APK Packaging
+                </h1>
+                <p className="text-sm text-zinc-600 mt-1">
+                  This web application is pre-configured with Capacitor (<code className="font-mono text-xs bg-zinc-100 px-1.5 py-0.5 rounded">capacitor.config.ts</code>) and native Android hardware back-button support (<code className="font-mono text-xs bg-zinc-100 px-1.5 py-0.5 rounded">@capacitor/app</code>). Note: An APK binary is not compiled inside the browser preview — build the signed APK locally using Android Studio.
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3 text-sm text-zinc-700">
+              <p className="font-bold text-zinc-900">Step-by-Step Android APK Build Commands</p>
+              <pre className="bg-[#141416] text-zinc-100 rounded-xl p-4 text-xs font-mono overflow-x-auto leading-relaxed">
+{`# 1. Install dependencies & Android platform package
+npm install
+npm install @capacitor/android
+
+# 2. Build production web bundle (outputs to dist/)
+npm run build
+
+# 3. Generate native Android Studio project (first time only)
+npx cap add android
+
+# 4. Sync built web assets and plugins to Android project
+npx cap sync android
+
+# 5. Open project in Android Studio to generate Debug or Signed Release APK
+npx cap open android
+
+# Optional CLI Debug APK build (requires Android SDK & JDK 17+)
+cd android && ./gradlew assembleDebug`}
+              </pre>
+              <p className="text-xs text-zinc-500 leading-relaxed">
+                Full instructions including Firebase authorized domains, release keystore signing, and Play Store AAB packaging are also saved in <code className="font-mono bg-zinc-100 px-1 py-0.5 rounded">ANDROID_BUILD_GUIDE.md</code> in the project root.
+              </p>
+            </div>
+          </section>
+        )}
+
+        {/* ================= CUSTOMER MESSAGES, PROMOTIONS & NOTIFICATIONS ================= */}
+        {(activeTab === 'messages' ||
+          activeTab === 'promotions' ||
+          activeTab === 'notifications') &&
+          user && (
+            <AdminCommunicationsHub
+              mode={activeTab}
+              adminUid={user.uid}
+              conversations={conversations}
+              promotions={promotions}
+              onNotify={notify}
+            />
+          )}
+      </main>
+
+      {/* Order Details Inspection Modal */}
+      {detailOrder && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-xl max-h-[90vh] overflow-y-auto bg-white rounded-2xl p-6 space-y-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3 border-b border-zinc-100 pb-4">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#991B1B]">
+                  Order Details
+                </p>
+                <h2 className="font-display text-xl font-bold text-zinc-900 mt-0.5">
+                  {detailOrder.orderNumber}
+                </h2>
+                <p className="text-xs font-mono-num text-zinc-500 mt-0.5">
+                  ID: {detailOrder.orderId || detailOrder.id} · Placed{' '}
+                  {formatDateTime(detailOrder.createdAt)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailOrderId(null)}
+                aria-label="Close order details"
+                className="p-2 rounded-xl text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+              <div className="bg-zinc-50 rounded-xl p-3.5 space-y-1">
+                <p className="font-bold text-zinc-500 uppercase tracking-wider text-[10px]">
+                  Customer & Contact
+                </p>
+                <p className="text-sm font-semibold text-zinc-900">
+                  {detailOrder.customerName || detailOrder.deliveryAddress.fullName}
+                </p>
+                <p className="font-mono-num text-zinc-700">
+                  {detailOrder.customerPhone || detailOrder.deliveryAddress.mobileNumber}
+                </p>
+                {detailOrder.customerEmail && (
+                  <p className="text-zinc-500 truncate">{detailOrder.customerEmail}</p>
+                )}
+              </div>
+
+              <div className="bg-zinc-50 rounded-xl p-3.5 space-y-1">
+                <p className="font-bold text-zinc-500 uppercase tracking-wider text-[10px]">
+                  Status & Payment
+                </p>
+                <p className="text-sm font-bold text-[#991B1B]">
+                  {(ORDER_STATUS_META[detailOrder.status] || ORDER_STATUS_META.placed).label}
+                </p>
+                <p className="text-zinc-700">
+                  Cash on Delivery (COD) ·{' '}
+                  {detailOrder.paymentStatus === 'collected'
+                    ? 'Paid / Collected'
+                    : 'Pending Collection'}
+                </p>
+                {detailOrder.riderName && (
+                  <p className="text-zinc-600">
+                    Rider: <strong>{detailOrder.riderName}</strong> ({detailOrder.riderPhone})
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="bg-zinc-50 rounded-xl p-3.5 space-y-1 text-xs">
+              <p className="font-bold text-zinc-500 uppercase tracking-wider text-[10px]">
+                Delivery Address (Bailen, Cavite)
+              </p>
+              <p className="font-semibold text-zinc-900">
+                Brgy. {detailOrder.barangay || detailOrder.deliveryAddress.barangay}
+              </p>
+              <p className="text-zinc-700">
+                {formatCompleteDeliveryAddress(detailOrder.deliveryAddress)}
+              </p>
+              {detailOrder.deliveryAddress.landmark && (
+                <p className="text-zinc-600">
+                  Landmark: <strong>{detailOrder.deliveryAddress.landmark}</strong>
+                </p>
+              )}
+              {detailOrder.deliveryAddress.instructions && (
+                <p className="text-amber-800">
+                  Instructions: {detailOrder.deliveryAddress.instructions}
+                </p>
+              )}
+              {(() => {
+                const coords = getOrderCoordinates(detailOrder);
+                if (!coords) {
+                  return (
+                    <p className="text-[11px] text-zinc-500 pt-1.5 border-t border-zinc-200 mt-1.5">
+                      No GPS map pin was saved on this order.
+                    </p>
+                  );
+                }
+                return (
+                  <p className="text-[11px] font-mono text-zinc-700 pt-1.5 border-t border-zinc-200 mt-1.5">
+                    GPS Pin: <strong>{formatCoordinates(coords.lat, coords.lng)}</strong>
+                  </p>
+                );
+              })()}
+            </div>
+
+            {(() => {
+              const coords = getOrderCoordinates(detailOrder);
+              if (!coords) return null;
+              return (
+                <div className="space-y-2">
+                  <p className="text-xs font-bold text-zinc-700 uppercase tracking-wider flex items-center gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 text-[#991B1B]" />
+                    Customer Pinned Delivery Location
+                  </p>
+                  <OrderLocationMapCard
+                    latitude={coords.lat}
+                    longitude={coords.lng}
+                    mapAddress={detailOrder.deliveryAddress.mapAddress || detailOrder.mapAddress}
+                    customerName={detailOrder.customerName || detailOrder.deliveryAddress.fullName}
+                    mode="admin"
+                    onOpenFullMap={() => setMapLocationOrder(detailOrder)}
+                  />
+                </div>
+              );
+            })()}
+
+            <div className="space-y-2">
+              <p className="text-xs font-bold text-zinc-700 uppercase tracking-wider">
+                Ordered Items
+              </p>
+              <div className="border border-zinc-200 rounded-xl divide-y divide-zinc-100">
+                {detailOrder.items.map((item) => (
+                  <div
+                    key={`detail_${detailOrder.id}_${item.menuItemId}`}
+                    className="px-3.5 py-2.5 flex items-center justify-between text-xs"
+                  >
+                    <div>
+                      <span className="font-mono-num font-bold text-zinc-900">
+                        {item.quantity}×
+                      </span>{' '}
+                      <span className="font-medium text-zinc-900">{item.name}</span>
+                      <span className="text-zinc-500 ml-1.5 font-mono-num">
+                        @ {formatPHP(item.unitPrice)}
+                      </span>
+                    </div>
+                    <span className="font-mono-num font-semibold text-zinc-900">
+                      {formatPHP(item.lineTotal)}
+                    </span>
+                  </div>
+                ))}
+                <div className="px-3.5 py-2.5 space-y-1 bg-zinc-50 text-xs">
+                  <div className="flex justify-between text-zinc-600">
+                    <span>Food Subtotal</span>
+                    <span className="font-mono-num">{formatPHP(detailOrder.subtotal)}</span>
+                  </div>
+                  <div className="flex justify-between text-zinc-600">
+                    <span>
+                      Delivery Fee (Brgy.{' '}
+                      {detailOrder.barangay || detailOrder.deliveryAddress.barangay})
+                    </span>
+                    <span className="font-mono-num">{formatPHP(detailOrder.deliveryFee)}</span>
+                  </div>
+                  <div className="flex justify-between font-bold text-sm text-zinc-900 pt-1 border-t border-zinc-200">
+                    <span>Total COD Amount</span>
+                    <span className="font-mono-num text-[#991B1B]">
+                      {formatPHP(detailOrder.totalAmount)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {detailOrder.statusHistory && detailOrder.statusHistory.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-xs font-bold text-zinc-700 uppercase tracking-wider">
+                  Status Timeline
+                </p>
+                <ol className="space-y-2 border-l-2 border-zinc-200 pl-3.5 text-xs">
+                  {detailOrder.statusHistory.map((h, idx) => (
+                    <li key={`${h.timestampMs}_${idx}`} className="space-y-0.5">
+                      <p className="font-semibold text-zinc-900">
+                        {(ORDER_STATUS_META[h.status] || ORDER_STATUS_META.placed).label}{' '}
+                        <span className="font-normal text-zinc-500">
+                          · {formatDateTime(h.timestampMs)} ({h.actorRole})
+                        </span>
+                      </p>
+                      <p className="text-zinc-600">{h.note}</p>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+
+            <div className="flex justify-end pt-2 border-t border-zinc-100">
+              <button
+                type="button"
+                onClick={() => setDetailOrderId(null)}
+                className="min-h-[42px] px-5 py-2 rounded-xl bg-[#141416] text-white text-xs font-bold hover:bg-zinc-800"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Screen Admin Customer Location Map Modal */}
+      {mapLocationOrder && (() => {
+        const coords = getOrderCoordinates(mapLocationOrder);
+        if (!coords) return null;
+        return (
+          <OrderLocationMapModal
+            open={true}
+            onClose={() => setMapLocationOrder(null)}
+            orderNumber={mapLocationOrder.orderNumber}
+            customerName={
+              mapLocationOrder.customerName || mapLocationOrder.deliveryAddress.fullName
+            }
+            mobileNumber={
+              mapLocationOrder.customerPhone || mapLocationOrder.deliveryAddress.mobileNumber
+            }
+            addressSummary={formatCompleteDeliveryAddress(mapLocationOrder.deliveryAddress)}
+            barangay={mapLocationOrder.barangay || mapLocationOrder.deliveryAddress.barangay}
+            landmark={mapLocationOrder.deliveryAddress.landmark}
+            instructions={mapLocationOrder.deliveryAddress.instructions}
+            latitude={coords.lat}
+            longitude={coords.lng}
+            mapAddress={
+              mapLocationOrder.deliveryAddress.mapAddress || mapLocationOrder.mapAddress
+            }
+            mode="admin"
+          />
+        );
+      })()}
+
+      {/* Cancel Order Reason Modal */}
+      {cancelTarget && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmCancelOrder}
+            className="w-full max-w-md bg-white rounded-2xl p-6 space-y-4 shadow-2xl"
+          >
+            <h2 className="font-display text-lg font-bold text-zinc-900">
+              Cancel Order {cancelTarget.orderNumber}
+            </h2>
+            <p className="text-xs text-zinc-600">
+              The customer will be notified immediately. Cancelled orders remain in the audit log.
+            </p>
+            <label className="block space-y-1">
+              <span className="text-xs font-medium text-zinc-700">Cancellation Reason</span>
+              <input
+                required
+                maxLength={FIELD_LIMITS.cancelReason}
+                placeholder="e.g., Unreachable customer phone, out of stock"
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+              />
+            </label>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setCancelTarget(null)}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700"
+              >
+                Keep Order
+              </button>
+              <button
+                type="submit"
+                disabled={busyId === cancelTarget.id}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D]"
+              >
+                Confirm Cancellation
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function KpiCard({
+  label,
+  value,
+  mono = false,
+  highlight = false,
+  tone = 'default',
+}: {
+  label: string;
+  value: string;
+  mono?: boolean;
+  highlight?: boolean;
+  tone?: 'default' | 'emerald' | 'amber';
+}) {
+  const valueClass =
+    tone === 'emerald'
+      ? 'text-emerald-700'
+      : tone === 'amber'
+      ? 'text-amber-700'
+      : highlight
+      ? 'text-[#991B1B]'
+      : 'text-zinc-900';
+
+  return (
+    <div className="bg-white border border-zinc-200 rounded-2xl p-4 space-y-1">
+      <p className="text-xs text-zinc-500 truncate">{label}</p>
+      <p
+        className={`text-lg md:text-xl font-bold tabular-nums truncate ${
+          mono ? 'font-mono-num' : ''
+        } ${valueClass}`}
+      >
+        {value}
+      </p>
+    </div>
+  );
+}

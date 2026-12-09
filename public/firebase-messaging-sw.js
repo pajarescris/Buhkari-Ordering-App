@@ -1,0 +1,69 @@
+/* eslint-disable no-undef */
+// BUHKARI HOUSE Firebase Cloud Messaging Background Service Worker
+// Handles background push notifications when the customer app or browser tab is backgrounded.
+
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener('push', (event) => {
+  if (!event.data) return;
+
+  let payload = {};
+  try {
+    payload = event.data.json();
+  } catch {
+    payload = { notification: { title: 'BUHKARI HOUSE', body: event.data.text() } };
+  }
+
+  const notification = payload.notification || {};
+  const data = payload.data || {};
+  const title = notification.title || data.title || 'BUHKARI HOUSE';
+  const body = notification.body || data.body || 'You have a new update from BUHKARI HOUSE.';
+  const tag = data.dedupeKey || notification.tag || `buhkari_${Date.now()}`;
+
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      icon: '/pwa-192x192.png',
+      badge: '/pwa-192x192.png',
+      tag,
+      renotify: false,
+      data: {
+        actionTarget: data.actionTarget || 'notifications',
+        relatedOrderId: data.relatedOrderId || '',
+        relatedPromotionId: data.relatedPromotionId || '',
+      },
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const data = event.notification.data || {};
+  const params = new URLSearchParams();
+  if (data.actionTarget) params.set('tab', data.actionTarget);
+  if (data.relatedOrderId) params.set('orderId', data.relatedOrderId);
+  if (data.relatedPromotionId) params.set('promoId', data.relatedPromotionId);
+
+  const targetUrl = params.toString() ? `/?${params.toString()}` : '/';
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      for (const client of clientList) {
+        if ('focus' in client) {
+          client.postMessage({ type: 'BUHKARI_NOTIFICATION_NAVIGATE', data });
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
+  );
+});

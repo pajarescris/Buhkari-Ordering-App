@@ -1,0 +1,1190 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated customer account profile stored under /users/{userId}. Contains PII isolated strictly to the account owner and admins.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "description": "Email address for manual Email/Password and Google customer accounts (or empty string for legacy unlinked phone accounts).",
+          "maxLength": 160
+        },
+        "mobileNumber": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "role": {
+          "type": "string",
+          "enum": ["customer", "admin", "rider"],
+          "description": "Account role. Customer self-registration is strictly restricted to customer."
+        },
+        "accountStatus": {
+          "type": "string",
+          "enum": ["active", "suspended"],
+          "description": "Account lifecycle status. Customer self-registration defaults strictly to active."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "defaultAddressId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "mobileNumber", "createdAt", "updatedAt"]
+    },
+    "DeliveryAddress": {
+      "title": "DeliveryAddress",
+      "description": "Saved customer delivery address stored under /users/{userId}/addresses/{addressId}.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "mobileNumber": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 20
+        },
+        "province": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "city": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "barangay": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "streetAddress": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160
+        },
+        "houseNumber": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "landmark": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "instructions": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "latitude": {
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90
+        },
+        "longitude": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        },
+        "mapAddress": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "locationConfirmed": {
+          "type": "boolean"
+        },
+        "locationUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "isDefault": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "label",
+        "fullName",
+        "mobileNumber",
+        "province",
+        "city",
+        "barangay",
+        "streetAddress",
+        "landmark",
+        "instructions",
+        "isDefault",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MenuItem": {
+      "title": "MenuItem",
+      "description": "BUHKARI HOUSE menu item managed exclusively by admins. Serves as authoritative server-side price source for orders.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "category": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "description": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 300
+        },
+        "price": {
+          "type": "number"
+        },
+        "servingSize": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "isAvailable": {
+          "type": "boolean"
+        },
+        "isFeatured": {
+          "type": "boolean"
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "category",
+        "description",
+        "price",
+        "servingSize",
+        "imageUrl",
+        "isAvailable",
+        "isFeatured",
+        "sortOrder",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeliveryArea": {
+      "title": "DeliveryArea",
+      "description": "Admin-configured Bailen, Cavite service area keyed by canonical barangayId with authoritative delivery fee, availability, and estimated delivery time.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "barangayId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "barangayName": {
+          "type": "string",
+          "enum": [
+            "A. Dalusag",
+            "Dalusag",
+            "Batas Dao",
+            "Castaños Cerca",
+            "Castaños Lejos",
+            "Kabulusan",
+            "Kaymisas",
+            "Kaypaaba",
+            "Lumipa",
+            "Narvaez",
+            "Poblacion 1",
+            "Poblacion 2",
+            "Poblacion 3",
+            "Poblacion 4",
+            "Tabora"
+          ]
+        },
+        "municipality": {
+          "type": "string",
+          "enum": ["General Emilio Aguinaldo (Bailen)"]
+        },
+        "province": {
+          "type": "string",
+          "enum": ["Cavite"]
+        },
+        "city": {
+          "type": "string",
+          "enum": ["General Emilio Aguinaldo (Bailen)"]
+        },
+        "barangay": {
+          "type": "string",
+          "enum": [
+            "A. Dalusag",
+            "Dalusag",
+            "Batas Dao",
+            "Castaños Cerca",
+            "Castaños Lejos",
+            "Kabulusan",
+            "Kaymisas",
+            "Kaypaaba",
+            "Lumipa",
+            "Narvaez",
+            "Poblacion 1",
+            "Poblacion 2",
+            "Poblacion 3",
+            "Poblacion 4",
+            "Tabora"
+          ]
+        },
+        "deliveryFee": {
+          "type": "number"
+        },
+        "feeConfigured": {
+          "type": "boolean"
+        },
+        "minOrderAmount": {
+          "type": "number"
+        },
+        "estimatedTime": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "barangayId",
+        "barangayName",
+        "municipality",
+        "province",
+        "city",
+        "barangay",
+        "deliveryFee",
+        "feeConfigured",
+        "minOrderAmount",
+        "estimatedTime",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Rider": {
+      "title": "Rider",
+      "description": "Individual delivery rider account managed by admin. Document ID is deterministic normalized email key, linked to a unique riderId and Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "riderId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 20
+        },
+        "mobileNumber": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 20
+        },
+        "profileImage": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "vehicleType": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "plateNumber": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 30
+        },
+        "role": {
+          "type": "string",
+          "enum": ["rider"]
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "accountStatus": {
+          "type": "string",
+          "enum": ["active", "inactive"]
+        },
+        "isAvailable": {
+          "type": "boolean"
+        },
+        "availability": {
+          "type": "string",
+          "enum": ["online", "offline"]
+        },
+        "uid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "authUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "fullName",
+        "email",
+        "phone",
+        "vehicleType",
+        "plateNumber",
+        "isActive",
+        "isAvailable",
+        "uid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Delivery-only Cash on Delivery customer order with server-side Firestore Rules price and delivery fee validation.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^BH-[0-9]{8}-[A-Z0-9]{4,8}$"
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "customerPhone": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "customerEmail": {
+          "type": "string",
+          "description": "Verified customer email, or empty string for mobile OTP customers.",
+          "maxLength": 160
+        },
+        "deliveryAddress": {
+          "type": "object"
+        },
+        "barangay": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "latitude": {
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90
+        },
+        "longitude": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        },
+        "mapAddress": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "locationConfirmed": {
+          "type": "boolean"
+        },
+        "locationUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "deliveryAreaId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "estimatedDeliveryTime": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "items": {
+          "type": "array"
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "deliveryFee": {
+          "type": "number"
+        },
+        "totalAmount": {
+          "type": "number"
+        },
+        "fulfillmentType": {
+          "type": "string",
+          "enum": ["delivery"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["COD"]
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["pending_collection", "collected"]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "placed",
+            "confirmed",
+            "preparing",
+            "ready_for_delivery",
+            "rider_assigned",
+            "out_for_delivery",
+            "delivered",
+            "cancelled"
+          ]
+        },
+        "orderStatus": {
+          "type": "string",
+          "enum": [
+            "placed",
+            "confirmed",
+            "preparing",
+            "ready_for_delivery",
+            "rider_assigned",
+            "out_for_delivery",
+            "delivered",
+            "cancelled"
+          ]
+        },
+        "riderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "assignedRiderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "riderName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "riderPhone": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "riderAcknowledged": {
+          "type": "boolean"
+        },
+        "statusHistory": {
+          "type": "array"
+        },
+        "cancelReason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "codCollectedAtMs": {
+          "type": "number"
+        },
+        "codCollectedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "confirmedAt": {
+          "type": "number"
+        },
+        "preparingAt": {
+          "type": "number"
+        },
+        "readyForDeliveryAt": {
+          "type": "number"
+        },
+        "pickedUpAt": {
+          "type": "number"
+        },
+        "deliveredAt": {
+          "type": "number"
+        },
+        "cancelledAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "orderNumber",
+        "idempotencyKey",
+        "customerId",
+        "customerEmail",
+        "deliveryAddress",
+        "deliveryAreaId",
+        "estimatedDeliveryTime",
+        "items",
+        "subtotal",
+        "deliveryFee",
+        "totalAmount",
+        "fulfillmentType",
+        "paymentMethod",
+        "paymentStatus",
+        "status",
+        "riderId",
+        "riderName",
+        "riderPhone",
+        "riderAcknowledged",
+        "statusHistory",
+        "cancelReason",
+        "codCollectedAtMs",
+        "codCollectedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Authorized admin account mapping.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Private 1-to-1 customer support conversation between a customer and BUHKARI HOUSE admin, keyed by customerId.",
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "customerMobile": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "customerEmail": {
+          "type": "string",
+          "description": "Verified customer email, or empty string for mobile OTP customers.",
+          "maxLength": 160
+        },
+        "lastMessage": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "lastMessageTimestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastSenderRole": {
+          "type": "string",
+          "enum": ["customer", "admin"]
+        },
+        "unreadCustomerCount": {
+          "type": "number"
+        },
+        "unreadAdminCount": {
+          "type": "number"
+        },
+        "conversationStatus": {
+          "type": "string",
+          "enum": ["open", "resolved"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "conversationId",
+        "customerId",
+        "customerName",
+        "customerMobile",
+        "customerEmail",
+        "lastMessage",
+        "lastMessageTimestamp",
+        "lastSenderRole",
+        "unreadCustomerCount",
+        "unreadAdminCount",
+        "conversationStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomerMessage": {
+      "title": "CustomerMessage",
+      "description": "Individual real-time message inside a customer-admin conversation with sender role and read receipt status.",
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "adminId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "messageId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderRole": {
+          "type": "string",
+          "enum": ["customer", "admin"]
+        },
+        "messageText": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "messageCategory": {
+          "type": "string",
+          "enum": ["general", "product", "order", "promotion", "announcement"]
+        },
+        "relatedOrderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "readStatus": {
+          "type": "string",
+          "enum": ["unread", "read"]
+        }
+      },
+      "required": [
+        "conversationId",
+        "customerId",
+        "adminId",
+        "messageId",
+        "senderRole",
+        "messageText",
+        "messageCategory",
+        "relatedOrderId",
+        "timestamp",
+        "readStatus"
+      ]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Personal customer notification inbox entry covering order updates, admin replies, promotions, and account updates.",
+      "type": "object",
+      "properties": {
+        "notificationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "type": {
+          "type": "string",
+          "enum": ["order", "message", "promotion", "account"]
+        },
+        "notificationType": {
+          "type": "string",
+          "enum": ["order", "message", "promotion", "account"]
+        },
+        "orderStatus": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "relatedOrderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "relatedPromotionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "actionTarget": {
+          "type": "string",
+          "enum": ["orders", "messages", "promotions", "account", "menu"]
+        },
+        "isRead": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "notificationId",
+        "customerId",
+        "title",
+        "message",
+        "notificationType",
+        "relatedOrderId",
+        "relatedPromotionId",
+        "actionTarget",
+        "isRead",
+        "createdAt"
+      ]
+    },
+    "Promotion": {
+      "title": "Promotion",
+      "description": "Admin-managed promotional campaign with schedule dates, banner image URL, and audience targeting.",
+      "type": "object",
+      "properties": {
+        "promotionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "description": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 800
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "startDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "expirationDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "scheduledAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "targetAudience": {
+          "type": "string",
+          "enum": ["all", "selected"]
+        },
+        "targetCustomerIds": {
+          "type": "array"
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "sentCount": {
+          "type": "number"
+        },
+        "lastSentAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "promotionId",
+        "title",
+        "description",
+        "imageUrl",
+        "startDate",
+        "expirationDate",
+        "scheduledAt",
+        "targetAudience",
+        "targetCustomerIds",
+        "isActive",
+        "sentCount",
+        "lastSentAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomerNotificationSettings": {
+      "title": "CustomerNotificationSettings",
+      "description": "Per-customer notification preferences controlling order, message, promotional, and general announcement alerts.",
+      "type": "object",
+      "properties": {
+        "customerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNotifications": {
+          "type": "boolean"
+        },
+        "messageNotifications": {
+          "type": "boolean"
+        },
+        "promotionalNotifications": {
+          "type": "boolean"
+        },
+        "generalAnnouncements": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "customerId",
+        "orderNotifications",
+        "messageNotifications",
+        "promotionalNotifications",
+        "generalAnnouncements",
+        "updatedAt"
+      ]
+    },
+    "MenuCategory": {
+      "title": "MenuCategory",
+      "description": "Dynamic menu category managed by admins and streamed in real time to the customer storefront.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "sortOrder": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "sortOrder", "isActive", "createdAt", "updatedAt"]
+    },
+    "AdSlide": {
+      "title": "AdSlide",
+      "description": "Homepage promotional slideshow banner or video managed by admins and synced in real time to customers.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 120 },
+        "subtitle": { "type": "string", "maxLength": 240 },
+        "mediaType": { "type": "string", "enum": ["image", "video"] },
+        "mediaUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "ctaLabel": { "type": "string", "maxLength": 40 },
+        "ctaTarget": { "type": "string", "enum": ["menu", "messages", "orders", "none"] },
+        "durationSeconds": { "type": "number" },
+        "sortOrder": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "subtitle", "mediaType", "mediaUrl", "ctaLabel", "ctaTarget", "durationSeconds", "sortOrder", "isActive", "createdAt", "updatedAt"]
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "Admin-uploaded compressed dish image stored in Firestore so all devices and installed PWAs display photos consistently without ephemeral local disk dependencies.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "image/webp"] },
+        "dataUrl": { "type": "string", "minLength": 20, "maxLength": 750000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "mimeType", "dataUrl", "createdAt", "updatedAt"]
+    },
+    "RiderNotification": {
+      "title": "RiderNotification",
+      "description": "Private per-rider notification entry for assignments, reassignments, cancellations, and admin instructions.",
+      "type": "object",
+      "properties": {
+        "notificationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderDocId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderId": { "type": "string", "maxLength": 40 },
+        "riderAuthUid": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["assignment", "reassignment", "cancellation", "announcement", "cod"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "relatedOrderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["notificationId", "riderDocId", "riderId", "riderAuthUid", "type", "title", "message", "relatedOrderId", "orderNumber", "isRead", "createdAt", "updatedAt"]
+    },
+    "RiderCodCollection": {
+      "title": "RiderCodCollection",
+      "description": "Cash on Delivery cash collection record created by assigned rider upon separate COD confirmation and reconciled by admin.",
+      "type": "object",
+      "properties": {
+        "collectionId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "riderDocId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderId": { "type": "string", "maxLength": 40 },
+        "riderAuthUid": { "type": "string", "maxLength": 128 },
+        "riderName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "barangay": { "type": "string", "maxLength": 80 },
+        "expectedAmount": { "type": "number" },
+        "collectedAmount": { "type": "number" },
+        "deliveryFee": { "type": "number" },
+        "collectionStatus": { "type": "string", "enum": ["pending", "collected"] },
+        "reconciliationStatus": { "type": "string", "enum": ["pending_verification", "verified", "discrepancy"] },
+        "reconciliationNote": { "type": "string", "maxLength": 240 },
+        "collectedAt": { "type": "string", "format": "date-time" },
+        "collectedAtMs": { "type": "number" },
+        "verifiedAt": { "type": "string", "format": "date-time" },
+        "verifiedByAdminUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["collectionId", "orderId", "orderNumber", "riderDocId", "riderId", "riderAuthUid", "riderName", "customerName", "barangay", "expectedAmount", "collectedAmount", "deliveryFee", "collectionStatus", "reconciliationStatus", "reconciliationNote", "collectedAt", "collectedAtMs", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private customer profile documents isolated to owner and admin."
+    },
+    "/users/{userId}/addresses/{addressId}": {
+      "schema": { "$ref": "#/entities/DeliveryAddress" },
+      "description": "Saved delivery addresses belonging to a customer."
+    },
+    "/menuItems/{itemId}": {
+      "schema": { "$ref": "#/entities/MenuItem" },
+      "description": "BUHKARI HOUSE menu items with admin-controlled authoritative prices."
+    },
+    "/deliveryAreas/{areaId}": {
+      "schema": { "$ref": "#/entities/DeliveryArea" },
+      "description": "Admin-configured active and inactive delivery areas with delivery fees and minimums."
+    },
+    "/riders/{riderId}": {
+      "schema": { "$ref": "#/entities/Rider" },
+      "description": "Admin-registered individual rider accounts keyed by normalized email identifier."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Delivery-only COD orders shared across Customer, Admin, and Rider portals."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Admin role directory."
+    },
+    "/CONVERSATIONS/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Private 1-to-1 support conversations keyed by customerId."
+    },
+    "/CUSTOMER_MESSAGES/{messageId}": {
+      "schema": { "$ref": "#/entities/CustomerMessage" },
+      "description": "Individual messages between a customer and BUHKARI HOUSE admin with read receipts."
+    },
+    "/NOTIFICATIONS/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Personal customer notification inbox entries."
+    },
+    "/PROMOTIONS/{promotionId}": {
+      "schema": { "$ref": "#/entities/Promotion" },
+      "description": "Admin-managed promotional campaigns."
+    },
+    "/CUSTOMER_NOTIFICATION_SETTINGS/{customerId}": {
+      "schema": { "$ref": "#/entities/CustomerNotificationSettings" },
+      "description": "Per-customer notification preference toggles."
+    },
+    "/menuCategories/{categoryId}": {
+      "schema": { "$ref": "#/entities/MenuCategory" },
+      "description": "Dynamic admin-managed menu categories synchronized in real time."
+    },
+    "/adSlides/{slideId}": {
+      "schema": { "$ref": "#/entities/AdSlide" },
+      "description": "Homepage promotional slideshow slides synchronized in real time."
+    },
+    "/mediaAssets/{assetId}": {
+      "schema": { "$ref": "#/entities/MediaAsset" },
+      "description": "Shared dish image assets uploaded by admin and readable by all customer clients."
+    },
+    "/rider_notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/RiderNotification" },
+      "description": "Private per-rider notification alerts for order assignments, reassignments, cancellations, and admin instructions."
+    },
+    "/rider_cod_collections/{collectionId}": {
+      "schema": { "$ref": "#/entities/RiderCodCollection" },
+      "description": "Cash on Delivery cash collection and admin reconciliation ledger keyed by orderId."
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "BUHKARI HOUSE Delivery",
+  "description": "BUHKARI HOUSE Android-first Cash on Delivery food ordering application for Biryani, Bukhari, and Kabsa with customer tracking, admin management, and rider delivery portal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

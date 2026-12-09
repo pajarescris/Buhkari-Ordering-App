@@ -1,0 +1,2117 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowLeft,
+  Banknote,
+  Bell,
+  Bike,
+  Check,
+  CheckCheck,
+  CheckCircle2,
+  ChevronRight,
+  Clock,
+  History,
+  KeyRound,
+  LayoutDashboard,
+  LogOut,
+  MapPin,
+  Navigation,
+  Package,
+  Phone,
+  Power,
+  RefreshCw,
+  ShieldCheck,
+  Truck,
+  User,
+  X,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { RiderLoginPage } from './RiderLoginPage';
+import { PWAInstallButton } from './PWAInstallButton';
+import { OrderLocationMapCard, OrderLocationMapModal } from './DeliveryMapPicker';
+import { formatCompleteDeliveryAddress } from '../lib/bailen';
+import {
+  buildGoogleMapsNavigationUrl,
+  formatCoordinates,
+  getOrderCoordinates,
+} from '../lib/maps';
+import {
+  formatDateTime,
+  formatPHP,
+  getTimestampMs,
+  ORDER_STATUS_META,
+} from '../lib/catalog';
+import { formatUserFriendlyError } from '../lib/firebase';
+import { apiRequest } from '../lib/api';
+import {
+  mergeOrdersWithFirestorePriority,
+  riderUpdateOrderInFirestore,
+  subscribeToRiderOrders,
+} from '../lib/ordersSync';
+import { ensureOrderNotification } from '../lib/messaging';
+import {
+  markAllRiderNotificationsRead,
+  markRiderNotificationRead,
+  recordRiderCodCollection,
+  sendRiderPasswordReset,
+  subscribeToRiderCodCollections,
+  subscribeToRiderNotifications,
+  updateRiderAvailabilityInFirestore,
+  updateRiderOwnProfileInFirestore,
+} from '../lib/riderService';
+import { registerDeviceForPush } from '../lib/fcm';
+import type {
+  DeliveryIssueReason,
+  Order,
+  RiderCodCollection,
+  RiderNotification,
+  RiderRoute,
+} from '../types';
+
+interface RiderPortalProps {
+  route: RiderRoute;
+  orderIdParam?: string | null;
+  onNavigate: (path: string, options?: { replace?: boolean }) => void;
+}
+
+const ISSUE_OPTIONS: { value: DeliveryIssueReason; label: string; hint: string }[] = [
+  {
+    value: 'customer_unavailable',
+    label: 'Customer unavailable',
+    hint: 'No one answered calls or at the delivery gate',
+  },
+  {
+    value: 'incorrect_address',
+    label: 'Incorrect address',
+    hint: 'Address or landmark could not be located in the barangay',
+  },
+  {
+    value: 'reschedule_requested',
+    label: 'Customer requested rescheduling',
+    hint: 'Customer asked to deliver at a later time',
+  },
+  {
+    value: 'other',
+    label: 'Other delivery issue',
+    hint: 'Weather, road closure, or special situation',
+  },
+];
+
+function isSameLocalDay(ms: number, nowMs: number): boolean {
+  if (!ms) return false;
+  const a = new Date(ms);
+  const b = new Date(nowMs);
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+function getRiderInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'BH';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProps) {
+  const {
+    user,
+    riderProfile,
+    riderProfileLoading,
+    isRider,
+    isInactiveRider,
+    signOut,
+  } = useAuth();
+
+  const [firestoreOrders, setFirestoreOrders] = useState<Order[]>([]);
+  const [sqlOrders, setSqlOrders] = useState<Order[]>([]);
+  const [notifications, setNotifications] = useState<RiderNotification[]>([]);
+  const [codCollections, setCodCollections] = useState<RiderCodCollection[]>([]);
+  const [loadingOrders, setLoadingOrders] = useState(true);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
+
+  const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+  const [togglingAvailability, setTogglingAvailability] = useState(false);
+  const [feedback, setFeedback] = useState<{ text: string; tone: 'success' | 'error' } | null>(
+    null
+  );
+
+  // Order filters & detail modal
+  const [ordersFilter, setOrdersFilter] = useState<'all' | 'ready' | 'out' | 'cod_pending'>('all');
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(orderIdParam || null);
+
+  // Delivery Issue modal
+  const [issueModalOrder, setIssueModalOrder] = useState<Order | null>(null);
+  const [issueReason, setIssueReason] = useState<DeliveryIssueReason>('customer_unavailable');
+  const [issueNote, setIssueNote] = useState('');
+
+  // Separate COD Collection modal
+  const [codModalOrder, setCodModalOrder] = useState<Order | null>(null);
+  const [codAmountInput, setCodAmountInput] = useState('');
+
+  // History filters
+  const [historyDateFilter, setHistoryDateFilter] = useState<'all' | 'today' | '7d' | '30d'>('all');
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<
+    'all' | 'delivered' | 'cancelled' | 'issues'
+  >('all');
+
+  // Profile editing state
+  const [profilePhone, setProfilePhone] = useState('');
+  const [profilePhotoUrl, setProfilePhotoUrl] = useState('');
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [sendingReset, setSendingReset] = useState(false);
+  const [enablingPush, setEnablingPush] = useState(false);
+
+  const notify = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
+    setFeedback({ text, tone });
+  }, []);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const t = window.setTimeout(() => setFeedback(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [feedback]);
+
+  // Sync URL ?orderId= parameter when deep-linking from notifications
+  useEffect(() => {
+    if (orderIdParam) {
+      setSelectedOrderId(orderIdParam);
+    }
+  }, [orderIdParam]);
+
+  // Sync editable profile form inputs when riderProfile loads
+  useEffect(() => {
+    if (riderProfile) {
+      setProfilePhone(riderProfile.mobileNumber || riderProfile.phone || '');
+      setProfilePhotoUrl(riderProfile.profileImage || '');
+    }
+  }, [riderProfile]);
+
+  // Enforce route redirects cleanly
+  useEffect(() => {
+    if (riderProfileLoading) return;
+    if (!user || !isRider || isInactiveRider) {
+      if (route !== 'login') {
+        onNavigate('/rider/login', { replace: true });
+      }
+      return;
+    }
+    if (route === 'login') {
+      onNavigate('/rider/dashboard', { replace: true });
+    }
+  }, [user, isRider, isInactiveRider, riderProfileLoading, route, onNavigate]);
+
+  // Real-time Firestore subscriptions for this active rider ONLY
+  const refreshSqlFallback = useCallback(async () => {
+    if (!isRider) return;
+    try {
+      const data = await apiRequest<Order[]>('/api/rider/orders', { requireAuth: true });
+      setSqlOrders(data);
+    } catch {
+      // Firestore is authoritative; SQL is optional fallback
+    }
+  }, [isRider]);
+
+  useEffect(() => {
+    if (!user || !isRider || !riderProfile?.id) {
+      setFirestoreOrders([]);
+      setSqlOrders([]);
+      setNotifications([]);
+      setCodCollections([]);
+      setLoadingOrders(false);
+      return;
+    }
+
+    setLoadingOrders(true);
+    setOrdersError(null);
+
+    const unsubOrders = subscribeToRiderOrders(
+      riderProfile.id,
+      (list) => {
+        setFirestoreOrders(list);
+        setOrdersError(null);
+        setLoadingOrders(false);
+      },
+      (err) => {
+        setOrdersError(formatUserFriendlyError(err));
+        setLoadingOrders(false);
+      }
+    );
+
+    const unsubNotifs = subscribeToRiderNotifications(riderProfile.id, (list) => {
+      setNotifications(list);
+    });
+
+    const unsubCod = subscribeToRiderCodCollections(riderProfile.id, (list) => {
+      setCodCollections(list);
+    });
+
+    void refreshSqlFallback();
+
+    return () => {
+      unsubOrders();
+      unsubNotifs();
+      unsubCod();
+    };
+  }, [user, isRider, riderProfile?.id, refreshSqlFallback]);
+
+  const orders = useMemo(
+    () => mergeOrdersWithFirestorePriority(firestoreOrders, sqlOrders),
+    [firestoreOrders, sqlOrders]
+  );
+
+  const codByOrderId = useMemo(() => {
+    const map = new Map<string, RiderCodCollection>();
+    for (const c of codCollections) {
+      map.set(c.orderId, c);
+    }
+    return map;
+  }, [codCollections]);
+
+  const activeOrders = useMemo(
+    () =>
+      orders.filter(
+        (o) =>
+          o.status === 'ready_for_delivery' ||
+          o.status === 'rider_assigned' ||
+          o.status === 'out_for_delivery' ||
+          (o.status === 'delivered' && o.paymentStatus === 'pending_collection')
+      ),
+    [orders]
+  );
+
+  const readyOrders = useMemo(
+    () =>
+      orders.filter(
+        (o) => o.status === 'ready_for_delivery' || o.status === 'rider_assigned'
+      ),
+    [orders]
+  );
+
+  const outForDeliveryOrders = useMemo(
+    () => orders.filter((o) => o.status === 'out_for_delivery'),
+    [orders]
+  );
+
+  const pendingCodOrders = useMemo(
+    () =>
+      orders.filter(
+        (o) => o.status === 'delivered' && o.paymentStatus === 'pending_collection'
+      ),
+    [orders]
+  );
+
+  const todayStats = useMemo(() => {
+    const nowMs = Date.now();
+    const todayOrders = orders.filter((o) =>
+      isSameLocalDay(getTimestampMs(o.createdAt) || getTimestampMs(o.updatedAt), nowMs)
+    );
+    const deliveredToday = orders.filter(
+      (o) =>
+        o.status === 'delivered' &&
+        isSameLocalDay(
+          getTimestampMs(o.deliveredAt) || getTimestampMs(o.updatedAt),
+          nowMs
+        )
+    );
+    const cancelledOrIssues = orders.filter(
+      (o) =>
+        o.status === 'cancelled' ||
+        (Boolean(o.deliveryIssueReason) && o.deliveryIssueResolved === false)
+    );
+    const todayCodCollected = orders
+      .filter(
+        (o) =>
+          o.paymentStatus === 'collected' &&
+          isSameLocalDay(o.codCollectedAtMs || getTimestampMs(o.updatedAt), nowMs)
+      )
+      .reduce((sum, o) => sum + Number(o.codCollectedAmount ?? o.totalAmount ?? 0), 0);
+
+    const pendingCodAmount = pendingCodOrders.reduce((sum, o) => sum + Number(o.totalAmount || 0), 0);
+
+    return {
+      assignedToday: todayOrders.length,
+      pendingPickup: readyOrders.length,
+      outForDelivery: outForDeliveryOrders.length,
+      deliveredToday: deliveredToday.length,
+      cancelledOrIssues: cancelledOrIssues.length,
+      todayCodCollected,
+      pendingCodAmount,
+    };
+  }, [orders, readyOrders.length, outForDeliveryOrders.length, pendingCodOrders]);
+
+  const unreadNotifCount = useMemo(
+    () => notifications.filter((n) => !n.isRead).length,
+    [notifications]
+  );
+
+  const filteredActiveOrders = useMemo(() => {
+    if (ordersFilter === 'ready') return readyOrders;
+    if (ordersFilter === 'out') return outForDeliveryOrders;
+    if (ordersFilter === 'cod_pending') return pendingCodOrders;
+    return activeOrders;
+  }, [ordersFilter, activeOrders, readyOrders, outForDeliveryOrders, pendingCodOrders]);
+
+  const historyOrders = useMemo(() => {
+    const nowMs = Date.now();
+    return orders.filter((o) => {
+      const isHistorical =
+        o.status === 'delivered' ||
+        o.status === 'cancelled' ||
+        Boolean(o.deliveryIssueReason);
+      if (!isHistorical) return false;
+
+      if (historyStatusFilter === 'delivered' && o.status !== 'delivered') return false;
+      if (historyStatusFilter === 'cancelled' && o.status !== 'cancelled') return false;
+      if (historyStatusFilter === 'issues' && !o.deliveryIssueReason) return false;
+
+      const ts =
+        getTimestampMs(o.deliveredAt) ||
+        getTimestampMs(o.cancelledAt) ||
+        getTimestampMs(o.updatedAt) ||
+        getTimestampMs(o.createdAt);
+      if (historyDateFilter === 'today' && !isSameLocalDay(ts, nowMs)) return false;
+      if (historyDateFilter === '7d' && nowMs - ts > 7 * 24 * 60 * 60 * 1000) return false;
+      if (historyDateFilter === '30d' && nowMs - ts > 30 * 24 * 60 * 60 * 1000) return false;
+
+      return true;
+    });
+  }, [orders, historyDateFilter, historyStatusFilter]);
+
+  const selectedOrder = useMemo(
+    () => orders.find((o) => o.id === selectedOrderId) || null,
+    [orders, selectedOrderId]
+  );
+
+  // Recent delivery activity derived from order statusHistory entries
+  const recentActivity = useMemo(() => {
+    const events: {
+      id: string;
+      orderNumber: string;
+      orderId: string;
+      note: string;
+      timestampMs: number;
+      status: Order['status'];
+    }[] = [];
+    for (const o of orders.slice(0, 20)) {
+      const hist = Array.isArray(o.statusHistory) ? o.statusHistory : [];
+      for (const h of hist.slice(-3)) {
+        events.push({
+          id: `${o.id}_${h.timestampMs}_${h.status}`,
+          orderNumber: o.orderNumber,
+          orderId: o.id,
+          note: h.note,
+          timestampMs: h.timestampMs,
+          status: h.status,
+        });
+      }
+    }
+    return events.sort((a, b) => b.timestampMs - a.timestampMs).slice(0, 8);
+  }, [orders]);
+
+  // === Rider Actions ===
+
+  const handleToggleAvailability = async () => {
+    if (!riderProfile) return;
+    setTogglingAvailability(true);
+    const nextAvailable = !riderProfile.isAvailable;
+    try {
+      await updateRiderAvailabilityInFirestore(riderProfile, nextAvailable);
+      notify(
+        nextAvailable
+          ? 'You are now ONLINE and eligible for new delivery assignments.'
+          : 'You are now OFFLINE. New assignments are paused; existing deliveries remain active.'
+      );
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setTogglingAvailability(false);
+    }
+  };
+
+  const handleDeliveryAction = async (
+    order: Order,
+    action: 'acknowledge' | 'pickup' | 'deliver'
+  ) => {
+    if (!riderProfile || !user) return;
+    setBusyOrderId(order.id);
+    try {
+      const result = await riderUpdateOrderInFirestore({
+        order,
+        rider: riderProfile,
+        riderUid: user.uid,
+        action,
+      });
+
+      // Mirror to SQL API best-effort
+      void apiRequest(`/api/rider/orders/${encodeURIComponent(order.id)}`, {
+        method: 'PATCH',
+        requireAuth: true,
+        body: { action },
+      }).catch(() => {});
+
+      // Notify customer on Out for Delivery or Delivered
+      if (action === 'pickup' || action === 'deliver') {
+        const nextStatus = action === 'pickup' ? 'out_for_delivery' : 'delivered';
+        void ensureOrderNotification(
+          result.updatedOrder,
+          nextStatus,
+          result.previousStatus
+        );
+        void apiRequest('/api/push/send', {
+          method: 'POST',
+          requireAuth: true,
+          body: {
+            kind: 'order_status',
+            dedupeKey: `ord_${result.updatedOrder.id}_${nextStatus}`,
+            customerId: result.updatedOrder.customerId,
+            orderId: result.updatedOrder.id,
+            orderNumber: result.updatedOrder.orderNumber,
+            orderStatus: nextStatus,
+            title:
+              nextStatus === 'out_for_delivery'
+                ? 'Your Order Is On Its Way!'
+                : 'Order Successfully Delivered!',
+            body:
+              nextStatus === 'out_for_delivery'
+                ? `Rider ${riderProfile.fullName} is on the way with your BUHKARI HOUSE order.`
+                : 'Your BUHKARI HOUSE order has been delivered. Thank you!',
+          },
+        }).catch(() => {});
+      }
+
+      if (action === 'acknowledge') {
+        notify(`Order ${order.orderNumber} acknowledged.`);
+      } else if (action === 'pickup') {
+        notify(`Order ${order.orderNumber} picked up — now Out for Delivery.`);
+      } else {
+        notify(
+          `Order ${order.orderNumber} marked Delivered. Confirm COD cash collection separately below.`
+        );
+      }
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const handleSubmitDeliveryIssue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!issueModalOrder || !riderProfile || !user) return;
+    setBusyOrderId(issueModalOrder.id);
+    try {
+      await riderUpdateOrderInFirestore({
+        order: issueModalOrder,
+        rider: riderProfile,
+        riderUid: user.uid,
+        action: 'report_issue',
+        issueReason,
+        issueNote,
+      });
+
+      const reasonLabel =
+        ISSUE_OPTIONS.find((opt) => opt.value === issueReason)?.label || issueReason;
+
+      // Alert BUHKARI HOUSE Administration via push notification
+      void apiRequest('/api/push/send', {
+        method: 'POST',
+        requireAuth: true,
+        body: {
+          kind: 'rider_delivery_issue',
+          dedupeKey: `issue_${issueModalOrder.id}_${Date.now().toString(36)}`,
+          orderId: issueModalOrder.id,
+          orderNumber: issueModalOrder.orderNumber,
+          title: `Delivery Issue: ${issueModalOrder.orderNumber}`,
+          body: `${riderProfile.fullName} (${riderProfile.riderId || riderProfile.id}) reported: ${reasonLabel}${issueNote.trim() ? ` — ${issueNote.trim()}` : ''}`,
+        },
+      }).catch(() => {});
+
+      notify(
+        `Delivery issue reported to BUHKARI HOUSE Admin for ${issueModalOrder.orderNumber}. Order was NOT marked delivered.`
+      );
+      setIssueModalOrder(null);
+      setIssueNote('');
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const handleConfirmCodCollection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!codModalOrder || !riderProfile || !user) return;
+    const parsed = Number(codAmountInput);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      notify('Please enter a valid collected cash amount.', 'error');
+      return;
+    }
+
+    setBusyOrderId(codModalOrder.id);
+    try {
+      await riderUpdateOrderInFirestore({
+        order: codModalOrder,
+        rider: riderProfile,
+        riderUid: user.uid,
+        action: 'collect_cod',
+        collectedAmount: parsed,
+      });
+
+      await recordRiderCodCollection({
+        order: codModalOrder,
+        rider: riderProfile,
+        collectedAmount: parsed,
+        riderAuthUid: user.uid,
+      });
+
+      void apiRequest(`/api/rider/orders/${encodeURIComponent(codModalOrder.id)}`, {
+        method: 'PATCH',
+        requireAuth: true,
+        body: { action: 'collect_cod' },
+      }).catch(() => {});
+
+      notify(
+        `COD collection of ${formatPHP(parsed)} recorded for ${codModalOrder.orderNumber} and sent to Admin for verification.`
+      );
+      setCodModalOrder(null);
+      setCodAmountInput('');
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!riderProfile) return;
+    setSavingProfile(true);
+    try {
+      await updateRiderOwnProfileInFirestore(riderProfile, {
+        phone: profilePhone,
+        profileImage: profilePhotoUrl,
+      });
+      notify('Rider profile updated.');
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleSendPasswordReset = async () => {
+    if (!riderProfile?.email) return;
+    setSendingReset(true);
+    try {
+      await sendRiderPasswordReset(riderProfile.email);
+      notify(`Password reset email sent to ${riderProfile.email}.`);
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setSendingReset(false);
+    }
+  };
+
+  const handleEnableRiderPush = async () => {
+    setEnablingPush(true);
+    try {
+      const res = await registerDeviceForPush('rider');
+      if (res.status === 'enabled') {
+        notify('Delivery push alerts enabled on this device.');
+      } else {
+        notify(res.message || 'Browser notifications are not enabled.', 'error');
+      }
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setEnablingPush(false);
+    }
+  };
+
+  // === Strict Access Gate: Unauthenticated, Inactive Rider, Non-Rider, or Login Route ===
+  if (riderProfileLoading || !user || !isRider || isInactiveRider || !riderProfile || route === 'login') {
+    return <RiderLoginPage onNavigate={onNavigate} />;
+  }
+
+  const isOnline = riderProfile.isAvailable;
+
+  const navItems: {
+    key: Exclude<RiderRoute, 'login'>;
+    label: string;
+    path: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+  }[] = [
+    { key: 'dashboard', label: 'Dashboard', path: '/rider/dashboard', icon: LayoutDashboard },
+    {
+      key: 'orders',
+      label: 'Orders',
+      path: '/rider/orders',
+      icon: Package,
+      badge: activeOrders.length,
+    },
+    { key: 'history', label: 'History', path: '/rider/history', icon: History },
+    {
+      key: 'notifications',
+      label: 'Alerts',
+      path: '/rider/notifications',
+      icon: Bell,
+      badge: unreadNotifCount,
+    },
+    { key: 'profile', label: 'Profile', path: '/rider/profile', icon: User },
+  ];
+
+  const openOrderDetail = (order: Order) => {
+    setSelectedOrderId(order.id);
+    if (route !== 'orders') {
+      onNavigate(`/rider/orders?orderId=${encodeURIComponent(order.id)}`);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#111113] text-zinc-100 pb-24 md:pb-10">
+      {/* Compact Sticky Mobile-First Top Bar */}
+      <header className="sticky top-0 z-30 h-14 bg-[#141416]/95 backdrop-blur border-b border-zinc-800/90 px-4">
+        <div className="max-w-5xl mx-auto h-full flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#991B1B] to-[#651111] border border-amber-400/40 flex items-center justify-center shrink-0">
+              <Bike className="w-4 h-4 text-amber-300" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-amber-400 leading-none">
+                BUHKARI HOUSE
+              </p>
+              <p className="text-sm font-bold text-white truncate">
+                Rider Portal · {riderProfile.riderId || 'RDR'}
+              </p>
+            </div>
+          </div>
+
+          {/* Desktop Inline Navigation */}
+          <nav className="hidden md:flex items-center gap-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = route === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => {
+                    setSelectedOrderId(null);
+                    onNavigate(item.path);
+                  }}
+                  className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                    active
+                      ? 'bg-[#991B1B] text-white'
+                      : 'text-zinc-300 hover:bg-zinc-800 hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{item.label}</span>
+                  {item.badge && item.badge > 0 ? (
+                    <span className="ml-0.5 px-1.5 py-0.5 rounded bg-amber-400 text-[#141416] text-[10px] font-extrabold tabular-nums">
+                      {item.badge}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton variant="compact" appTarget="rider" />
+
+            {/* Instant ONLINE/OFFLINE Header Toggle */}
+            <button
+              type="button"
+              disabled={togglingAvailability}
+              onClick={handleToggleAvailability}
+              className={`min-h-[38px] px-3 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-colors shrink-0 ${
+                isOnline
+                  ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/70'
+                  : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Power className="w-3.5 h-3.5" />
+              <span>{isOnline ? 'ONLINE' : 'OFFLINE'}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content Container */}
+      <main className="max-w-5xl mx-auto px-4 py-5 space-y-5">
+        {feedback && (
+          <div
+            className={`rounded-xl px-4 py-3 text-xs font-semibold flex items-start justify-between gap-3 border ${
+              feedback.tone === 'success'
+                ? 'bg-emerald-950/70 border-emerald-700/60 text-emerald-100'
+                : 'bg-red-950/70 border-red-700/60 text-red-100'
+            }`}
+          >
+            <span>{feedback.text}</span>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="text-current opacity-70 hover:opacity-100"
+              aria-label="Dismiss alert"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {ordersError && (
+          <div className="rounded-xl bg-red-950/60 border border-red-800/70 p-4 flex items-center justify-between gap-3 text-xs text-red-100">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{ordersError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshSqlFallback()}
+              className="px-3 py-1.5 rounded-lg bg-red-900/60 hover:bg-red-800 text-white font-semibold"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {/* ================= /rider/dashboard ================= */}
+        {route === 'dashboard' && (
+          <div className="space-y-5">
+            {/* Rider Identity & Availability Hero Card */}
+            <section className="rounded-2xl bg-gradient-to-br from-[#1C1C20] via-[#18181B] to-[#231416] border border-amber-500/25 p-5 shadow-xl">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  {riderProfile.profileImage ? (
+                    <img
+                      src={riderProfile.profileImage}
+                      alt={riderProfile.fullName}
+                      className="w-14 h-14 rounded-2xl object-cover border border-amber-400/50 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-14 h-14 rounded-2xl bg-[#991B1B] border border-amber-400/50 flex items-center justify-center text-lg font-extrabold text-amber-200 shrink-0">
+                      {getRiderInitials(riderProfile.fullName)}
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h1 className="text-lg font-extrabold text-white truncate">
+                        {riderProfile.fullName}
+                      </h1>
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                        {riderProfile.riderId || riderProfile.id}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      {riderProfile.vehicleType} · Plate {riderProfile.plateNumber} ·{' '}
+                      {riderProfile.mobileNumber || riderProfile.phone}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Large Touch-Friendly Availability Switch */}
+                <button
+                  type="button"
+                  disabled={togglingAvailability}
+                  onClick={handleToggleAvailability}
+                  className={`min-h-[48px] px-5 rounded-xl text-xs font-extrabold uppercase tracking-wider flex items-center justify-center gap-2 border transition-colors shrink-0 ${
+                    isOnline
+                      ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400/50 text-white'
+                      : 'bg-zinc-800 hover:bg-zinc-700 border-zinc-600 text-zinc-200'
+                  }`}
+                >
+                  <Power className="w-4 h-4" />
+                  <span>
+                    {togglingAvailability
+                      ? 'Updating...'
+                      : isOnline
+                      ? 'Online · Accepting Orders'
+                      : 'Offline · Tap to Go Online'}
+                  </span>
+                </button>
+              </div>
+
+              {!isOnline && (
+                <div className="mt-4 pt-3 border-t border-zinc-800 text-xs text-amber-200/90 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    You are currently OFFLINE. BUHKARI HOUSE dispatch will not assign new orders to
+                    you, while your existing assigned orders remain accessible below.
+                  </span>
+                </div>
+              )}
+            </section>
+
+            {/* Today's Delivery & COD Metrics */}
+            <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
+                <p className="text-[11px] font-semibold text-zinc-400">Assigned Today</p>
+                <p className="text-2xl font-extrabold text-white mt-1 tabular-nums">
+                  {todayStats.assignedToday}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
+                <p className="text-[11px] font-semibold text-amber-300">Pending Pickup</p>
+                <p className="text-2xl font-extrabold text-amber-400 mt-1 tabular-nums">
+                  {todayStats.pendingPickup}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
+                <p className="text-[11px] font-semibold text-red-300">Out for Delivery</p>
+                <p className="text-2xl font-extrabold text-red-400 mt-1 tabular-nums">
+                  {todayStats.outForDelivery}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
+                <p className="text-[11px] font-semibold text-emerald-300">Delivered Today</p>
+                <p className="text-2xl font-extrabold text-emerald-400 mt-1 tabular-nums">
+                  {todayStats.deliveredToday}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
+                <p className="text-[11px] font-semibold text-zinc-400">Issues / Cancelled</p>
+                <p className="text-2xl font-extrabold text-zinc-200 mt-1 tabular-nums">
+                  {todayStats.cancelledOrIssues}
+                </p>
+              </div>
+              <div className="rounded-xl bg-gradient-to-br from-amber-950/60 to-[#1A1A1E] border border-amber-500/40 p-3.5">
+                <p className="text-[11px] font-semibold text-amber-300">Today COD Collected</p>
+                <p className="text-xl font-extrabold text-amber-300 mt-1 tabular-nums">
+                  {formatPHP(todayStats.todayCodCollected)}
+                </p>
+              </div>
+            </section>
+
+            {/* Pending COD Alert Banner */}
+            {pendingCodOrders.length > 0 && (
+              <div className="rounded-xl bg-amber-950/40 border border-amber-500/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Banknote className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-sm font-bold text-amber-200">
+                      {pendingCodOrders.length} Delivered Order
+                      {pendingCodOrders.length > 1 ? 's' : ''} Awaiting COD Cash Confirmation
+                    </p>
+                    <p className="text-xs text-amber-200/80">
+                      Total pending confirmation: {formatPHP(todayStats.pendingCodAmount)}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrdersFilter('cod_pending');
+                    onNavigate('/rider/orders');
+                  }}
+                  className="min-h-[42px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#141416] text-xs font-extrabold shrink-0"
+                >
+                  Confirm COD Now
+                </button>
+              </div>
+            )}
+
+            {/* Active Assigned Deliveries Preview */}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold text-white">
+                  Active Assigned Deliveries ({activeOrders.length})
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/rider/orders')}
+                  className="text-xs font-semibold text-amber-400 hover:text-amber-300 flex items-center gap-1"
+                >
+                  <span>View All Orders</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {loadingOrders ? (
+                <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-8 text-center text-xs text-zinc-400">
+                  Syncing your assigned deliveries...
+                </div>
+              ) : activeOrders.length === 0 ? (
+                <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-8 text-center space-y-2">
+                  <Truck className="w-8 h-8 text-zinc-600 mx-auto" />
+                  <p className="text-sm font-bold text-zinc-200">No active deliveries right now</p>
+                  <p className="text-xs text-zinc-400">
+                    {isOnline
+                      ? 'Stay ONLINE — new orders assigned by BUHKARI HOUSE dispatch will appear here automatically.'
+                      : 'Switch ONLINE above when you are ready to receive new delivery assignments.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {activeOrders.slice(0, 6).map((order) => (
+                    <RiderOrderSummaryCard
+                      key={order.id}
+                      order={order}
+                      isBusy={busyOrderId === order.id}
+                      onOpenDetails={() => openOrderDetail(order)}
+                      onAction={(act) => void handleDeliveryAction(order, act)}
+                      onOpenCod={() => {
+                        setCodModalOrder(order);
+                        setCodAmountInput(String(order.totalAmount));
+                      }}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Recent Delivery Activity */}
+            {recentActivity.length > 0 && (
+              <section className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-5 space-y-3">
+                <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-amber-400" />
+                  <span>Recent Delivery Activity</span>
+                </h2>
+                <div className="divide-y divide-zinc-800/80">
+                  {recentActivity.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="py-2.5 flex items-start justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-bold text-amber-300 mr-2">{ev.orderNumber}</span>
+                        <span className="text-zinc-300">{ev.note}</span>
+                      </div>
+                      <span className="text-[11px] text-zinc-500 shrink-0 tabular-nums">
+                        {formatDateTime(ev.timestampMs)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+          </div>
+        )}
+
+        {/* ================= /rider/orders ================= */}
+        {route === 'orders' && (
+          <div className="space-y-4">
+            {selectedOrder ? (
+              <div className="space-y-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedOrderId(null);
+                    onNavigate('/rider/orders', { replace: true });
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-400 hover:text-amber-300 min-h-[36px]"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Back to Assigned Orders</span>
+                </button>
+
+                <RiderOrderDetailView
+                  order={selectedOrder}
+                  codRecord={codByOrderId.get(selectedOrder.id)}
+                  isBusy={busyOrderId === selectedOrder.id}
+                  onAction={(act) => void handleDeliveryAction(selectedOrder, act)}
+                  onOpenIssue={() => {
+                    setIssueModalOrder(selectedOrder);
+                    setIssueReason('customer_unavailable');
+                    setIssueNote('');
+                  }}
+                  onOpenCod={() => {
+                    setCodModalOrder(selectedOrder);
+                    setCodAmountInput(String(selectedOrder.totalAmount));
+                  }}
+                />
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h1 className="text-lg font-extrabold text-white">Assigned Delivery Orders</h1>
+                    <p className="text-xs text-zinc-400">
+                      Live updates from BUHKARI HOUSE Dispatch · Tap any order for full details
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void refreshSqlFallback()}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200 flex items-center gap-1.5 self-start sm:self-auto"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Sync</span>
+                  </button>
+                </div>
+
+                {/* Filter Bar */}
+                <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                  {[
+                    { key: 'all', label: `All Active (${activeOrders.length})` },
+                    { key: 'ready', label: `Ready for Pickup (${readyOrders.length})` },
+                    { key: 'out', label: `Out for Delivery (${outForDeliveryOrders.length})` },
+                    { key: 'cod_pending', label: `Pending COD (${pendingCodOrders.length})` },
+                  ].map((tab) => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setOrdersFilter(tab.key as typeof ordersFilter)}
+                      className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold whitespace-nowrap border transition-colors ${
+                        ordersFilter === tab.key
+                          ? 'bg-[#991B1B] border-[#991B1B] text-white'
+                          : 'bg-[#1A1A1E] border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {loadingOrders ? (
+                  <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-8 text-center text-xs text-zinc-400">
+                    Loading assigned orders...
+                  </div>
+                ) : filteredActiveOrders.length === 0 ? (
+                  <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-10 text-center space-y-2">
+                    <Package className="w-8 h-8 text-zinc-600 mx-auto" />
+                    <p className="text-sm font-bold text-zinc-200">No orders in this queue</p>
+                    <p className="text-xs text-zinc-400">
+                      Orders assigned to {riderProfile.fullName} will appear here in real time.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {filteredActiveOrders.map((order) => (
+                      <RiderOrderSummaryCard
+                        key={order.id}
+                        order={order}
+                        isBusy={busyOrderId === order.id}
+                        onOpenDetails={() => openOrderDetail(order)}
+                        onAction={(act) => void handleDeliveryAction(order, act)}
+                        onOpenCod={() => {
+                          setCodModalOrder(order);
+                          setCodAmountInput(String(order.totalAmount));
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* ================= /rider/history ================= */}
+        {route === 'history' && (
+          <div className="space-y-4">
+            <div>
+              <h1 className="text-lg font-extrabold text-white">Delivery History</h1>
+              <p className="text-xs text-zinc-400">
+                Completed deliveries, cancelled assignments, and COD remittance tracking
+              </p>
+            </div>
+
+            {/* Summary Metrics */}
+            <div className="grid grid-cols-3 gap-3">
+              <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
+                <p className="text-[11px] font-semibold text-zinc-400">Completed</p>
+                <p className="text-xl font-extrabold text-emerald-400 mt-0.5 tabular-nums">
+                  {orders.filter((o) => o.status === 'delivered').length}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
+                <p className="text-[11px] font-semibold text-zinc-400">Total COD Collected</p>
+                <p className="text-lg font-extrabold text-amber-300 mt-0.5 tabular-nums">
+                  {formatPHP(
+                    orders
+                      .filter((o) => o.paymentStatus === 'collected')
+                      .reduce((s, o) => s + Number(o.codCollectedAmount ?? o.totalAmount ?? 0), 0)
+                  )}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
+                <p className="text-[11px] font-semibold text-zinc-400">Admin Verified</p>
+                <p className="text-xl font-extrabold text-white mt-0.5 tabular-nums">
+                  {codCollections.filter((c) => c.reconciliationStatus === 'verified').length}
+                </p>
+              </div>
+            </div>
+
+            {/* Date & Status Filters */}
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Filter history by date"
+                value={historyDateFilter}
+                onChange={(e) => setHistoryDateFilter(e.target.value as typeof historyDateFilter)}
+                className="min-h-[42px] px-3 rounded-xl bg-[#1A1A1E] border border-zinc-700 text-xs font-semibold text-zinc-200 focus:outline-none focus:border-amber-400"
+              >
+                <option value="all">All Dates</option>
+                <option value="today">Today</option>
+                <option value="7d">Last 7 Days</option>
+                <option value="30d">Last 30 Days</option>
+              </select>
+              <select
+                aria-label="Filter history by status"
+                value={historyStatusFilter}
+                onChange={(e) =>
+                  setHistoryStatusFilter(e.target.value as typeof historyStatusFilter)
+                }
+                className="min-h-[42px] px-3 rounded-xl bg-[#1A1A1E] border border-zinc-700 text-xs font-semibold text-zinc-200 focus:outline-none focus:border-amber-400"
+              >
+                <option value="all">All Statuses</option>
+                <option value="delivered">Delivered Only</option>
+                <option value="cancelled">Cancelled Only</option>
+                <option value="issues">With Reported Issues</option>
+              </select>
+            </div>
+
+            {historyOrders.length === 0 ? (
+              <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-10 text-center space-y-2">
+                <History className="w-8 h-8 text-zinc-600 mx-auto" />
+                <p className="text-sm font-bold text-zinc-200">No matching delivery records</p>
+                <p className="text-xs text-zinc-400">
+                  Completed or cancelled deliveries will appear here with COD status.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {historyOrders.map((order) => {
+                  const codRec = codByOrderId.get(order.id);
+                  const meta = ORDER_STATUS_META[order.status] || ORDER_STATUS_META.placed;
+                  return (
+                    <article
+                      key={order.id}
+                      onClick={() => openOrderDetail(order)}
+                      className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 hover:border-amber-500/40 p-4 cursor-pointer transition-colors"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-extrabold text-white">
+                              {order.orderNumber}
+                            </span>
+                            <span className="text-[11px] font-bold uppercase tracking-wide text-amber-300">
+                              {meta.label}
+                            </span>
+                          </div>
+                          <p className="text-xs text-zinc-300 mt-1 truncate">
+                            {order.deliveryAddress?.fullName} · Brgy.{' '}
+                            {order.deliveryAddress?.barangay}
+                          </p>
+                          <p className="text-[11px] text-zinc-500 mt-0.5 tabular-nums">
+                            {formatDateTime(
+                              order.deliveredAt || order.cancelledAt || order.updatedAt
+                            )}
+                          </p>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <p className="text-sm font-extrabold text-white tabular-nums">
+                            {formatPHP(order.codCollectedAmount ?? order.totalAmount)}
+                          </p>
+                          <p
+                            className={`text-[11px] font-bold mt-0.5 ${
+                              order.paymentStatus === 'collected'
+                                ? 'text-emerald-400'
+                                : 'text-amber-400'
+                            }`}
+                          >
+                            {order.paymentStatus === 'collected'
+                              ? codRec?.reconciliationStatus === 'verified'
+                                ? 'COD Verified'
+                                : codRec?.reconciliationStatus === 'discrepancy'
+                                ? 'COD Discrepancy'
+                                : 'COD Collected'
+                              : 'COD Pending'}
+                          </p>
+                        </div>
+                      </div>
+
+                      {order.deliveryIssueReason && (
+                        <div className="mt-2.5 pt-2.5 border-t border-zinc-800 text-[11px] text-amber-300 flex items-center gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            Issue reported: {order.deliveryIssueReason.replace(/_/g, ' ')}
+                            {order.deliveryIssueResolved ? ' (Resolved)' : ' (Open)'}
+                          </span>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ================= /rider/notifications ================= */}
+        {route === 'notifications' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h1 className="text-lg font-extrabold text-white">Rider Notifications</h1>
+                <p className="text-xs text-zinc-400">
+                  New assignments, reassignments, cancellations, and admin dispatch notes
+                </p>
+              </div>
+              {unreadNotifCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void markAllRiderNotificationsRead(notifications)}
+                  className="min-h-[38px] px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-amber-300 flex items-center gap-1.5"
+                >
+                  <CheckCheck className="w-3.5 h-3.5" />
+                  <span>Mark All Read</span>
+                </button>
+              )}
+            </div>
+
+            <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs text-zinc-300">
+                <p className="font-bold text-white">Device Push Alerts</p>
+                <p className="text-zinc-400 mt-0.5">
+                  Enable browser/device notifications to hear new order assignments immediately.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={enablingPush}
+                onClick={handleEnableRiderPush}
+                className="min-h-[42px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs font-bold shrink-0"
+              >
+                {enablingPush ? 'Enabling...' : 'Enable Push Alerts'}
+              </button>
+            </div>
+
+            {notifications.length === 0 ? (
+              <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-10 text-center space-y-2">
+                <Bell className="w-8 h-8 text-zinc-600 mx-auto" />
+                <p className="text-sm font-bold text-zinc-200">No notifications yet</p>
+                <p className="text-xs text-zinc-400">
+                  When BUHKARI HOUSE assigns an order or sends an instruction, it will appear here.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {notifications.map((n) => (
+                  <button
+                    key={n.notificationId}
+                    type="button"
+                    onClick={() => {
+                      if (!n.isRead) {
+                        void markRiderNotificationRead(n.notificationId);
+                      }
+                      if (n.relatedOrderId) {
+                        setSelectedOrderId(n.relatedOrderId);
+                        onNavigate(`/rider/orders?orderId=${encodeURIComponent(n.relatedOrderId)}`);
+                      }
+                    }}
+                    className={`w-full text-left rounded-2xl p-4 border transition-colors ${
+                      n.isRead
+                        ? 'bg-[#17171A] border-zinc-800/80'
+                        : 'bg-[#22191A] border-amber-500/40'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-amber-400">
+                            {n.type}
+                          </span>
+                          {!n.isRead && (
+                            <span className="text-[10px] font-bold uppercase text-red-400">
+                              NEW
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-sm font-bold text-white mt-0.5">{n.title}</p>
+                        <p className="text-xs text-zinc-300 mt-1 leading-relaxed">{n.message}</p>
+                      </div>
+                      <span className="text-[11px] text-zinc-500 shrink-0 tabular-nums">
+                        {formatDateTime(n.createdAt)}
+                      </span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ================= /rider/profile ================= */}
+        {route === 'profile' && (
+          <div className="space-y-5 max-w-2xl">
+            <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-5 flex items-center gap-4">
+              {riderProfile.profileImage ? (
+                <img
+                  src={riderProfile.profileImage}
+                  alt={riderProfile.fullName}
+                  className="w-16 h-16 rounded-2xl object-cover border border-amber-400/50"
+                />
+              ) : (
+                <div className="w-16 h-16 rounded-2xl bg-[#991B1B] border border-amber-400/50 flex items-center justify-center text-xl font-extrabold text-amber-200">
+                  {getRiderInitials(riderProfile.fullName)}
+                </div>
+              )}
+              <div className="min-w-0">
+                <p className="text-xs font-bold uppercase tracking-wider text-amber-400">
+                  {riderProfile.riderId || riderProfile.id} · Active Rider
+                </p>
+                <h1 className="text-lg font-extrabold text-white truncate">
+                  {riderProfile.fullName}
+                </h1>
+                <p className="text-xs text-zinc-400 truncate">{riderProfile.email}</p>
+              </div>
+            </div>
+
+            {/* Assigned Fleet Details (Admin-managed read-only) */}
+            <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-5 space-y-3">
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-amber-400" />
+                <span>Registered Delivery Credentials</span>
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="rounded-xl bg-[#141416] border border-zinc-800 p-3">
+                  <p className="text-zinc-500">Rider ID</p>
+                  <p className="font-bold text-white mt-0.5">
+                    {riderProfile.riderId || riderProfile.id}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-[#141416] border border-zinc-800 p-3">
+                  <p className="text-zinc-500">Account Status</p>
+                  <p className="font-bold text-emerald-400 mt-0.5">Active &amp; Verified</p>
+                </div>
+                <div className="rounded-xl bg-[#141416] border border-zinc-800 p-3">
+                  <p className="text-zinc-500">Vehicle Type</p>
+                  <p className="font-bold text-white mt-0.5">{riderProfile.vehicleType}</p>
+                </div>
+                <div className="rounded-xl bg-[#141416] border border-zinc-800 p-3">
+                  <p className="text-zinc-500">Plate Number</p>
+                  <p className="font-bold text-white mt-0.5">{riderProfile.plateNumber}</p>
+                </div>
+              </div>
+            </div>
+
+            {/* Update Contact & Photo */}
+            <form
+              onSubmit={handleSaveProfile}
+              className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-5 space-y-4"
+            >
+              <h2 className="text-sm font-bold text-white">Contact &amp; Profile Settings</h2>
+              <div>
+                <label className="block text-xs font-semibold text-zinc-300 mb-1.5">
+                  Mobile Number
+                </label>
+                <input
+                  type="tel"
+                  required
+                  value={profilePhone}
+                  onChange={(e) => setProfilePhone(e.target.value)}
+                  placeholder="0917 123 4567"
+                  className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#141416] border border-zinc-700 text-sm text-white focus:outline-none focus:border-amber-400"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-zinc-300 mb-1.5">
+                  Profile Photo URL (Optional)
+                </label>
+                <input
+                  type="url"
+                  value={profilePhotoUrl}
+                  onChange={(e) => setProfilePhotoUrl(e.target.value)}
+                  placeholder="https://..."
+                  className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#141416] border border-zinc-700 text-sm text-white focus:outline-none focus:border-amber-400"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingProfile}
+                className="min-h-[46px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-[#141416] text-xs font-extrabold"
+              >
+                {savingProfile ? 'Saving Changes...' : 'Save Contact Settings'}
+              </button>
+            </form>
+
+            {/* Install Standalone Rider App */}
+            <PWAInstallButton variant="card" appTarget="rider" />
+
+            {/* Security & Sign Out */}
+            <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-5 space-y-3">
+              <h2 className="text-sm font-bold text-white">Account Security</h2>
+              <div className="flex flex-col sm:flex-row gap-3">
+                <button
+                  type="button"
+                  disabled={sendingReset}
+                  onClick={handleSendPasswordReset}
+                  className="flex-1 min-h-[46px] px-4 rounded-xl border border-zinc-700 hover:bg-zinc-800 text-xs font-bold text-amber-300 flex items-center justify-center gap-2"
+                >
+                  <KeyRound className="w-4 h-4" />
+                  <span>{sendingReset ? 'Sending Email...' : 'Send Password Reset Email'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await signOut();
+                    onNavigate('/rider/login', { replace: true });
+                  }}
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs font-bold flex items-center justify-center gap-2"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Sign Out of Rider Portal</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Mobile Fixed Thumb-Zone Bottom Navigation Bar */}
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#141416]/95 backdrop-blur border-t border-zinc-800 px-2 pb-[env(safe-area-inset-bottom)]">
+        <div className="grid grid-cols-5 h-16">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = route === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => {
+                  setSelectedOrderId(null);
+                  onNavigate(item.path);
+                }}
+                className={`relative flex flex-col items-center justify-center gap-1 text-[10px] font-bold transition-colors ${
+                  active ? 'text-amber-400' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <div className="relative">
+                  <Icon className="w-5 h-5" />
+                  {item.badge && item.badge > 0 ? (
+                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#991B1B] text-white text-[9px] font-extrabold flex items-center justify-center tabular-nums">
+                      {item.badge > 9 ? '9+' : item.badge}
+                    </span>
+                  ) : null}
+                </div>
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* ================= REPORT DELIVERY ISSUE MODAL ================= */}
+      {issueModalOrder && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-4">
+          <form
+            onSubmit={handleSubmitDeliveryIssue}
+            className="w-full max-w-md rounded-2xl bg-[#1C1C20] border border-zinc-700 p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                  Report Delivery Issue
+                </p>
+                <h3 className="text-base font-extrabold text-white">
+                  {issueModalOrder.orderNumber}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIssueModalOrder(null)}
+                className="p-1.5 text-zinc-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-zinc-400">
+              Reporting an issue alerts BUHKARI HOUSE Administration immediately and keeps the order
+              open (it will NOT be marked delivered).
+            </p>
+
+            <div className="space-y-2">
+              {ISSUE_OPTIONS.map((opt) => (
+                <label
+                  key={opt.value}
+                  className={`block rounded-xl p-3 border cursor-pointer transition-colors ${
+                    issueReason === opt.value
+                      ? 'bg-[#2A1718] border-[#991B1B] text-white'
+                      : 'bg-[#141416] border-zinc-800 text-zinc-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <input
+                      type="radio"
+                      name="delivery_issue_reason"
+                      checked={issueReason === opt.value}
+                      onChange={() => setIssueReason(opt.value)}
+                      className="accent-[#991B1B]"
+                    />
+                    <div>
+                      <p className="text-xs font-bold">{opt.label}</p>
+                      <p className="text-[11px] text-zinc-400">{opt.hint}</p>
+                    </div>
+                  </div>
+                </label>
+              ))}
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-zinc-300 mb-1.5">
+                Additional Details for Admin (Optional)
+              </label>
+              <textarea
+                rows={3}
+                maxLength={240}
+                value={issueNote}
+                onChange={(e) => setIssueNote(e.target.value)}
+                placeholder="e.g., Called 3 times, gate locked, customer requested 5:30 PM drop-off..."
+                className="w-full p-3 rounded-xl bg-[#141416] border border-zinc-700 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div className="flex gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setIssueModalOrder(null)}
+                className="flex-1 min-h-[46px] rounded-xl border border-zinc-700 text-xs font-bold text-zinc-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyOrderId === issueModalOrder.id}
+                className="flex-1 min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold"
+              >
+                {busyOrderId === issueModalOrder.id ? 'Submitting...' : 'Submit Issue Report'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ================= SEPARATE COD COLLECTION CONFIRMATION MODAL ================= */}
+      {codModalOrder && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmCodCollection}
+            className="w-full max-w-md rounded-2xl bg-[#1C1C20] border border-emerald-700/60 p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                  Cash on Delivery Confirmation
+                </p>
+                <h3 className="text-base font-extrabold text-white">
+                  {codModalOrder.orderNumber}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCodModalOrder(null)}
+                className="p-1.5 text-zinc-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-[#141416] border border-zinc-800 p-3.5 flex items-center justify-between text-xs">
+              <span className="text-zinc-400">Expected COD Total</span>
+              <span className="text-base font-extrabold text-amber-300 tabular-nums">
+                {formatPHP(codModalOrder.totalAmount)}
+              </span>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-zinc-300 mb-1.5">
+                Actual Cash Collected (PHP)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                required
+                value={codAmountInput}
+                onChange={(e) => setCodAmountInput(e.target.value)}
+                className="w-full min-h-[48px] px-4 rounded-xl bg-[#141416] border border-zinc-700 text-base font-bold text-white tabular-nums focus:outline-none focus:border-emerald-400"
+              />
+              {Number(codAmountInput) !== Number(codModalOrder.totalAmount) && (
+                <p className="text-[11px] text-amber-300 mt-1.5">
+                  Amount differs from expected order total — BUHKARI HOUSE Admin will review this
+                  during COD reconciliation.
+                </p>
+              )}
+            </div>
+
+            <div className="flex gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setCodModalOrder(null)}
+                className="flex-1 min-h-[46px] rounded-xl border border-zinc-700 text-xs font-bold text-zinc-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyOrderId === codModalOrder.id}
+                className="flex-1 min-h-[46px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-1.5"
+              >
+                <Banknote className="w-4 h-4" />
+                <span>
+                  {busyOrderId === codModalOrder.id ? 'Recording...' : 'Confirm Cash Collected'}
+                </span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// === Sub-components ===
+
+function RiderOrderSummaryCard({
+  order,
+  isBusy,
+  onOpenDetails,
+  onAction,
+  onOpenCod,
+}: {
+  order: Order;
+  isBusy: boolean;
+  onOpenDetails: () => void;
+  onAction: (act: 'acknowledge' | 'pickup' | 'deliver') => void;
+  onOpenCod: () => void;
+}) {
+  const meta = ORDER_STATUS_META[order.status] || ORDER_STATUS_META.placed;
+  const canAcknowledge =
+    (order.status === 'ready_for_delivery' || order.status === 'rider_assigned') &&
+    !order.riderAcknowledged;
+  const canPickup =
+    order.status === 'ready_for_delivery' || order.status === 'rider_assigned';
+  const canDeliver = order.status === 'out_for_delivery';
+  const needsCod =
+    order.status === 'delivered' && order.paymentStatus === 'pending_collection';
+  const pinCoords = getOrderCoordinates(order);
+
+  return (
+    <article className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-4 flex flex-col justify-between gap-3.5 shadow-lg">
+      <div className="space-y-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <p className="text-sm font-extrabold text-white">{order.orderNumber}</p>
+            <p className="text-[11px] font-bold uppercase tracking-wide text-amber-400 mt-0.5">
+              {meta.label}
+              {order.riderAcknowledged && canPickup ? ' · Accepted' : ''}
+            </p>
+          </div>
+          <div className="text-right">
+            <p className="text-base font-extrabold text-amber-300 tabular-nums">
+              {formatPHP(order.totalAmount)}
+            </p>
+            <p className="text-[10px] font-bold uppercase text-zinc-400">
+              {order.paymentStatus === 'collected' ? 'COD Collected' : 'COD to Collect'}
+            </p>
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#141416] border border-zinc-800/80 p-3 space-y-1.5 text-xs">
+          <p className="font-bold text-white">
+            {order.deliveryAddress?.fullName || order.customerName}
+          </p>
+          <p className="text-zinc-300 flex items-start gap-1.5">
+            <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              Brgy. {order.deliveryAddress?.barangay}, {order.deliveryAddress?.streetAddress}
+              {order.deliveryAddress?.landmark ? ` (Near ${order.deliveryAddress.landmark})` : ''}
+            </span>
+          </p>
+          {pinCoords && (
+            <p className="text-[11px] font-mono text-emerald-300/90 flex items-center gap-1.5">
+              <Navigation className="w-3 h-3 text-emerald-400 shrink-0" />
+              <span>Pinned GPS: {formatCoordinates(pinCoords.lat, pinCoords.lng)}</span>
+            </p>
+          )}
+          <p className="text-zinc-400 text-[11px]">
+            {order.items.reduce((s, it) => s + it.quantity, 0)} item
+            {order.items.reduce((s, it) => s + it.quantity, 0) !== 1 ? 's' : ''} ·{' '}
+            {order.items.map((it) => `${it.quantity}× ${it.name}`).join(', ')}
+          </p>
+        </div>
+
+        {order.deliveryIssueReason && !order.deliveryIssueResolved && (
+          <div className="rounded-lg bg-amber-950/50 border border-amber-600/40 px-3 py-2 text-[11px] text-amber-200 flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+            <span>Issue reported: {order.deliveryIssueReason.replace(/_/g, ' ')}</span>
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <button
+          type="button"
+          onClick={onOpenDetails}
+          className="min-h-[44px] px-3.5 rounded-xl border border-zinc-700 hover:bg-zinc-800 text-xs font-bold text-zinc-200"
+        >
+          Details
+        </button>
+
+        {pinCoords && order.status !== 'delivered' && order.status !== 'cancelled' && (
+          <a
+            href={buildGoogleMapsNavigationUrl(pinCoords.lat, pinCoords.lng)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="min-h-[44px] px-3.5 rounded-xl bg-amber-500/15 border border-amber-500/45 hover:bg-amber-500/25 text-amber-300 text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+          >
+            <Navigation className="w-3.5 h-3.5" />
+            <span>NAVIGATE</span>
+          </a>
+        )}
+
+        {canAcknowledge && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onAction('acknowledge')}
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold"
+          >
+            {isBusy ? 'Updating...' : 'Accept Order'}
+          </button>
+        )}
+
+        {canPickup && !canAcknowledge && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onAction('pickup')}
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold"
+          >
+            {isBusy ? 'Updating...' : 'Picked Up · Out for Delivery'}
+          </button>
+        )}
+
+        {canDeliver && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onAction('deliver')}
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-1.5"
+          >
+            <Check className="w-4 h-4" />
+            <span>{isBusy ? 'Updating...' : 'Mark Delivered'}</span>
+          </button>
+        )}
+
+        {needsCod && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onOpenCod}
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold flex items-center justify-center gap-1.5"
+          >
+            <Banknote className="w-4 h-4" />
+            <span>Confirm COD Collected</span>
+          </button>
+        )}
+      </div>
+    </article>
+  );
+}
+
+function RiderOrderDetailView({
+  order,
+  codRecord,
+  isBusy,
+  onAction,
+  onOpenIssue,
+  onOpenCod,
+}: {
+  order: Order;
+  codRecord?: RiderCodCollection;
+  isBusy: boolean;
+  onAction: (act: 'acknowledge' | 'pickup' | 'deliver') => void;
+  onOpenIssue: () => void;
+  onOpenCod: () => void;
+}) {
+  const meta = ORDER_STATUS_META[order.status] || ORDER_STATUS_META.placed;
+  const canAcknowledge =
+    (order.status === 'ready_for_delivery' || order.status === 'rider_assigned') &&
+    !order.riderAcknowledged;
+  const canPickup =
+    order.status === 'ready_for_delivery' || order.status === 'rider_assigned';
+  const canDeliver = order.status === 'out_for_delivery';
+  const canReportIssue =
+    order.status === 'ready_for_delivery' ||
+    order.status === 'rider_assigned' ||
+    order.status === 'out_for_delivery';
+  const needsCod =
+    order.status === 'delivered' && order.paymentStatus === 'pending_collection';
+
+  const customerPhone =
+    order.deliveryAddress?.mobileNumber || order.customerPhone || '';
+  const pinCoords = getOrderCoordinates(order);
+  const [showFullMapModal, setShowFullMapModal] = useState(false);
+
+  return (
+    <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-5 sm:p-6 space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-zinc-800">
+        <div>
+          <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+            {meta.label}
+          </p>
+          <h2 className="text-xl font-extrabold text-white mt-0.5">{order.orderNumber}</h2>
+          <p className="text-xs text-zinc-400 mt-0.5">
+            Placed {formatDateTime(order.createdAt)} · ETA {order.estimatedDeliveryTime}
+          </p>
+        </div>
+        <div className="text-right">
+          <p className="text-xs font-semibold text-zinc-400">Cash on Delivery Total</p>
+          <p className="text-2xl font-extrabold text-amber-300 tabular-nums">
+            {formatPHP(order.totalAmount)}
+          </p>
+          <p
+            className={`text-xs font-bold mt-0.5 ${
+              order.paymentStatus === 'collected' ? 'text-emerald-400' : 'text-amber-400'
+            }`}
+          >
+            {order.paymentStatus === 'collected'
+              ? `COD Collected (${formatPHP(order.codCollectedAmount ?? order.totalAmount)})`
+              : 'Pending Cash Collection'}
+          </p>
+        </div>
+      </div>
+
+      {/* Customer & Delivery Address */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="rounded-xl bg-[#141416] border border-zinc-800 p-4 space-y-2">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+            Customer Contact
+          </p>
+          <p className="text-sm font-bold text-white">
+            {order.deliveryAddress?.fullName || order.customerName}
+          </p>
+          {customerPhone && (
+            <a
+              href={`tel:${customerPhone.replace(/\s+/g, '')}`}
+              className="inline-flex items-center gap-2 min-h-[42px] px-3.5 rounded-xl bg-emerald-950/60 border border-emerald-600/40 text-emerald-300 text-xs font-bold hover:bg-emerald-900/60"
+            >
+              <Phone className="w-4 h-4" />
+              <span>Call {customerPhone}</span>
+            </a>
+          )}
+        </div>
+
+        <div className="rounded-xl bg-[#141416] border border-zinc-800 p-4 space-y-1.5 text-xs">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+            Delivery Destination
+          </p>
+          <p className="text-sm font-bold text-amber-300">
+            Brgy. {order.deliveryAddress?.barangay}, Bailen, Cavite
+          </p>
+          <p className="text-zinc-200">
+            {order.deliveryAddress?.houseNumber ? `${order.deliveryAddress.houseNumber}, ` : ''}
+            {order.deliveryAddress?.streetAddress}
+          </p>
+          {order.deliveryAddress?.landmark && (
+            <p className="text-zinc-400">
+              <strong className="text-zinc-200">Landmark:</strong> {order.deliveryAddress.landmark}
+            </p>
+          )}
+          {order.deliveryAddress?.instructions && (
+            <p className="text-amber-200/90 pt-1">
+              <strong className="text-amber-300">Instructions:</strong>{' '}
+              {order.deliveryAddress.instructions}
+            </p>
+          )}
+        </div>
+      </div>
+
+      {/* Customer Map Pin & Turn-by-Turn Navigation */}
+      {pinCoords ? (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+              <MapPin className="w-3.5 h-3.5" />
+              Customer GPS Pin &amp; Navigation
+            </p>
+            <span className="font-mono text-[11px] text-zinc-400">
+              {formatCoordinates(pinCoords.lat, pinCoords.lng)}
+            </span>
+          </div>
+
+          <OrderLocationMapCard
+            latitude={pinCoords.lat}
+            longitude={pinCoords.lng}
+            mapAddress={order.deliveryAddress?.mapAddress || order.mapAddress}
+            customerName={order.deliveryAddress?.fullName || order.customerName}
+            mode="rider"
+            darkTheme={true}
+            onOpenFullMap={() => setShowFullMapModal(true)}
+          />
+
+          <OrderLocationMapModal
+            open={showFullMapModal}
+            onClose={() => setShowFullMapModal(false)}
+            orderNumber={order.orderNumber}
+            customerName={order.deliveryAddress?.fullName || order.customerName || 'Customer'}
+            mobileNumber={customerPhone}
+            addressSummary={formatCompleteDeliveryAddress(order.deliveryAddress)}
+            barangay={order.deliveryAddress?.barangay || order.barangay || ''}
+            landmark={order.deliveryAddress?.landmark}
+            instructions={order.deliveryAddress?.instructions}
+            latitude={pinCoords.lat}
+            longitude={pinCoords.lng}
+            mapAddress={order.deliveryAddress?.mapAddress || order.mapAddress}
+            mode="rider"
+          />
+        </div>
+      ) : (
+        <div className="rounded-xl bg-[#141416] border border-zinc-800 px-4 py-3 text-xs text-zinc-400 flex items-center gap-2">
+          <MapPin className="w-4 h-4 text-zinc-500 shrink-0" />
+          <span>No GPS map pin attached to this order. Follow the Barangay, street, and landmark above or call the customer.</span>
+        </div>
+      )}
+
+      {/* Itemized Order Breakdown */}
+      <div className="rounded-xl bg-[#141416] border border-zinc-800 p-4 space-y-2.5">
+        <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+          Order Items ({order.items.reduce((s, i) => s + i.quantity, 0)})
+        </p>
+        <div className="divide-y divide-zinc-800/80">
+          {order.items.map((item, idx) => (
+            <div
+              key={`${item.menuItemId}_${idx}`}
+              className="py-2 flex items-center justify-between gap-3 text-xs"
+            >
+              <div>
+                <span className="font-bold text-amber-300 mr-2 tabular-nums">
+                  {item.quantity}×
+                </span>
+                <span className="text-zinc-100 font-semibold">{item.name}</span>
+              </div>
+              <span className="font-bold text-zinc-200 tabular-nums">
+                {formatPHP(item.lineTotal)}
+              </span>
+            </div>
+          ))}
+        </div>
+        <div className="pt-2.5 border-t border-zinc-800 space-y-1 text-xs">
+          <div className="flex justify-between text-zinc-400">
+            <span>Subtotal</span>
+            <span className="tabular-nums">{formatPHP(order.subtotal)}</span>
+          </div>
+          <div className="flex justify-between text-zinc-400">
+            <span>Delivery Fee (Brgy. {order.deliveryAddress?.barangay})</span>
+            <span className="tabular-nums">{formatPHP(order.deliveryFee)}</span>
+          </div>
+          <div className="flex justify-between text-sm font-extrabold text-white pt-1">
+            <span>Total COD Payable</span>
+            <span className="text-amber-300 tabular-nums">{formatPHP(order.totalAmount)}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Delivery Issue Banner if present */}
+      {order.deliveryIssueReason && (
+        <div className="rounded-xl bg-amber-950/50 border border-amber-500/40 p-4 text-xs space-y-1">
+          <p className="font-bold text-amber-300 flex items-center gap-1.5">
+            <AlertTriangle className="w-4 h-4" />
+            <span>
+              Delivery Issue Reported ({order.deliveryIssueReason.replace(/_/g, ' ')})
+              {order.deliveryIssueResolved ? ' · Resolved by Admin' : ' · Pending Admin Review'}
+            </span>
+          </p>
+          {order.deliveryIssueNote && <p className="text-amber-100">{order.deliveryIssueNote}</p>}
+        </div>
+      )}
+
+      {/* COD Reconciliation Status if collected */}
+      {order.paymentStatus === 'collected' && (
+        <div className="rounded-xl bg-emerald-950/40 border border-emerald-700/50 p-4 text-xs flex items-start gap-2.5">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold text-emerald-200">
+              COD Cash Collection Confirmed:{' '}
+              {formatPHP(order.codCollectedAmount ?? order.totalAmount)}
+            </p>
+            <p className="text-emerald-300/80 mt-0.5">
+              Reconciliation status:{' '}
+              <strong className="uppercase">
+                {(
+                  codRecord?.reconciliationStatus ||
+                  order.codReconciliationStatus ||
+                  'pending_verification'
+                ).replace(/_/g, ' ')}
+              </strong>
+              {codRecord?.reconciliationNote ? ` — ${codRecord.reconciliationNote}` : ''}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Primary Action Bar */}
+      <div className="flex flex-col sm:flex-row flex-wrap gap-2.5 pt-1">
+        {canAcknowledge && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onAction('acknowledge')}
+            className="flex-1 min-h-[48px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold"
+          >
+            {isBusy ? 'Updating...' : 'Accept & Acknowledge Assignment'}
+          </button>
+        )}
+
+        {canPickup && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onAction('pickup')}
+            className="flex-1 min-h-[48px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
+          >
+            <Truck className="w-4 h-4" />
+            <span>{isBusy ? 'Updating...' : 'Confirm Picked Up — Out for Delivery'}</span>
+          </button>
+        )}
+
+        {canDeliver && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onAction('deliver')}
+            className="flex-1 min-h-[48px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
+          >
+            <Check className="w-4 h-4" />
+            <span>{isBusy ? 'Updating...' : 'Mark as Delivered'}</span>
+          </button>
+        )}
+
+        {needsCod && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onOpenCod}
+            className="flex-1 min-h-[48px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold flex items-center justify-center gap-2"
+          >
+            <Banknote className="w-4 h-4" />
+            <span>Confirm COD Payment Collected</span>
+          </button>
+        )}
+
+        {canReportIssue && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onOpenIssue}
+            className="min-h-[48px] px-4 rounded-xl border border-amber-500/50 hover:bg-amber-950/50 text-amber-300 text-xs font-bold flex items-center justify-center gap-2"
+          >
+            <AlertTriangle className="w-4 h-4" />
+            <span>Report Delivery Issue</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
