@@ -331,9 +331,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await ensureNativeGoogleAuthInitialized();
         const response = await SocialLogin.login({
           provider: 'google',
-          options: {
-            scopes: ['email', 'profile'],
-          },
+          options: {},
         });
         const idToken =
           response.result && response.result.responseType === 'online'
