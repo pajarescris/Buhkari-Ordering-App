@@ -51,6 +51,16 @@ const config: CapacitorConfig = {
           allowNavigation: ['localhost', '*.firebaseapp.com', '*.googleapis.com'],
         }),
   },
+  plugins: {
+    SocialLogin: {
+      providers: {
+        google: true,
+        facebook: false,
+        apple: false,
+        twitter: false,
+      },
+    },
+  },
 };
 
 export default config;

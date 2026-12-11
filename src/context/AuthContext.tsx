@@ -1,15 +1,19 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { SocialLogin } from '@capgo/capacitor-social-login';
 import {
   browserLocalPersistence,
   browserSessionPersistence,
   createUserWithEmailAndPassword,
   deleteUser,
   EmailAuthProvider,
+  GoogleAuthProvider,
   linkWithCredential,
   onAuthStateChanged,
   reauthenticateWithCredential,
   sendPasswordResetEmail,
   setPersistence,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut as firebaseSignOut,
@@ -21,6 +25,7 @@ import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firest
 import {
   auth,
   db,
+  firebaseConfig,
   formatUserFriendlyError,
   googleProvider,
   isValidEmailAddress,
@@ -140,6 +145,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const registrationInFlightRef = useRef(false);
+  const nativeSocialInitRef = useRef<Promise<void> | null>(null);
+
+  const ensureNativeGoogleAuthInitialized = useCallback(async () => {
+    if (!Capacitor.isNativePlatform()) return;
+    if (!nativeSocialInitRef.current) {
+      const webClientId = (firebaseConfig.oAuthClientId || '').trim();
+      if (!webClientId) {
+        throw new Error('Google Web Client ID is missing from Firebase configuration.');
+      }
+      nativeSocialInitRef.current = SocialLogin.initialize({
+        google: {
+          webClientId,
+          mode: 'online',
+          skipAuthOnlyAuthorizationAfterSignIn: true,
+        },
+      }).catch((err) => {
+        nativeSocialInitRef.current = null;
+        throw err;
+      });
+    }
+    await nativeSocialInitRef.current;
+  }, []);
 
   const loadSessionFromFirestore = useCallback(async (firebaseUser: User): Promise<SessionResponse> => {
     const emailLower = (firebaseUser.email || '').trim().toLowerCase();
@@ -300,8 +327,55 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
     try {
       await setPersistence(auth, browserLocalPersistence);
+      if (Capacitor.isNativePlatform()) {
+        await ensureNativeGoogleAuthInitialized();
+        const response = await SocialLogin.login({
+          provider: 'google',
+          options: {
+            scopes: ['email', 'profile'],
+          },
+        });
+        const idToken =
+          response.result && response.result.responseType === 'online'
+            ? response.result.idToken
+            : null;
+        if (!idToken) {
+          throw new Error('Google did not return a sign-in token. Please try again.');
+        }
+        const credential = GoogleAuthProvider.credential(idToken);
+        await signInWithCredential(auth, credential);
+        return;
+      }
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
+      const errCode =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const lower = `${errCode} ${rawMsg}`.toLowerCase();
+
+      if (errCode === 'USER_CANCELLED' || lower.includes('cancel')) {
+        setAuthError('Sign-in was cancelled before completion.');
+        return;
+      }
+      if (
+        Capacitor.isNativePlatform() &&
+        (lower.includes('28444') ||
+          lower.includes('developer console') ||
+          lower.includes('nocredential') ||
+          lower.includes('no credentials') ||
+          lower.includes('sha-1') ||
+          lower.includes('10:') ||
+          lower.includes('12500') ||
+          lower.includes('not configured') ||
+          lower.includes('cannot find a matching credential'))
+      ) {
+        setAuthError(
+          'Google Sign-In inside the Android APK requires registering this APK package name and SHA-1 fingerprint (shown in your GitHub Actions build summary) in Firebase Console, or you can sign in with Email & Password below.'
+        );
+        return;
+      }
       setAuthError(formatUserFriendlyError(err));
     }
   };
@@ -599,6 +673,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signOut = async () => {
     setAuthError(null);
     try {
+      if (Capacitor.isNativePlatform()) {
+        await SocialLogin.logout({ provider: 'google' }).catch(() => {
+          // Ignore if user signed in with email/password rather than Google
+        });
+      }
       await firebaseSignOut(auth);
     } catch (err) {
       setAuthError(formatUserFriendlyError(err));

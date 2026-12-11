@@ -33,10 +33,13 @@ You can build an installable APK for **BUHKARI HOUSE (Customer & Admin App)**, *
 
 ### Important Notes for Installed APKs
 - **Standalone Native Mode (No Chrome Redirect)**: By default, the APK loads the bundled BUHKARI HOUSE interface inside Android (`https://localhost`) and syncs menus, delivery areas, saved addresses, GPS pins, orders, chat, and notifications directly with Firebase Firestore and Firebase Auth.
-- **Sign-In inside Android WebView**: Email & Password login works directly inside the APK. Google blocks browser-popup Google Sign-In (`signInWithPopup`) inside standard Android WebViews (`403 disallowed_useragent`); customers using the APK should sign in or register with Email & Password.
+- **Native Google Sign-In inside the Android APK**: The APK uses native Android Credential Manager (`@capgo/capacitor-social-login`) with Firebase `signInWithCredential`. For Google to authorize your GitHub-built APK, perform a one-time setup in **Firebase Console → Project Settings → Your apps → Add Android app**:
+  1. Register package name `com.buhkarihouse.delivery` (and `com.buhkarihouse.rider` if building the Rider APK).
+  2. Copy the **SHA-1** fingerprint printed in your completed GitHub Actions run **Summary** page and paste it into the Android app's **SHA certificate fingerprints** in Firebase Console. (The workflow caches the debug keystore so the SHA-1 stays consistent across rebuilds; Email & Password sign-in also works immediately without SHA-1 setup.)
 - **GPS & Google Maps Navigation**: The workflow automatically injects `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `POST_NOTIFICATIONS`, and Google Maps `<queries>` intents so **PIN YOUR DELIVERY LOCATION** and **NAVIGATE TO CUSTOMER** work natively.
 - **Optional GitHub Repository Secrets** (*Settings → Secrets and variables → Actions*):
   - `VITE_GOOGLE_MAPS_API_KEY` (recommended if you want interactive Google Maps tiles inside the GitHub-built APK's delivery pin picker)
+  - `ANDROID_DEBUG_KEYSTORE_BASE64` (optional permanent debug keystore so SHA-1 never resets even after GitHub's 7-day cache expiration)
   - `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (for Play Store / signed release APKs)
   - `GOOGLE_SERVICES_JSON_BASE64` (base64-encoded `google-services.json` from Firebase Console if enabling native Capacitor FCM push)
 
