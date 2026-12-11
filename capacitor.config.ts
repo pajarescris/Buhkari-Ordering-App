@@ -6,16 +6,18 @@ const env =
 const target = (env.CAPACITOR_APP_TARGET || 'customer').trim().toLowerCase();
 const isRiderTarget = target === 'rider';
 
-// When building an Android APK that connects directly to the hosted full-stack
-// BUHKARI HOUSE backend (/api/*, Cloud SQL, Firestore, Google Maps), pass
-// CAPACITOR_SERVER_URL (e.g. your published Cloud Run / custom domain URL).
+// Default to bundling `dist/` inside the APK (`https://localhost`) so the app
+// opens 100% natively inside the Android WebView and NEVER redirects to Chrome
+// or an AI Studio preview cookie-check page. Only use `server.url` if the user
+// explicitly supplies their own public non-preview custom domain.
 const rawServerUrl = (env.CAPACITOR_SERVER_URL || '').trim().replace(/\/+$/, '');
-const useOfflineBundle = env.CAPACITOR_OFFLINE_BUNDLE === 'true';
+const isAiStudioPreviewHost =
+  rawServerUrl.includes('ais-pre-') || rawServerUrl.includes('ais-dev-');
 
 let resolvedServerUrl: string | undefined;
 let allowedHost: string | undefined;
 
-if (!useOfflineBundle && rawServerUrl) {
+if (rawServerUrl && !isAiStudioPreviewHost) {
   try {
     const parsed = new URL(rawServerUrl);
     allowedHost = parsed.hostname;
@@ -45,7 +47,9 @@ const config: CapacitorConfig = {
             '*.googleapis.com',
           ],
         }
-      : {}),
+      : {
+          allowNavigation: ['localhost', '*.firebaseapp.com', '*.googleapis.com'],
+        }),
   },
 };
 

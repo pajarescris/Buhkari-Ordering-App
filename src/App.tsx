@@ -8,7 +8,7 @@ import { AdminPortal } from './components/AdminPortal';
 import { RiderPortal } from './components/RiderPortal';
 import { OfflineStatusBanner } from './components/PWAInstallButton';
 import { BRAND_LOGO_URL } from './lib/catalog';
-import { apiRequest, isTransientNetworkError } from './lib/api';
+import { apiRequest, isNativeBundledApp, isTransientNetworkError } from './lib/api';
 import { GOOGLE_MAPS_API_KEY } from './lib/maps';
 import { useAppRoute } from './lib/router';
 import {
@@ -93,6 +93,10 @@ function BuhkariHouseShell() {
   const refreshCatalog = useCallback(
     async (silent = false) => {
       if (silent && typeof document !== 'undefined' && document.hidden) return;
+      if (isNativeBundledApp()) {
+        setMenuLoading(false);
+        return;
+      }
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setMenuLoading(false);
         return;

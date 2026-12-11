@@ -1,5 +1,16 @@
-import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { apiRequest } from './api';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import { apiRequest, isNativeBundledApp } from './api';
 import { db } from './firebase';
 import {
   BAILEN_BARANGAYS,
@@ -249,31 +260,120 @@ export function validatePinAgainstBailenCoverage(
   };
 }
 
+async function reverseGeocodeViaBrowserMaps(
+  lat: number,
+  lng: number
+): Promise<ReverseGeocodeResult | null> {
+  if (typeof window === 'undefined') return null;
+  const gmaps = (window as unknown as { google?: typeof google }).google?.maps;
+  if (!gmaps?.Geocoder) return null;
+
+  try {
+    const geocoder = new gmaps.Geocoder();
+    const res = await geocoder.geocode({ location: { lat, lng } });
+    const first = res?.results?.[0];
+    if (!first) return null;
+    const components: ReverseGeocodeComponent[] = (first.address_components || []).map((c) => ({
+      longText: c.long_name || '',
+      shortText: c.short_name || '',
+      types: Array.isArray(c.types) ? c.types : [],
+    }));
+    const findType = (t: string) => components.find((c) => c.types.includes(t))?.longText || '';
+    const barangay =
+      findType('sublocality_level_1') ||
+      findType('sublocality') ||
+      findType('neighborhood') ||
+      findType('administrative_area_level_3') ||
+      '';
+    const locality = findType('locality') || findType('administrative_area_level_2') || '';
+    const province =
+      findType('administrative_area_level_2') || findType('administrative_area_level_1') || '';
+
+    return {
+      formattedAddress: first.formatted_address || '',
+      barangay,
+      locality,
+      province,
+      components,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function reverseGeocodeCoordinates(
   lat: number,
   lng: number
 ): Promise<ReverseGeocodeResult> {
-  try {
-    return await apiRequest<ReverseGeocodeResult>(
-      `/api/maps/reverse-geocode?lat=${encodeURIComponent(lat.toFixed(6))}&lng=${encodeURIComponent(
-        lng.toFixed(6)
-      )}`
-    );
-  } catch (err) {
-    const status = (err as { status?: number })?.status;
-    const msg = err instanceof Error ? err.message : String(err);
-    if (status === 429 || msg.includes('QUOTA_EXCEEDED') || msg.includes('429')) {
-      window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+  if (!isNativeBundledApp()) {
+    try {
+      return await apiRequest<ReverseGeocodeResult>(
+        `/api/maps/reverse-geocode?lat=${encodeURIComponent(lat.toFixed(6))}&lng=${encodeURIComponent(
+          lng.toFixed(6)
+        )}`
+      );
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (status === 429 || msg.includes('QUOTA_EXCEEDED') || msg.includes('429')) {
+        window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+      }
     }
-    return {
-      formattedAddress: '',
-      barangay: '',
-      locality: '',
-      province: '',
-      components: [],
-      geocodingUnavailable: true,
-    };
   }
+
+  const browserGeo = await reverseGeocodeViaBrowserMaps(lat, lng);
+  if (browserGeo) {
+    return browserGeo;
+  }
+
+  return {
+    formattedAddress: '',
+    barangay: '',
+    locality: '',
+    province: '',
+    components: [],
+    geocodingUnavailable: true,
+  };
+}
+
+/**
+ * Loads a customer's saved delivery addresses directly from Firestore
+ * `/users/{uid}/addresses` (used natively in bundled Android APKs and as fallback).
+ */
+export async function listSavedAddressesFromFirestore(
+  userId: string
+): Promise<SavedDeliveryAddress[]> {
+  if (!userId) return [];
+  const snap = await getDocs(query(collection(db, 'users', userId, 'addresses'), limit(50)));
+  const list: SavedDeliveryAddress[] = snap.docs.map((d) => {
+    const raw = d.data() as Record<string, unknown>;
+    const lat = typeof raw.latitude === 'number' && Number.isFinite(raw.latitude) ? raw.latitude : null;
+    const lng =
+      typeof raw.longitude === 'number' && Number.isFinite(raw.longitude) ? raw.longitude : null;
+    return {
+      id: String(raw.id || d.id),
+      userId: String(raw.userId || userId),
+      label: String(raw.label || 'Home'),
+      fullName: String(raw.fullName || ''),
+      mobileNumber: String(raw.mobileNumber || ''),
+      province: String(raw.province || BAILEN_PROVINCE),
+      city: String(raw.city || BAILEN_MUNICIPALITY),
+      barangay: normalizeBailenBarangay(String(raw.barangay || '')) || String(raw.barangay || ''),
+      streetAddress: String(raw.streetAddress || ''),
+      houseNumber: String(raw.houseNumber || ''),
+      landmark: String(raw.landmark || ''),
+      instructions: String(raw.instructions || ''),
+      latitude: lat,
+      longitude: lng,
+      mapAddress: String(raw.mapAddress || ''),
+      locationConfirmed: Boolean(raw.locationConfirmed && lat !== null && lng !== null),
+      locationUpdatedAt: (raw.locationUpdatedAt as SavedDeliveryAddress['locationUpdatedAt']) ?? null,
+      isDefault: Boolean(raw.isDefault),
+      createdAt: (raw.createdAt as SavedDeliveryAddress['createdAt']) ?? null,
+      updatedAt: (raw.updatedAt as SavedDeliveryAddress['updatedAt']) ?? null,
+    };
+  });
+  return list.sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
 }
 
 /**
@@ -326,6 +426,9 @@ export async function syncSavedAddressToFirestore(
       });
     }
   } catch (err) {
+    if (isNativeBundledApp()) {
+      throw err;
+    }
     console.warn('Firestore saved address mirror note:', err);
   }
 }
@@ -338,6 +441,9 @@ export async function deleteSavedAddressFromFirestore(
   try {
     await deleteDoc(doc(db, 'users', userId, 'addresses', addressId));
   } catch (err) {
+    if (isNativeBundledApp()) {
+      throw err;
+    }
     console.warn('Firestore saved address delete mirror note:', err);
   }
 }

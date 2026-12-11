@@ -47,6 +47,24 @@ export function parseLocation(pathname: string, search: string): ParsedRoute {
     };
   }
 
+  const defaultPortal = String(
+    (typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.VITE_DEFAULT_PORTAL
+      : '') || ''
+  )
+    .trim()
+    .toLowerCase();
+
+  if (defaultPortal === 'rider' && cleanPath === '/') {
+    return {
+      pathname: '/rider',
+      search: search || '',
+      section: 'rider',
+      riderRoute: 'dashboard',
+      orderIdParam,
+    };
+  }
+
   return {
     pathname: cleanPath,
     search: search || '',

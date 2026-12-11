@@ -20,7 +20,7 @@ You can build an installable APK for **BUHKARI HOUSE (Customer & Admin App)**, *
      - `customer` — builds **BUHKARI HOUSE** (`com.buhkarihouse.delivery`)
      - `rider` — builds **BUHKARI Rider** (`com.buhkarihouse.rider`, opens directly to `/rider`)
      - `both` — builds both APKs in parallel!
-   - **Live published BUHKARI HOUSE URL**: Keep the pre-filled published HTTPS URL (or replace it with your own custom domain if you deploy elsewhere). Using your live HTTPS URL ensures `/api/*`, Cloud SQL orders, Firestore real-time sync, and Google Maps pin picking all work seamlessly inside the APK.
+   - **Optional custom backend URL (`site_url`)**: Leave this **blank** (default) so the APK bundles the app locally and opens directly inside the Android app without redirecting to Chrome. Only enter a URL if you host your own custom domain (never use an `ais-pre-` or `ais-dev-` preview link, as Google's preview cookie check redirects Android WebViews to Chrome).
    - **APK build type**: Choose `debug` for an immediately installable APK (no keystore required), or `release` if you have configured signing secrets below.
 4. Click the green **Run workflow** button and wait about **3–5 minutes**.
 
@@ -32,9 +32,11 @@ You can build an installable APK for **BUHKARI HOUSE (Customer & Admin App)**, *
 3. Copy the `.apk` to your Android phone, tap it, allow **Install unknown apps** if prompted, and install.
 
 ### Important Notes for Installed APKs
-- **Sign-In inside Android WebView**: Email & Password login works directly inside the APK WebView. Google blocks browser-popup Google Sign-In (`signInWithPopup`) inside standard Android WebViews (`403 disallowed_useragent`); for seamless Google Sign-In on Android phones, customers can either use Email & Password in the APK or install the **BUHKARI HOUSE PWA** directly from Android Chrome.
+- **Standalone Native Mode (No Chrome Redirect)**: By default, the APK loads the bundled BUHKARI HOUSE interface inside Android (`https://localhost`) and syncs menus, delivery areas, saved addresses, GPS pins, orders, chat, and notifications directly with Firebase Firestore and Firebase Auth.
+- **Sign-In inside Android WebView**: Email & Password login works directly inside the APK. Google blocks browser-popup Google Sign-In (`signInWithPopup`) inside standard Android WebViews (`403 disallowed_useragent`); customers using the APK should sign in or register with Email & Password.
 - **GPS & Google Maps Navigation**: The workflow automatically injects `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `POST_NOTIFICATIONS`, and Google Maps `<queries>` intents so **PIN YOUR DELIVERY LOCATION** and **NAVIGATE TO CUSTOMER** work natively.
-- **Optional GitHub Secrets for Signed Release APKs & Native Push**:
+- **Optional GitHub Repository Secrets** (*Settings → Secrets and variables → Actions*):
+  - `VITE_GOOGLE_MAPS_API_KEY` (recommended if you want interactive Google Maps tiles inside the GitHub-built APK's delivery pin picker)
   - `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (for Play Store / signed release APKs)
   - `GOOGLE_SERVICES_JSON_BASE64` (base64-encoded `google-services.json` from Firebase Console if enabling native Capacitor FCM push)
 
@@ -47,10 +49,10 @@ Follow these steps on a computer with **Node.js 24+**, **JDK 21**, and **Android
 ```bash
 npm install
 npm install --no-save @capacitor/android@9.0.0
-npm run build
-CAPACITOR_APP_TARGET=customer CAPACITOR_SERVER_URL=https://ais-pre-l2sncqq2xuvevxhoaf52jo-320812388234.asia-east1.run.app npx cap add android
+VITE_DEFAULT_PORTAL=customer npm run build
+CAPACITOR_APP_TARGET=customer npx cap add android
 node scripts/configure-android-manifest.mjs
-CAPACITOR_APP_TARGET=customer CAPACITOR_SERVER_URL=https://ais-pre-l2sncqq2xuvevxhoaf52jo-320812388234.asia-east1.run.app npx cap sync android
+CAPACITOR_APP_TARGET=customer npx cap sync android
 npx cap open android
 ```
 

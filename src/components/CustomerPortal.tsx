@@ -45,7 +45,7 @@ import {
   sanitizeStr,
   TRACKING_STEPS,
 } from '../lib/catalog';
-import { apiRequest, isTransientNetworkError } from '../lib/api';
+import { apiRequest, isNativeBundledApp, isTransientNetworkError } from '../lib/api';
 import {
   db,
   formatPhoneDisplay,
@@ -113,6 +113,7 @@ import {
   deleteSavedAddressFromFirestore,
   formatCoordinates,
   getAddressCoordinates,
+  listSavedAddressesFromFirestore,
   isAddressPinConfirmed,
   syncSavedAddressToFirestore,
 } from '../lib/maps';
@@ -418,9 +419,17 @@ export function CustomerPortal({
     }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     try {
-      const rawList = await apiRequest<SavedDeliveryAddress[]>('/api/addresses', {
-        requireAuth: true,
-      });
+      const rawList = isNativeBundledApp()
+        ? await listSavedAddressesFromFirestore(user.uid)
+        : await apiRequest<SavedDeliveryAddress[]>('/api/addresses', {
+            requireAuth: true,
+          }).catch(async (apiErr) => {
+            try {
+              return await listSavedAddressesFromFirestore(user.uid);
+            } catch {
+              throw apiErr;
+            }
+          });
       if (!Array.isArray(rawList)) return;
       setAddresses(rawList);
       setSelectedAddressId((curr) => {
@@ -571,6 +580,10 @@ export function CustomerPortal({
     async (silent = false) => {
       if (!user) {
         setSqlOrders([]);
+        setOrdersLoading(false);
+        return;
+      }
+      if (isNativeBundledApp()) {
         setOrdersLoading(false);
         return;
       }
@@ -1453,25 +1466,40 @@ export function CustomerPortal({
 
     setAddressSaving(true);
     try {
-      const saved = editingAddress
-        ? await apiRequest<SavedDeliveryAddress>(`/api/addresses/${editingAddress.id}`, {
-            method: 'PUT',
-            body: {
-              ...cleaned,
-              isDefault: editingAddress.isDefault,
-            },
-            requireAuth: true,
-          })
-        : await apiRequest<SavedDeliveryAddress>('/api/addresses', {
-            method: 'POST',
-            body: {
-              ...cleaned,
-              isDefault: addresses.length === 0,
-            },
-            requireAuth: true,
-          });
+      let saved: SavedDeliveryAddress;
+      if (isNativeBundledApp()) {
+        const nowIso = new Date().toISOString();
+        saved = {
+          id: editingAddress ? editingAddress.id : generateSafeId('addr'),
+          userId: user.uid,
+          ...cleaned,
+          locationUpdatedAt: nowIso,
+          isDefault: editingAddress ? editingAddress.isDefault : addresses.length === 0,
+          createdAt: editingAddress?.createdAt ?? nowIso,
+          updatedAt: nowIso,
+        };
+        await syncSavedAddressToFirestore(user.uid, saved);
+      } else {
+        saved = editingAddress
+          ? await apiRequest<SavedDeliveryAddress>(`/api/addresses/${editingAddress.id}`, {
+              method: 'PUT',
+              body: {
+                ...cleaned,
+                isDefault: editingAddress.isDefault,
+              },
+              requireAuth: true,
+            })
+          : await apiRequest<SavedDeliveryAddress>('/api/addresses', {
+              method: 'POST',
+              body: {
+                ...cleaned,
+                isDefault: addresses.length === 0,
+              },
+              requireAuth: true,
+            });
+        void syncSavedAddressToFirestore(user.uid, saved);
+      }
 
-      void syncSavedAddressToFirestore(user.uid, saved);
       await refreshAddresses();
       setSelectedCheckoutBarangayId(approvedLoc.barangayId);
       setSelectedAddressId(saved.id);
@@ -1493,11 +1521,15 @@ export function CustomerPortal({
   const handleDeleteAddress = async (addr: SavedDeliveryAddress) => {
     if (!user) return;
     try {
-      await apiRequest<{ ok: boolean }>(`/api/addresses/${addr.id}`, {
-        method: 'DELETE',
-        requireAuth: true,
-      });
-      void deleteSavedAddressFromFirestore(user.uid, addr.id);
+      if (isNativeBundledApp()) {
+        await deleteSavedAddressFromFirestore(user.uid, addr.id);
+      } else {
+        await apiRequest<{ ok: boolean }>(`/api/addresses/${addr.id}`, {
+          method: 'DELETE',
+          requireAuth: true,
+        });
+        void deleteSavedAddressFromFirestore(user.uid, addr.id);
+      }
       await refreshAddresses();
       showToast('Address removed', `${addr.label} was deleted from your saved addresses.`, 'info');
     } catch (err) {
@@ -1571,21 +1603,110 @@ export function CustomerPortal({
 
     setSubmittingOrder(true);
     try {
-      const created = await apiRequest<Order & { firestoreSynced?: boolean }>('/api/orders', {
-        method: 'POST',
-        body: {
-          idempotencyKey: checkoutIdempotencyKey,
-          addressId: selectedAddress.id,
-          items: cart.map((entry) => ({
+      let created: Order & { firestoreSynced?: boolean };
+      if (isNativeBundledApp()) {
+        const now = new Date();
+        const ymd = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+          now.getDate()
+        ).padStart(2, '0')}`;
+        const randCode = Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, 'X');
+        const orderItems = cart.map((entry) => {
+          const qty = Math.max(1, Math.floor(entry.quantity));
+          const price = Number(entry.menuItem.price);
+          return {
             menuItemId: entry.menuItem.id,
-            quantity: Math.floor(entry.quantity),
-          })),
-        },
-        requireAuth: true,
-      });
+            name: entry.menuItem.name,
+            unitPrice: price,
+            quantity: qty,
+            lineTotal: Number((price * qty).toFixed(2)),
+          };
+        });
+        const orderSubtotal = Number(
+          orderItems.reduce((sum, item) => sum + item.lineTotal, 0).toFixed(2)
+        );
+        const orderDeliveryFee = Number(matchedDeliveryArea.deliveryFee);
+        const orderTotal = Number((orderSubtotal + orderDeliveryFee).toFixed(2));
+        const pinCoords = getAddressCoordinates(selectedAddress);
+        const canonicalBarangay = selectedAddressBailen.barangay;
 
-      // Server publishes the validated order directly to shared Firestore `/orders/{orderId}`
-      // using the customer's verified token; if that ever did not complete, fall back to client SDK.
+        created = {
+          id: checkoutIdempotencyKey,
+          orderId: checkoutIdempotencyKey,
+          orderNumber: `BH-${ymd}-${randCode}`,
+          idempotencyKey: checkoutIdempotencyKey,
+          customerId: user.uid,
+          customerName: selectedAddress.fullName || profile?.displayName || user.displayName || 'Customer',
+          customerPhone: selectedAddress.mobileNumber || profile?.mobileNumber || '',
+          customerEmail: (user.email || profile?.email || '').toLowerCase(),
+          deliveryAddress: {
+            fullName: selectedAddress.fullName,
+            mobileNumber: selectedAddress.mobileNumber,
+            province: BAILEN_PROVINCE,
+            city: BAILEN_MUNICIPALITY,
+            barangay: canonicalBarangay,
+            streetAddress: selectedAddress.streetAddress,
+            houseNumber: selectedAddress.houseNumber || '',
+            landmark: selectedAddress.landmark,
+            instructions: selectedAddress.instructions || '',
+            latitude: pinCoords ? pinCoords.lat : null,
+            longitude: pinCoords ? pinCoords.lng : null,
+            mapAddress: selectedAddress.mapAddress || '',
+            locationConfirmed: Boolean(pinCoords),
+            locationUpdatedAt: new Date().toISOString(),
+          },
+          barangay: canonicalBarangay,
+          latitude: pinCoords ? pinCoords.lat : null,
+          longitude: pinCoords ? pinCoords.lng : null,
+          mapAddress: selectedAddress.mapAddress || '',
+          locationConfirmed: Boolean(pinCoords),
+          locationUpdatedAt: new Date().toISOString(),
+          deliveryAreaId: selectedAddressBailen.barangayId,
+          estimatedDeliveryTime: matchedDeliveryArea.estimatedTime || '30–45 mins',
+          items: orderItems,
+          subtotal: orderSubtotal,
+          deliveryFee: orderDeliveryFee,
+          totalAmount: orderTotal,
+          fulfillmentType: 'delivery',
+          paymentMethod: 'COD',
+          paymentStatus: 'pending_collection',
+          status: 'placed',
+          orderStatus: 'placed',
+          riderId: '',
+          assignedRiderId: '',
+          riderName: '',
+          riderPhone: '',
+          riderAcknowledged: false,
+          statusHistory: [
+            {
+              status: 'placed',
+              note: 'Order placed by customer (Cash on Delivery)',
+              timestampMs: Date.now(),
+              actorRole: 'customer',
+            },
+          ],
+          cancelReason: '',
+          codCollectedAtMs: 0,
+          codCollectedBy: '',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          firestoreSynced: false,
+        };
+      } else {
+        created = await apiRequest<Order & { firestoreSynced?: boolean }>('/api/orders', {
+          method: 'POST',
+          body: {
+            idempotencyKey: checkoutIdempotencyKey,
+            addressId: selectedAddress.id,
+            items: cart.map((entry) => ({
+              menuItemId: entry.menuItem.id,
+              quantity: Math.floor(entry.quantity),
+            })),
+          },
+          requireAuth: true,
+        });
+      }
+
+      // Publish validated order directly to shared Firestore `/orders/{orderId}`
       let firestoreSynced = Boolean(created.firestoreSynced);
       let syncErrorMsg = '';
       if (firestoreSynced) {
@@ -1598,6 +1719,9 @@ export function CustomerPortal({
         } catch (syncErr) {
           console.error('Shared Firestore order create sync failed:', syncErr);
           syncErrorMsg = formatUserFriendlyError(syncErr);
+          if (isNativeBundledApp()) {
+            throw new Error(syncErrorMsg || 'Could not submit order to BUHKARI HOUSE kitchen.');
+          }
           setOrderSyncWarning(syncErrorMsg);
         }
       }

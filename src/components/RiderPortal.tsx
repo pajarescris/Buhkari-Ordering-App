@@ -43,7 +43,7 @@ import {
   ORDER_STATUS_META,
 } from '../lib/catalog';
 import { formatUserFriendlyError } from '../lib/firebase';
-import { apiRequest } from '../lib/api';
+import { apiRequest, isNativeBundledApp } from '../lib/api';
 import {
   mergeOrdersWithFirestorePriority,
   riderUpdateOrderInFirestore,
@@ -206,7 +206,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
 
   // Real-time Firestore subscriptions for this active rider ONLY
   const refreshSqlFallback = useCallback(async () => {
-    if (!isRider) return;
+    if (!isRider || isNativeBundledApp()) return;
     try {
       const data = await apiRequest<Order[]>('/api/rider/orders', { requireAuth: true });
       setSqlOrders(data);

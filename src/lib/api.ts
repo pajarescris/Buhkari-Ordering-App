@@ -1,4 +1,20 @@
+import { Capacitor } from '@capacitor/core';
 import { auth } from './firebase';
+
+/**
+ * Returns true when running inside a standalone bundled Capacitor Android/iOS APK
+ * served from `https://localhost` (no local Express `/api/*` server attached).
+ */
+export function isNativeBundledApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (!Capacitor.isNativePlatform()) return false;
+    const host = window.location.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1';
+  } catch {
+    return false;
+  }
+}
 
 export class TransientNetworkError extends Error {
   constructor(message = 'Unable to reach the server right now. Retrying automatically.') {

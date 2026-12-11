@@ -15,9 +15,9 @@ on:
           - rider
           - both
       site_url:
-        description: 'Live published BUHKARI HOUSE URL (must be HTTPS)'
-        required: true
-        default: 'https://ais-pre-l2sncqq2xuvevxhoaf52jo-320812388234.asia-east1.run.app'
+        description: 'Optional custom production domain (leave blank to run natively inside the APK with Firebase)'
+        required: false
+        default: ''
         type: string
       build_type:
         description: 'APK build type (debug installs directly on Android without a keystore)'
@@ -72,8 +72,9 @@ jobs:
           CAP_VER=$(node -p "require('./node_modules/@capacitor/core/package.json').version")
           npm install --no-save "@capacitor/android@${CAP_VER}" --legacy-peer-deps
 
-      - name: Build web assets
+      - name: Build web assets (${{ matrix.target }})
         env:
+          VITE_DEFAULT_PORTAL: ${{ matrix.target }}
           VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
           VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
         run: npm run build
@@ -81,7 +82,7 @@ jobs:
       - name: Scaffold and configure Android project (${{ matrix.target }})
         env:
           CAPACITOR_APP_TARGET: ${{ matrix.target }}
-          CAPACITOR_SERVER_URL: ${{ github.event.inputs.site_url || 'https://ais-pre-l2sncqq2xuvevxhoaf52jo-320812388234.asia-east1.run.app' }}
+          CAPACITOR_SERVER_URL: ${{ github.event.inputs.site_url || '' }}
           ANDROID_VERSION_CODE: ${{ github.run_number }}
         run: |
           rm -rf android
