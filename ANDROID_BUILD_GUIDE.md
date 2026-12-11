@@ -42,7 +42,7 @@ You can build an installable APK for **BUHKARI HOUSE (Customer & Admin App)**, *
 
 ## Option 2: Build Locally in Android Studio
 
-Follow these steps on a computer with **Node.js 20+**, **JDK 21**, and **Android Studio** installed:
+Follow these steps on a computer with **Node.js 24+**, **JDK 21**, and **Android Studio** installed:
 
 ```bash
 npm install
