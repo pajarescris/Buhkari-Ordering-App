@@ -18,6 +18,17 @@ const VALID_RIDER_ROUTES: RiderRoute[] = [
   'notifications',
 ];
 
+export function isRiderOnlyBuild(): boolean {
+  const defaultPortal = String(
+    (typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.VITE_DEFAULT_PORTAL
+      : '') || ''
+  )
+    .trim()
+    .toLowerCase();
+  return defaultPortal === 'rider';
+}
+
 export function parseLocation(pathname: string, search: string): ParsedRoute {
   const cleanPath = (pathname || '/').replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(search || '');
@@ -37,30 +48,23 @@ export function parseLocation(pathname: string, search: string): ParsedRoute {
     };
   }
 
+  // Dedicated BUHKARI Rider APK stays locked exclusively inside the Riders Panel
+  if (isRiderOnlyBuild()) {
+    return {
+      pathname: '/rider/dashboard',
+      search: search || '',
+      section: 'rider',
+      riderRoute: 'dashboard',
+      orderIdParam,
+    };
+  }
+
   if (cleanPath === '/admin' || cleanPath.startsWith('/admin/')) {
     return {
       pathname: cleanPath,
       search: search || '',
       section: 'admin',
       riderRoute: null,
-      orderIdParam,
-    };
-  }
-
-  const defaultPortal = String(
-    (typeof import.meta !== 'undefined' && import.meta.env
-      ? import.meta.env.VITE_DEFAULT_PORTAL
-      : '') || ''
-  )
-    .trim()
-    .toLowerCase();
-
-  if (defaultPortal === 'rider' && cleanPath === '/') {
-    return {
-      pathname: '/rider',
-      search: search || '',
-      section: 'rider',
-      riderRoute: 'dashboard',
       orderIdParam,
     };
   }

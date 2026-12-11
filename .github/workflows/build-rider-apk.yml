@@ -1,0 +1,230 @@
+name: Build Rider Android APK (BUHKARI Rider)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      site_url:
+        description: 'Optional custom production domain (leave blank to run natively inside the Rider APK with Firebase)'
+        required: false
+        default: ''
+        type: string
+      build_type:
+        description: 'APK build type (debug installs directly on Android without a keystore)'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+
+jobs:
+  build-rider-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24 (required by Capacitor 9)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Set up Java 21 (for Capacitor 9 / Gradle)
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Verify pre-installed Android SDK and accept licenses
+        run: |
+          if [ -z "$ANDROID_HOME" ] && [ -d "/usr/local/lib/android/sdk" ]; then
+            echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+            export ANDROID_HOME="/usr/local/lib/android/sdk"
+          fi
+          echo "Using ANDROID_HOME=$ANDROID_HOME"
+          SDK_MANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$SDK_MANAGER" ]; then
+            yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+          fi
+
+      - name: Install project dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Install Capacitor Android platform (matching @capacitor/core)
+        run: |
+          CAP_VER=$(node -p "require('./node_modules/@capacitor/core/package.json').version")
+          npm install --no-save "@capacitor/android@${CAP_VER}" --legacy-peer-deps
+
+      - name: Prepare optional Firebase google-services.json (com.buhkarihouse.rider)
+        env:
+          RIDER_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.RIDER_GOOGLE_SERVICES_JSON_BASE64 }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const expectedPkg = "com.buhkarihouse.rider";
+            const candidates = [
+              (process.env.RIDER_GOOGLE_SERVICES_JSON_BASE64 || "").trim(),
+              (process.env.GOOGLE_SERVICES_JSON_BASE64 || "").trim(),
+            ].filter(Boolean);
+            let enabled = "false";
+            for (const raw of candidates) {
+              try {
+                let text = raw;
+                if (!raw.startsWith("{")) {
+                  text = Buffer.from(raw.replace(/\s+/g, ""), "base64").toString("utf8").trim();
+                }
+                const parsed = JSON.parse(text);
+                const clients = Array.isArray(parsed.client) ? parsed.client : [];
+                const hasPkg = clients.some(
+                  (c) => c && c.client_info && c.client_info.android_client_info && c.client_info.android_client_info.package_name === expectedPkg
+                );
+                if (hasPkg) {
+                  fs.writeFileSync("/tmp/buhkari-rider-google-services.json", text + "\n", "utf8");
+                  enabled = "true";
+                  console.log("Validated google-services.json for " + expectedPkg + " (FCM enabled).");
+                  break;
+                }
+              } catch (e) {
+                // Try next secret candidate
+              }
+            }
+            if (enabled === "false") {
+              console.log("No matching google-services.json found for " + expectedPkg + "; using native Android local notifications.");
+            }
+            fs.appendFileSync(process.env.GITHUB_ENV, "VITE_ANDROID_FCM_ENABLED=" + enabled + "\n");
+          '
+
+      - name: Build Rider web assets (dedicated Riders Panel)
+        env:
+          VITE_DEFAULT_PORTAL: rider
+          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
+          VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
+          VITE_ANDROID_FCM_ENABLED: ${{ env.VITE_ANDROID_FCM_ENABLED }}
+        run: npm run build
+
+      - name: Scaffold and configure Rider Android project (com.buhkarihouse.rider)
+        env:
+          CAPACITOR_APP_TARGET: rider
+          CAPACITOR_SERVER_URL: ${{ github.event.inputs.site_url || '' }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          rm -rf android
+          npx cap add android
+          if [ -f /tmp/buhkari-rider-google-services.json ]; then
+            cp /tmp/buhkari-rider-google-services.json android/app/google-services.json
+            rm -f /tmp/buhkari-rider-google-services.json
+            echo "Copied validated android/app/google-services.json into Rider APK project."
+          fi
+          node scripts/configure-android-manifest.mjs
+          npx cap sync android
+
+      - name: Cache persistent Android debug keystore (keeps SHA-1 stable for Firebase)
+        if: ${{ (github.event.inputs.build_type || 'debug') == 'debug' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: buhkari-android-debug-keystore-v1
+
+      - name: Restore optional custom debug keystore secret
+        if: ${{ (github.event.inputs.build_type || 'debug') == 'debug' }}
+        env:
+          ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
+            mkdir -p ~/.android
+            echo "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 --decode > ~/.android/debug.keystore
+            echo "Restored ~/.android/debug.keystore from ANDROID_DEBUG_KEYSTORE_BASE64 secret."
+          fi
+
+      - name: Build Rider Debug APK
+        if: ${{ (github.event.inputs.build_type || 'debug') == 'debug' }}
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Build Rider Release APK
+        if: ${{ github.event.inputs.build_type == 'release' }}
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Sign Rider Release APK (when keystore secrets are configured)
+        if: ${{ github.event.inputs.build_type == 'release' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured; leaving release APK unsigned."
+            exit 0
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.keystore
+          BUILD_TOOLS=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="android/app/build/outputs/apk/release/app-release-aligned.apk"
+          SIGNED_APK="android/app/build/outputs/apk/release/app-release-signed.apk"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+          rm -f release.keystore
+
+      - name: Prepare named Rider APK output
+        env:
+          BUILD_TYPE: ${{ github.event.inputs.build_type || 'debug' }}
+        run: |
+          mkdir -p apk-output
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            cp android/app/build/outputs/apk/debug/app-debug.apk "apk-output/buhkari-rider-debug-v1.0.${GITHUB_RUN_NUMBER}.apk"
+          elif [ -f android/app/build/outputs/apk/release/app-release-signed.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release-signed.apk "apk-output/buhkari-rider-release-signed-v1.0.${GITHUB_RUN_NUMBER}.apk"
+          else
+            cp android/app/build/outputs/apk/release/app-release-unsigned.apk "apk-output/buhkari-rider-release-unsigned-v1.0.${GITHUB_RUN_NUMBER}.apk"
+          fi
+          ls -lh apk-output
+
+      - name: Publish Rider APK SHA-1 fingerprint for Firebase
+        run: |
+          PKG="com.buhkarihouse.rider"
+          APK_FILE=$(ls -1 apk-output/*.apk | head -n 1)
+          BUILD_TOOLS=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
+          APKSIGNER_OUT=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --print-certs "$APK_FILE" 2>/dev/null || true)
+          RAW_SHA1=$(echo "$APKSIGNER_OUT" | grep -m1 "SHA-1 digest:" | awk '{print $NF}' || true)
+          RAW_SHA256=$(echo "$APKSIGNER_OUT" | grep -m1 "SHA-256 digest:" | awk '{print $NF}' || true)
+          if [ -n "$RAW_SHA1" ]; then
+            SHA1=$(echo "$RAW_SHA1" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')
+            SHA256=$(echo "$RAW_SHA256" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')
+          elif [ -f ~/.android/debug.keystore ]; then
+            KT_OUT=$(keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android -keypass android 2>/dev/null || true)
+            SHA1=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA1:" | sed 's/.*SHA1:\s*//')
+            SHA256=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA256:" | sed 's/.*SHA256:\s*//')
+          fi
+          {
+            echo "### BUHKARI Rider Android APK"
+            echo "- **App Name:** \`BUHKARI Rider\`"
+            echo "- **Package Name:** \`${PKG}\`"
+            echo "- **SHA-1:** \`${SHA1:-Unavailable (unsigned APK)}\`"
+            echo "- **SHA-256:** \`${SHA256:-Unavailable (unsigned APK)}\`"
+            echo ""
+            echo "To enable Firebase FCM background push for the Rider APK, add Android app \`${PKG}\` in [Firebase Project Settings](https://console.firebase.google.com/project/dogwood-incline-dxjsq/settings/general) and update your \`GOOGLE_SERVICES_JSON_BASE64\` (or \`RIDER_GOOGLE_SERVICES_JSON_BASE64\`) GitHub secret."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Rider Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: buhkari-rider-${{ github.event.inputs.build_type || 'debug' }}-apk
+          path: apk-output/*.apk
+          retention-days: 30

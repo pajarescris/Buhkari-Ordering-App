@@ -13,6 +13,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { isRiderOnlyBuild } from '../lib/router';
 import { sendRiderPasswordReset } from '../lib/riderService';
 import { formatUserFriendlyError } from '../lib/firebase';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -167,14 +168,16 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
               <LogOut className="w-4 h-4" />
               <span>Sign Out &amp; Log In as Rider</span>
             </button>
-            <button
-              type="button"
-              onClick={() => onNavigate(isAdmin ? '/admin' : '/')}
-              className="w-full min-h-[46px] rounded-xl border border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              <span>{isAdmin ? 'Return to Admin Dashboard' : 'Return to Customer Storefront'}</span>
-            </button>
+            {!isRiderOnlyBuild() && (
+              <button
+                type="button"
+                onClick={() => onNavigate(isAdmin ? '/admin' : '/')}
+                className="w-full min-h-[46px] rounded-xl border border-zinc-700 hover:bg-zinc-800 text-zinc-200 text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>{isAdmin ? 'Return to Admin Dashboard' : 'Return to Customer Storefront'}</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -184,14 +187,16 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
   return (
     <div className="min-h-screen bg-[#141416] text-white flex flex-col justify-between p-4 sm:p-6">
       <div className="max-w-md w-full mx-auto pt-4 sm:pt-10">
-        <button
-          type="button"
-          onClick={() => onNavigate('/')}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-400 hover:text-amber-300 mb-6 min-h-[36px]"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" />
-          <span>Back to BUHKARI HOUSE</span>
-        </button>
+        {!isRiderOnlyBuild() && (
+          <button
+            type="button"
+            onClick={() => onNavigate('/')}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-400 hover:text-amber-300 mb-6 min-h-[36px]"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to BUHKARI HOUSE</span>
+          </button>
+        )}
 
         {/* Brand Identity */}
         <div className="mb-6 flex items-center gap-3.5">
