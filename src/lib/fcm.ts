@@ -60,6 +60,10 @@ function isNativeAndroidApp(): boolean {
   }
 }
 
+function isAndroidFcmBundled(): boolean {
+  return String(import.meta.env.VITE_ANDROID_FCM_ENABLED || '').toLowerCase() === 'true';
+}
+
 async function ensureAndroidNotificationChannel(): Promise<void> {
   if (!isNativeAndroidApp() || androidChannelReady) return;
   try {
@@ -168,6 +172,9 @@ export async function showNativeDeviceNotification(
 }
 
 async function tryRegisterNativeFcmToken(): Promise<string | null> {
+  if (!isAndroidFcmBundled()) {
+    return null;
+  }
   const handles: PluginListenerHandle[] = [];
   try {
     const pushPerm = await PushNotifications.checkPermissions();
@@ -393,47 +400,49 @@ export function subscribeToForegroundPush(
       })
       .catch(() => {});
 
-    void PushNotifications.addListener('pushNotificationReceived', (notification) => {
-      if (!active) return;
-      const data = (notification.data || {}) as Record<string, string | undefined>;
-      const dedupeKey = data.dedupeKey || notification.id || `native_fcm_${Date.now()}`;
-      if (markAlertSeen(dedupeKey)) return;
+    if (isAndroidFcmBundled()) {
+      void PushNotifications.addListener('pushNotificationReceived', (notification) => {
+        if (!active) return;
+        const data = (notification.data || {}) as Record<string, string | undefined>;
+        const dedupeKey = data.dedupeKey || notification.id || `native_fcm_${Date.now()}`;
+        if (markAlertSeen(dedupeKey)) return;
 
-      const title = notification.title || data.title || 'BUHKARI HOUSE';
-      const body = notification.body || data.body || '';
-      const actionTarget = (data.actionTarget || 'notifications') as ForegroundPushPayload['actionTarget'];
-      const notificationType = (data.notificationType || 'account') as ForegroundPushPayload['notificationType'];
+        const title = notification.title || data.title || 'BUHKARI HOUSE';
+        const body = notification.body || data.body || '';
+        const actionTarget = (data.actionTarget || 'notifications') as ForegroundPushPayload['actionTarget'];
+        const notificationType = (data.notificationType || 'account') as ForegroundPushPayload['notificationType'];
 
-      onReceive({
-        title,
-        body,
-        dedupeKey,
-        actionTarget,
-        notificationType,
-        relatedOrderId: data.relatedOrderId || undefined,
-        relatedPromotionId: data.relatedPromotionId || undefined,
-      });
-    })
-      .then((h) => {
-        if (active) nativeHandles.push(h);
-        else void h.remove();
+        onReceive({
+          title,
+          body,
+          dedupeKey,
+          actionTarget,
+          notificationType,
+          relatedOrderId: data.relatedOrderId || undefined,
+          relatedPromotionId: data.relatedPromotionId || undefined,
+        });
       })
-      .catch(() => {});
+        .then((h) => {
+          if (active) nativeHandles.push(h);
+          else void h.remove();
+        })
+        .catch(() => {});
 
-    void PushNotifications.addListener('pushNotificationActionPerformed', (event) => {
-      if (!active || !onNavigate) return;
-      const data = (event.notification?.data || {}) as Record<string, string | undefined>;
-      onNavigate({
-        tab: data.actionTarget || data.tab || 'notifications',
-        orderId: data.relatedOrderId || data.orderId || undefined,
-        promotionId: data.relatedPromotionId || data.promotionId || undefined,
-      });
-    })
-      .then((h) => {
-        if (active) nativeHandles.push(h);
-        else void h.remove();
+      void PushNotifications.addListener('pushNotificationActionPerformed', (event) => {
+        if (!active || !onNavigate) return;
+        const data = (event.notification?.data || {}) as Record<string, string | undefined>;
+        onNavigate({
+          tab: data.actionTarget || data.tab || 'notifications',
+          orderId: data.relatedOrderId || data.orderId || undefined,
+          promotionId: data.relatedPromotionId || data.promotionId || undefined,
+        });
       })
-      .catch(() => {});
+        .then((h) => {
+          if (active) nativeHandles.push(h);
+          else void h.remove();
+        })
+        .catch(() => {});
+    }
   }
 
   // 2. Web Service Worker click navigation messages

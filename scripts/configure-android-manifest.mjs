@@ -110,3 +110,54 @@ if (fs.existsSync(sourceIcon) && fs.existsSync(resDir)) {
   }
   console.log('Applied BUHKARI HOUSE launcher icon and #141416 adaptive background.');
 }
+
+// 4. Guard @capacitor/push-notifications against uncaught IllegalStateException when
+// google-services.json is absent or FirebaseApp is not initialized on Android.
+const pushPluginPath = path.join(
+  rootDir,
+  'node_modules',
+  '@capacitor',
+  'push-notifications',
+  'android',
+  'src',
+  'main',
+  'java',
+  'com',
+  'capacitorjs',
+  'plugins',
+  'pushnotifications',
+  'PushNotificationsPlugin.java'
+);
+if (fs.existsSync(pushPluginPath)) {
+  let javaSrc = fs.readFileSync(pushPluginPath, 'utf8');
+  if (!javaSrc.includes('BUHKARI_SAFE_FCM_GUARD')) {
+    const registerPattern =
+      /public void register\(PluginCall call\) \{\s*FirebaseMessaging\.getInstance\(\)\.setAutoInitEnabled\(true\);\s*FirebaseMessaging\.getInstance\(\)\s*\.getToken\(\)\s*\.addOnCompleteListener\(\(task\) -> \{\s*if \(!task\.isSuccessful\(\)\) \{\s*sendError\(task\.getException\(\)\.getLocalizedMessage\(\)\);\s*return;\s*\}\s*sendToken\(task\.getResult\(\)\);\s*\}\);\s*call\.resolve\(\);\s*\}/;
+    const safeRegister = `public void register(PluginCall call) {
+        // BUHKARI_SAFE_FCM_GUARD: never crash the Android app if FirebaseApp is uninitialized
+        try {
+            FirebaseMessaging.getInstance().setAutoInitEnabled(true);
+            FirebaseMessaging.getInstance()
+                .getToken()
+                .addOnCompleteListener((task) -> {
+                    if (!task.isSuccessful()) {
+                        Exception ex = task.getException();
+                        sendError(ex != null && ex.getLocalizedMessage() != null ? ex.getLocalizedMessage() : "FCM token fetch failed");
+                        return;
+                    }
+                    sendToken(task.getResult());
+                });
+            call.resolve();
+        } catch (Exception ex) {
+            sendError(ex.getLocalizedMessage() != null ? ex.getLocalizedMessage() : "Firebase Messaging is not initialized");
+            call.resolve();
+        }
+    }`;
+    if (registerPattern.test(javaSrc)) {
+      javaSrc = javaSrc.replace(registerPattern, safeRegister);
+      fs.writeFileSync(pushPluginPath, javaSrc, 'utf8');
+      console.log('Patched PushNotificationsPlugin.java with safe FirebaseApp guard.');
+    }
+  }
+}
+

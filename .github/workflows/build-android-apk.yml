@@ -72,11 +72,49 @@ jobs:
           CAP_VER=$(node -p "require('./node_modules/@capacitor/core/package.json').version")
           npm install --no-save "@capacitor/android@${CAP_VER}" --legacy-peer-deps
 
+      - name: Prepare optional Firebase google-services.json (${{ matrix.target }})
+        env:
+          TARGET: ${{ matrix.target }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const raw = (process.env.GOOGLE_SERVICES_JSON_BASE64 || "").trim();
+            const expectedPkg = process.env.TARGET === "rider" ? "com.buhkarihouse.rider" : "com.buhkarihouse.delivery";
+            let enabled = "false";
+            if (raw) {
+              try {
+                let text = raw;
+                if (!raw.startsWith("{")) {
+                  text = Buffer.from(raw.replace(/\s+/g, ""), "base64").toString("utf8").trim();
+                }
+                const parsed = JSON.parse(text);
+                const clients = Array.isArray(parsed.client) ? parsed.client : [];
+                const hasPkg = clients.some(
+                  (c) => c && c.client_info && c.client_info.android_client_info && c.client_info.android_client_info.package_name === expectedPkg
+                );
+                if (hasPkg) {
+                  fs.writeFileSync("/tmp/buhkari-google-services.json", text + "\n", "utf8");
+                  enabled = "true";
+                  console.log("Validated google-services.json for " + expectedPkg + " (FCM enabled).");
+                } else {
+                  console.log("google-services.json does not contain package " + expectedPkg + "; skipping FCM to prevent crash.");
+                }
+              } catch (e) {
+                console.log("Could not parse GOOGLE_SERVICES_JSON_BASE64; continuing with native local notifications.");
+              }
+            } else {
+              console.log("No GOOGLE_SERVICES_JSON_BASE64 secret configured; using native local notifications.");
+            }
+            fs.appendFileSync(process.env.GITHUB_ENV, "VITE_ANDROID_FCM_ENABLED=" + enabled + "\n");
+          '
+
       - name: Build web assets (${{ matrix.target }})
         env:
           VITE_DEFAULT_PORTAL: ${{ matrix.target }}
           VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
           VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
+          VITE_ANDROID_FCM_ENABLED: ${{ env.VITE_ANDROID_FCM_ENABLED }}
         run: npm run build
 
       - name: Scaffold and configure Android project (${{ matrix.target }})
@@ -84,24 +122,13 @@ jobs:
           CAPACITOR_APP_TARGET: ${{ matrix.target }}
           CAPACITOR_SERVER_URL: ${{ github.event.inputs.site_url || '' }}
           ANDROID_VERSION_CODE: ${{ github.run_number }}
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           rm -rf android
           npx cap add android
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            node -e '
-              const fs = require("fs");
-              const raw = (process.env.GOOGLE_SERVICES_JSON_BASE64 || "").trim();
-              let text = raw;
-              if (!raw.startsWith("{")) {
-                text = Buffer.from(raw.replace(/\s+/g, ""), "base64").toString("utf8").trim();
-              }
-              JSON.parse(text);
-              fs.writeFileSync("android/app/google-services.json", text + "\n", "utf8");
-              console.log("Wrote valid android/app/google-services.json from secret.");
-            '
-          else
-            echo "No GOOGLE_SERVICES_JSON_BASE64 secret configured; native local notifications remain active."
+          if [ -f /tmp/buhkari-google-services.json ]; then
+            cp /tmp/buhkari-google-services.json android/app/google-services.json
+            rm -f /tmp/buhkari-google-services.json
+            echo "Copied validated android/app/google-services.json into APK project."
           fi
           node scripts/configure-android-manifest.mjs
           npx cap sync android
