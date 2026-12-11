@@ -7,6 +7,14 @@ import {
   normalizeBailenBarangay,
   resolveBailenBarangayId,
 } from '../lib/bailen.ts';
+import {
+  normalizeCustomizationGroups,
+  normalizeOrderLineItem,
+} from '../lib/customization.ts';
+import type {
+  ProductCustomizationGroup,
+  SelectedCustomizationOptionSnapshot,
+} from '../types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,6 +42,8 @@ export interface SharedFirestoreMenuItem {
   isAvailable: boolean;
   isFeatured: boolean;
   sortOrder: number;
+  customizationEnabled: boolean;
+  customizationGroups: ProductCustomizationGroup[];
 }
 
 interface FirebaseAppletConfig {
@@ -313,6 +323,8 @@ export async function fetchSharedMenuItemsByIds(
         isAvailable: raw.isAvailable !== false,
         isFeatured: Boolean(raw.isFeatured),
         sortOrder: Number.isFinite(Number(raw.sortOrder)) ? Number(raw.sortOrder) : 10,
+        customizationEnabled: Boolean(raw.customizationEnabled),
+        customizationGroups: normalizeCustomizationGroups(raw.customizationGroups),
       });
     }
   } catch (err) {
@@ -388,8 +400,17 @@ export interface ServerOrderSyncInput {
   };
   items: Array<{
     menuItemId: string;
+    productId?: string;
     name: string;
+    productName?: string;
+    basePrice?: number;
     unitPrice: number;
+    customizedUnitPrice?: number;
+    addOnTotal?: number;
+    selectedOptions?: SelectedCustomizationOptionSnapshot[];
+    addOns?: string[];
+    addOnPrices?: Record<string, number>;
+    specialInstructions?: string;
     quantity: number;
     lineTotal: number;
   }>;
@@ -485,13 +506,35 @@ export async function syncCustomerOrderToSharedFirestore(
     barangay: canonicalBarangay,
     deliveryAreaId: canonicalAreaId,
     estimatedDeliveryTime: clampClean(order.estimatedDeliveryTime || '30-45 mins', 60),
-    items: order.items.map((it) => ({
-      menuItemId: it.menuItemId,
-      name: clampClean(it.name, 100) || 'Dish',
-      unitPrice: Number(it.unitPrice),
-      quantity: Math.max(1, Math.floor(Number(it.quantity))),
-      lineTotal: Number((Number(it.unitPrice) * Math.max(1, Math.floor(Number(it.quantity)))).toFixed(2)),
-    })),
+    items: order.items.map((it) => {
+      const normalized = normalizeOrderLineItem(it);
+      const unitPrice = normalized ? normalized.unitPrice : Number(it.unitPrice);
+      const quantity = normalized ? normalized.quantity : Math.max(1, Math.floor(Number(it.quantity)));
+      const lineTotal = Number((unitPrice * quantity).toFixed(2));
+      const basePrice = normalized ? normalized.basePrice : unitPrice;
+      const selectedOptions = normalized?.selectedOptions ?? [];
+      const addOns = normalized?.addOns ?? [];
+      const addOnPrices = normalized?.addOnPrices ?? {};
+      const addOnTotal = normalized?.addOnTotal ?? 0;
+      const specialInstructions = normalized?.specialInstructions;
+
+      return {
+        menuItemId: it.menuItemId,
+        productId: it.menuItemId,
+        name: clampClean(it.name, 100) || 'Dish',
+        productName: clampClean(it.name, 100) || 'Dish',
+        basePrice,
+        unitPrice,
+        customizedUnitPrice: unitPrice,
+        addOnTotal,
+        selectedOptions,
+        addOns,
+        addOnPrices,
+        ...(specialInstructions ? { specialInstructions } : {}),
+        quantity,
+        lineTotal,
+      };
+    }),
     subtotal: Number(order.subtotal),
     deliveryFee: Number(order.deliveryFee),
     totalAmount: Number((Number(order.subtotal) + Number(order.deliveryFee)).toFixed(2)),

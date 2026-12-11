@@ -32,6 +32,18 @@ import {
   fetchSharedDeliveryAreaById,
   fetchSharedMenuItemsByIds,
 } from './firestoreShared.ts';
+import {
+  buildCartItemSignature,
+  normalizeCustomizationGroups,
+  normalizeOrderLineItem,
+  validateAndPriceCustomizedItem,
+} from '../lib/customization.ts';
+import {
+  FIELD_LIMITS,
+  type OrderLineItem,
+  type ProductCustomizationGroup,
+  type SelectedCustomizationInput,
+} from '../types.ts';
 
 export class ApiBusinessError extends Error {
   statusCode: number;
@@ -384,6 +396,8 @@ export async function upsertMenuItem(input: {
   isAvailable: boolean;
   isFeatured: boolean;
   sortOrder: number;
+  customizationEnabled?: boolean;
+  customizationGroups?: ProductCustomizationGroup[];
 }) {
   try {
     const name = clampStr(input.name, 100);
@@ -393,6 +407,8 @@ export async function upsertMenuItem(input: {
     const imageUrl = clampStr(input.imageUrl || '', 500);
     const price = Number(input.price);
     const sortOrder = Math.max(0, Math.min(10000, Math.floor(Number(input.sortOrder || 10))));
+    const customizationEnabled = Boolean(input.customizationEnabled);
+    const customizationGroups = normalizeCustomizationGroups(input.customizationGroups);
 
     if (name.length < 2 || description.length < 4 || category.length < 2) {
       throw new ApiBusinessError(400, 'Please provide valid dish name, category, and description.');
@@ -415,6 +431,8 @@ export async function upsertMenuItem(input: {
         isAvailable: Boolean(input.isAvailable),
         isFeatured: Boolean(input.isFeatured),
         sortOrder,
+        customizationEnabled,
+        customizationGroups,
       })
       .onConflictDoUpdate({
         target: menuItems.id,
@@ -428,6 +446,8 @@ export async function upsertMenuItem(input: {
           isAvailable: Boolean(input.isAvailable),
           isFeatured: Boolean(input.isFeatured),
           sortOrder,
+          customizationEnabled,
+          customizationGroups,
           updatedAt: new Date(),
         },
       })
@@ -451,6 +471,8 @@ export async function seedMenuItems(
     isAvailable: boolean;
     isFeatured: boolean;
     sortOrder: number;
+    customizationEnabled?: boolean;
+    customizationGroups?: ProductCustomizationGroup[];
   }>
 ) {
   try {
@@ -462,6 +484,8 @@ export async function seedMenuItems(
           .values({
             ...item,
             price: Number(item.price.toFixed(2)),
+            customizationEnabled: Boolean(item.customizationEnabled),
+            customizationGroups: normalizeCustomizationGroups(item.customizationGroups),
           })
           .onConflictDoNothing({ target: menuItems.id })
           .returning();
@@ -1050,13 +1074,42 @@ async function hydrateOrders(orderRows: Array<typeof orders.$inferSelect>) {
       pickedUpAt: findStageMs(['out_for_delivery']),
       deliveredAt: findStageMs(['delivered']),
       cancelledAt: findStageMs(['cancelled']),
-      items: (itemsMap.get(o.id) || []).map((i) => ({
-        menuItemId: i.menuItemId,
-        name: i.name,
-        unitPrice: i.unitPrice,
-        quantity: i.quantity,
-        lineTotal: i.lineTotal,
-      })),
+      items: (itemsMap.get(o.id) || []).map((i) => {
+        const snap = i.customizationSnapshot;
+        const normalized = normalizeOrderLineItem({
+          menuItemId: i.menuItemId,
+          productId: i.menuItemId,
+          name: i.name,
+          productName: i.name,
+          basePrice: i.basePrice ?? i.unitPrice,
+          unitPrice: i.unitPrice,
+          customizedUnitPrice: snap?.customizedUnitPrice ?? i.unitPrice,
+          addOnTotal: snap?.addOnTotal ?? 0,
+          selectedOptions: snap?.selectedOptions ?? [],
+          addOns: snap?.addOns ?? [],
+          addOnPrices: snap?.addOnPrices ?? {},
+          specialInstructions: snap?.specialInstructions,
+          quantity: i.quantity,
+          lineTotal: i.lineTotal,
+        });
+        return (
+          normalized ?? {
+            menuItemId: i.menuItemId,
+            productId: i.menuItemId,
+            name: i.name,
+            productName: i.name,
+            basePrice: i.basePrice ?? i.unitPrice,
+            unitPrice: i.unitPrice,
+            customizedUnitPrice: i.unitPrice,
+            addOnTotal: 0,
+            selectedOptions: [],
+            addOns: [],
+            addOnPrices: {},
+            quantity: i.quantity,
+            lineTotal: i.lineTotal,
+          }
+        );
+      }),
       statusHistory: history,
     };
   });
@@ -1104,7 +1157,12 @@ export async function createServerValidatedOrder(params: {
   customerEmail: string;
   idempotencyKey: string;
   addressId: string;
-  items: Array<{ menuItemId: string; quantity: number }>;
+  items: Array<{
+    menuItemId: string;
+    quantity: number;
+    selectedOptions?: SelectedCustomizationInput[];
+    specialInstructions?: string;
+  }>;
 }) {
   try {
     const idempotencyKey = clampStr(params.idempotencyKey, 128);
@@ -1126,8 +1184,15 @@ export async function createServerValidatedOrder(params: {
       return hydrated;
     }
 
-    if (!Array.isArray(params.items) || params.items.length < 1 || params.items.length > 8) {
-      throw new ApiBusinessError(400, 'Orders must contain between 1 and 8 distinct menu items.');
+    if (
+      !Array.isArray(params.items) ||
+      params.items.length < 1 ||
+      params.items.length > FIELD_LIMITS.maxDistinctCartItems
+    ) {
+      throw new ApiBusinessError(
+        400,
+        `Orders must contain between 1 and ${FIELD_LIMITS.maxDistinctCartItems} items.`
+      );
     }
 
     // Fetch customer's owned delivery address
@@ -1235,42 +1300,83 @@ export async function createServerValidatedOrder(params: {
       );
     }
 
-    // Deduplicate & validate requested item quantities
-    const qtyByItem = new Map<string, number>();
+    // Validate requested item identifiers and quantities (preserving distinct customized lines)
+    const normalizedRequestedLines: Array<{
+      menuItemId: string;
+      quantity: number;
+      selectedOptions: SelectedCustomizationInput[];
+      specialInstructions: string;
+    }> = [];
+    const uniqueMenuIdSet = new Set<string>();
+
     for (const entry of params.items) {
-      const id = clampStr(entry.menuItemId, 128);
-      const qty = Math.floor(Number(entry.quantity));
-      if (!id || !Number.isInteger(qty) || qty < 1 || qty > 50) {
-        throw new ApiBusinessError(400, 'Each menu item must have a valid quantity (1–50).');
+      const id = clampStr(entry?.menuItemId, 128);
+      const qty = Math.floor(Number(entry?.quantity));
+      if (!id || !Number.isInteger(qty) || qty < 1 || qty > FIELD_LIMITS.maxItemQty) {
+        throw new ApiBusinessError(
+          400,
+          `Each menu item must have a valid quantity (1–${FIELD_LIMITS.maxItemQty}).`
+        );
       }
-      qtyByItem.set(id, Math.min(50, (qtyByItem.get(id) || 0) + qty));
+      const selectedOptions = Array.isArray(entry?.selectedOptions)
+        ? entry.selectedOptions
+            .filter((opt) => opt && typeof opt === 'object')
+            .map((opt) => ({
+              groupId: clampStr(opt.groupId, 80),
+              optionId: clampStr(opt.optionId, 80),
+              ...(opt.quantity !== undefined
+                ? { quantity: Math.floor(Number(opt.quantity)) }
+                : {}),
+            }))
+        : [];
+      const specialInstructions = clampStr(
+        entry?.specialInstructions || '',
+        FIELD_LIMITS.itemSpecialInstructions
+      );
+
+      uniqueMenuIdSet.add(id);
+      normalizedRequestedLines.push({
+        menuItemId: id,
+        quantity: qty,
+        selectedOptions,
+        specialInstructions,
+      });
     }
 
-    const menuIds = Array.from(qtyByItem.keys());
+    const menuIds = Array.from(uniqueMenuIdSet);
     const [dbMenuRows, sharedMenuMap] = await Promise.all([
       sqlDb.select().from(menuItems).where(inArray(menuItems.id, menuIds)),
       fetchSharedMenuItemsByIds(menuIds),
     ]);
 
     const sqlMenuById = new Map(dbMenuRows.map((m) => [m.id, m]));
-    const resolvedMenuRows: Array<{
-      id: string;
-      name: string;
-      price: number;
-      isAvailable: boolean;
-    }> = [];
+    const resolvedMenuById = new Map<
+      string,
+      {
+        id: string;
+        name: string;
+        price: number;
+        isAvailable: boolean;
+        customizationEnabled: boolean;
+        customizationGroups: ProductCustomizationGroup[];
+      }
+    >();
 
     for (const id of menuIds) {
       const sharedItem = sharedMenuMap.get(id);
       const sqlItem = sqlMenuById.get(id);
 
       if (sharedItem) {
-        // Ensure local Cloud SQL has the shared Firestore dish so foreign keys & history stay aligned
+        const sharedGroupsJson = JSON.stringify(sharedItem.customizationGroups || []);
+        const sqlGroupsJson = JSON.stringify(sqlItem?.customizationGroups || []);
+        // Mirror authoritative Firestore menu + customization settings into local Cloud SQL
         if (
           !sqlItem ||
           Number(sqlItem.price) !== sharedItem.price ||
           sqlItem.isAvailable !== sharedItem.isAvailable ||
-          sqlItem.name !== sharedItem.name
+          sqlItem.name !== sharedItem.name ||
+          Boolean(sqlItem.customizationEnabled) !== Boolean(sharedItem.customizationEnabled) ||
+          sqlGroupsJson !== sharedGroupsJson
         ) {
           try {
             await sqlDb
@@ -1286,6 +1392,8 @@ export async function createServerValidatedOrder(params: {
                 isAvailable: sharedItem.isAvailable,
                 isFeatured: sharedItem.isFeatured,
                 sortOrder: sharedItem.sortOrder,
+                customizationEnabled: sharedItem.customizationEnabled,
+                customizationGroups: sharedItem.customizationGroups,
               })
               .onConflictDoUpdate({
                 target: menuItems.id,
@@ -1299,6 +1407,8 @@ export async function createServerValidatedOrder(params: {
                   isAvailable: sharedItem.isAvailable,
                   isFeatured: sharedItem.isFeatured,
                   sortOrder: sharedItem.sortOrder,
+                  customizationEnabled: sharedItem.customizationEnabled,
+                  customizationGroups: sharedItem.customizationGroups,
                   updatedAt: new Date(),
                 },
               });
@@ -1306,41 +1416,68 @@ export async function createServerValidatedOrder(params: {
             console.warn(`Order validation Firestore -> SQL menu mirror (${id}) skipped:`, syncErr);
           }
         }
-        resolvedMenuRows.push({
+        resolvedMenuById.set(sharedItem.id, {
           id: sharedItem.id,
           name: sharedItem.name,
           price: sharedItem.price,
           isAvailable: sharedItem.isAvailable,
+          customizationEnabled: sharedItem.customizationEnabled,
+          customizationGroups: sharedItem.customizationGroups,
         });
       } else if (sqlItem) {
-        resolvedMenuRows.push({
+        resolvedMenuById.set(sqlItem.id, {
           id: sqlItem.id,
           name: sqlItem.name,
           price: Number(sqlItem.price),
           isAvailable: sqlItem.isAvailable,
+          customizationEnabled: Boolean(sqlItem.customizationEnabled),
+          customizationGroups: normalizeCustomizationGroups(sqlItem.customizationGroups),
         });
       }
     }
 
-    if (resolvedMenuRows.length !== menuIds.length) {
+    if (resolvedMenuById.size !== menuIds.length) {
       throw new ApiBusinessError(400, 'One or more menu items are no longer available.');
     }
 
-    const validatedLines = resolvedMenuRows.map((m) => {
-      if (!m.isAvailable) {
-        throw new ApiBusinessError(400, `"${m.name}" is currently sold out.`);
+    // Server-side authoritative validation & add-on pricing (NEVER trusts client-submitted prices)
+    // Merge only lines with identical dish + identical customization choices + identical special instructions.
+    const mergedBySignature = new Map<string, OrderLineItem>();
+    for (const reqLine of normalizedRequestedLines) {
+      const authoritativeItem = resolvedMenuById.get(reqLine.menuItemId)!;
+      const priced = validateAndPriceCustomizedItem({
+        menuItem: authoritativeItem,
+        quantity: reqLine.quantity,
+        selections: reqLine.selectedOptions,
+        specialInstructions: reqLine.specialInstructions,
+      });
+
+      if (!priced.valid || !priced.lineItem) {
+        throw new ApiBusinessError(
+          400,
+          priced.firstError || `Invalid customization selection for "${authoritativeItem.name}".`
+        );
       }
-      const quantity = qtyByItem.get(m.id)!;
-      const unitPrice = Number(m.price);
-      const lineTotal = Number((unitPrice * quantity).toFixed(2));
-      return {
-        menuItemId: m.id,
-        name: m.name,
-        unitPrice,
-        quantity,
-        lineTotal,
-      };
-    });
+
+      const sig = buildCartItemSignature(
+        priced.lineItem.menuItemId,
+        priced.lineItem.selectedOptions || [],
+        priced.lineItem.specialInstructions || ''
+      );
+      const existingLine = mergedBySignature.get(sig);
+      if (existingLine) {
+        const combinedQty = Math.min(
+          FIELD_LIMITS.maxItemQty,
+          existingLine.quantity + priced.lineItem.quantity
+        );
+        existingLine.quantity = combinedQty;
+        existingLine.lineTotal = Number((existingLine.unitPrice * combinedQty).toFixed(2));
+      } else {
+        mergedBySignature.set(sig, priced.lineItem);
+      }
+    }
+
+    const validatedLines = Array.from(mergedBySignature.values());
 
     const subtotal = Number(
       validatedLines.reduce((sum, l) => sum + l.lineTotal, 0).toFixed(2)
@@ -1408,7 +1545,22 @@ export async function createServerValidatedOrder(params: {
       await tx.insert(orderItems).values(
         validatedLines.map((line) => ({
           orderId: inserted.id,
-          ...line,
+          menuItemId: line.menuItemId,
+          name: line.name,
+          basePrice: line.basePrice ?? line.unitPrice,
+          unitPrice: line.unitPrice,
+          quantity: line.quantity,
+          lineTotal: line.lineTotal,
+          customizationSnapshot: {
+            selectedOptions: line.selectedOptions ?? [],
+            addOns: line.addOns ?? [],
+            addOnPrices: line.addOnPrices ?? {},
+            addOnTotal: line.addOnTotal ?? 0,
+            customizedUnitPrice: line.customizedUnitPrice ?? line.unitPrice,
+            ...(line.specialInstructions
+              ? { specialInstructions: line.specialInstructions }
+              : {}),
+          },
         }))
       );
 

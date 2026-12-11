@@ -68,6 +68,9 @@ import {
 } from '../lib/messaging';
 import { formatCoordinates, getOrderCoordinates } from '../lib/maps';
 import { OrderLocationMapCard, OrderLocationMapModal } from './DeliveryMapPicker';
+import { OrderLineItemRow } from './OrderItemCustomizationSummary';
+import { ProductCustomizationEditor } from './ProductCustomizationEditor';
+import { getActiveCustomizationGroups, normalizeCustomizationGroups } from '../lib/customization';
 import {
   adminResolveDeliveryIssueInFirestore,
   adminUpdateOrderInFirestore,
@@ -92,6 +95,7 @@ import {
   type MenuItem,
   type Order,
   type OrderStatus,
+  type ProductCustomizationGroup,
   type Promotion,
   type Rider,
   type RiderCodCollection,
@@ -213,6 +217,8 @@ export function AdminPortal({
     isAvailable: true,
     isFeatured: false,
     sortOrder: '10',
+    customizationEnabled: false,
+    customizationGroups: [] as ProductCustomizationGroup[],
   });
   const [uploadingDishPhoto, setUploadingDishPhoto] = useState(false);
   const dishPhotoInputRef = useRef<HTMLInputElement | null>(null);
@@ -1127,6 +1133,20 @@ export function AdminPortal({
       return;
     }
 
+    const normalizedGroups = normalizeCustomizationGroups(menuForm.customizationGroups);
+    if (menuForm.customizationEnabled) {
+      const invalidGroup = menuForm.customizationGroups.find(
+        (g) => !g.name.trim() || g.options.filter((o) => o.name.trim().length > 0).length === 0
+      );
+      if (invalidGroup) {
+        notify(
+          `Each customization group needs a name and at least one named option before saving.`,
+          'error'
+        );
+        return;
+      }
+    }
+
     setBusyId(editingMenu ? editingMenu.id : 'new_dish');
     try {
       const cleaned = {
@@ -1139,6 +1159,8 @@ export function AdminPortal({
         isAvailable: menuForm.isAvailable,
         isFeatured: menuForm.isFeatured,
         sortOrder: Number.isNaN(sortOrder) ? 10 : Math.max(0, Math.floor(sortOrder)),
+        customizationEnabled: Boolean(menuForm.customizationEnabled),
+        customizationGroups: normalizedGroups,
       };
       if (editingMenu) {
         const updated = await apiRequest<MenuItem>(`/api/admin/menu/${editingMenu.id}`, {
@@ -1146,7 +1168,11 @@ export function AdminPortal({
           body: cleaned,
           requireAuth: true,
         });
-        await saveMenuItemToFirestore(updated);
+        await saveMenuItemToFirestore({
+          ...updated,
+          customizationEnabled: cleaned.customizationEnabled,
+          customizationGroups: cleaned.customizationGroups,
+        });
         notify(`Updated "${cleaned.name}" — synced live to Customer Page.`);
       } else {
         const created = await apiRequest<MenuItem>('/api/admin/menu', {
@@ -1154,7 +1180,11 @@ export function AdminPortal({
           body: cleaned,
           requireAuth: true,
         });
-        await saveMenuItemToFirestore(created);
+        await saveMenuItemToFirestore({
+          ...created,
+          customizationEnabled: cleaned.customizationEnabled,
+          customizationGroups: cleaned.customizationGroups,
+        });
         notify(`Added "${cleaned.name}" — synced live to Customer Page.`);
       }
       await onRefreshCatalog();
@@ -1172,6 +1202,8 @@ export function AdminPortal({
         isAvailable: true,
         isFeatured: false,
         sortOrder: '10',
+        customizationEnabled: false,
+        customizationGroups: [],
       });
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
@@ -1195,10 +1227,16 @@ export function AdminPortal({
           isAvailable: !item.isAvailable,
           isFeatured: item.isFeatured,
           sortOrder: item.sortOrder,
+          customizationEnabled: Boolean(item.customizationEnabled),
+          customizationGroups: normalizeCustomizationGroups(item.customizationGroups),
         },
         requireAuth: true,
       });
-      await saveMenuItemToFirestore(updated);
+      await saveMenuItemToFirestore({
+        ...updated,
+        customizationEnabled: Boolean(item.customizationEnabled),
+        customizationGroups: normalizeCustomizationGroups(item.customizationGroups),
+      });
       await onRefreshCatalog();
       notify(
         !item.isAvailable
@@ -1704,13 +1742,15 @@ export function AdminPortal({
                           </div>
                         </div>
 
-                        {/* Items List */}
-                        <div className="text-xs text-zinc-700 flex flex-wrap gap-x-4 gap-y-1">
-                          {order.items.map((item) => (
-                            <span key={`${order.id}_${item.menuItemId}`}>
-                              <strong className="font-mono-num">{item.quantity}×</strong>{' '}
-                              {item.name} ({formatPHP(item.lineTotal)})
-                            </span>
+                        {/* Items & Kitchen Customization Breakdown */}
+                        <div className="rounded-xl bg-zinc-50 border border-zinc-200/80 px-3.5 py-2.5 divide-y divide-zinc-200/70">
+                          {order.items.map((item, idx) => (
+                            <OrderLineItemRow
+                              key={`${order.id}_${item.menuItemId}_${idx}`}
+                              item={item}
+                              variant="kitchen"
+                              showPriceBreakdown
+                            />
                           ))}
                         </div>
 
@@ -2406,6 +2446,17 @@ export function AdminPortal({
                   <span>Available for ordering (visible on Customer Page)</span>
                 </label>
 
+                <ProductCustomizationEditor
+                  enabled={menuForm.customizationEnabled}
+                  groups={menuForm.customizationGroups}
+                  onEnabledChange={(enabled) =>
+                    setMenuForm((f) => ({ ...f, customizationEnabled: enabled }))
+                  }
+                  onGroupsChange={(groups) =>
+                    setMenuForm((f) => ({ ...f, customizationGroups: groups }))
+                  }
+                />
+
                 <div className="flex items-center gap-2 pt-1">
                   <button
                     type="submit"
@@ -2430,6 +2481,8 @@ export function AdminPortal({
                           isAvailable: true,
                           isFeatured: false,
                           sortOrder: '10',
+                          customizationEnabled: false,
+                          customizationGroups: [],
                         });
                       }}
                       className="min-h-[46px] px-4 py-2.5 rounded-xl border border-zinc-200 text-sm font-semibold text-zinc-700"
@@ -2528,6 +2581,17 @@ export function AdminPortal({
                             >
                               {item.isAvailable ? 'Available' : 'Sold Out'}
                             </span>
+                            {(() => {
+                              const activeGroups = getActiveCustomizationGroups(item);
+                              if (activeGroups.length === 0) return null;
+                              return (
+                                <span className="text-amber-700 font-semibold">
+                                  {' '}
+                                  · {activeGroups.length} add-on group
+                                  {activeGroups.length === 1 ? '' : 's'}
+                                </span>
+                              );
+                            })()}
                           </p>
                         </div>
                       </div>
@@ -2555,6 +2619,10 @@ export function AdminPortal({
                               isAvailable: item.isAvailable,
                               isFeatured: item.isFeatured,
                               sortOrder: String(item.sortOrder),
+                              customizationEnabled: Boolean(item.customizationEnabled),
+                              customizationGroups: normalizeCustomizationGroups(
+                                item.customizationGroups
+                              ),
                             });
                           }}
                           className="min-w-[36px] min-h-[36px] rounded-lg border border-zinc-200 flex items-center justify-center text-zinc-600 hover:bg-zinc-50"

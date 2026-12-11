@@ -42,6 +42,7 @@ import {
   getTimestampMs,
   ORDER_STATUS_META,
 } from '../lib/catalog';
+import { groupSelectedOptionsForDisplay } from '../lib/customization';
 import { formatUserFriendlyError } from '../lib/firebase';
 import { apiRequest, isNativeBundledApp } from '../lib/api';
 import {
@@ -1733,11 +1734,46 @@ function RiderOrderSummaryCard({
               <span>Pinned GPS: {formatCoordinates(pinCoords.lat, pinCoords.lng)}</span>
             </p>
           )}
-          <p className="text-zinc-400 text-[11px]">
-            {order.items.reduce((s, it) => s + it.quantity, 0)} item
-            {order.items.reduce((s, it) => s + it.quantity, 0) !== 1 ? 's' : ''} ·{' '}
-            {order.items.map((it) => `${it.quantity}× ${it.name}`).join(', ')}
-          </p>
+          <div className="space-y-1">
+            <p className="text-zinc-400 text-[11px]">
+              {order.items.reduce((s, it) => s + it.quantity, 0)} item
+              {order.items.reduce((s, it) => s + it.quantity, 0) !== 1 ? 's' : ''} ·{' '}
+              {order.items.map((it) => `${it.quantity}× ${it.name}`).join(', ')}
+            </p>
+            {order.items.some(
+              (it) =>
+                (Array.isArray(it.selectedOptions) && it.selectedOptions.length > 0) ||
+                Boolean(it.specialInstructions)
+            ) && (
+              <div className="rounded-lg bg-zinc-900/90 border border-zinc-800 px-2.5 py-2 space-y-1 text-[11px]">
+                {order.items.map((it, idx) => {
+                  const grouped = groupSelectedOptionsForDisplay(it.selectedOptions);
+                  const note = (it.specialInstructions || '').trim();
+                  if (grouped.length === 0 && !note) return null;
+                  return (
+                    <div key={`${it.menuItemId}_${idx}`} className="space-y-0.5">
+                      <p className="font-semibold text-amber-300">
+                        {it.quantity}× {it.name}
+                      </p>
+                      <p className="text-zinc-300 leading-snug">
+                        {grouped
+                          .map(
+                            (g) =>
+                              `${g.groupName}: ${g.items
+                                .map((o) => `${o.quantity > 1 ? `${o.quantity}× ` : ''}${o.optionName}`)
+                                .join(', ')}`
+                          )
+                          .join(' · ')}
+                      </p>
+                      {note && (
+                        <p className="text-amber-200/90">Note: {note}</p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
         {order.deliveryIssueReason && !order.deliveryIssueResolved && (
@@ -1980,22 +2016,68 @@ function RiderOrderDetailView({
           Order Items ({order.items.reduce((s, i) => s + i.quantity, 0)})
         </p>
         <div className="divide-y divide-zinc-800/80">
-          {order.items.map((item, idx) => (
-            <div
-              key={`${item.menuItemId}_${idx}`}
-              className="py-2 flex items-center justify-between gap-3 text-xs"
-            >
-              <div>
-                <span className="font-bold text-amber-300 mr-2 tabular-nums">
-                  {item.quantity}×
-                </span>
-                <span className="text-zinc-100 font-semibold">{item.name}</span>
+          {order.items.map((item, idx) => {
+            const grouped = groupSelectedOptionsForDisplay(item.selectedOptions);
+            const note = (item.specialInstructions || '').trim();
+            const unitPrice = item.customizedUnitPrice ?? item.unitPrice;
+            const basePrice = item.basePrice ?? unitPrice;
+            const addOnTotal =
+              item.addOnTotal ?? Math.max(0, Number((unitPrice - basePrice).toFixed(2)));
+
+            return (
+              <div key={`${item.menuItemId}_${idx}`} className="py-2.5 space-y-1.5 text-xs">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <span className="font-bold text-amber-300 mr-2 tabular-nums">
+                      {item.quantity}×
+                    </span>
+                    <span className="text-zinc-100 font-semibold">
+                      {item.productName || item.name}
+                    </span>
+                  </div>
+                  <div className="text-right shrink-0 tabular-nums">
+                    <span className="font-bold text-zinc-100 block">
+                      {formatPHP(item.lineTotal)}
+                    </span>
+                    {item.quantity > 1 && (
+                      <span className="text-[10px] text-zinc-400">
+                        {formatPHP(unitPrice)} ea
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {(grouped.length > 0 || note) && (
+                  <div className="pl-3 border-l-2 border-amber-500/60 space-y-1 text-[11px]">
+                    {grouped.map((g) => (
+                      <p key={g.groupName} className="text-zinc-300">
+                        <span className="font-semibold text-zinc-100">{g.groupName}:</span>{' '}
+                        {g.items
+                          .map((opt) => {
+                            const qtyPrefix = opt.quantity > 1 ? `${opt.quantity}× ` : '';
+                            const priceSuffix =
+                              opt.totalPrice > 0 ? ` (+${formatPHP(opt.totalPrice)})` : '';
+                            return `${qtyPrefix}${opt.optionName}${priceSuffix}`;
+                          })
+                          .join(', ')}
+                      </p>
+                    ))}
+                    {note && (
+                      <p className="text-amber-200 bg-amber-950/50 border border-amber-500/30 rounded-md px-2 py-1">
+                        <strong className="font-semibold">Special Instructions:</strong> {note}
+                      </p>
+                    )}
+                    {addOnTotal > 0 && (
+                      <p className="text-[10px] text-zinc-400 tabular-nums">
+                        Base {formatPHP(basePrice)} + Add-ons {formatPHP(addOnTotal)} ={' '}
+                        {formatPHP(unitPrice)} / item
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
-              <span className="font-bold text-zinc-200 tabular-nums">
-                {formatPHP(item.lineTotal)}
-              </span>
-            </div>
-          ))}
+            );
+          })}
         </div>
         <div className="pt-2.5 border-t border-zinc-800 space-y-1 text-xs">
           <div className="flex justify-between text-zinc-400">

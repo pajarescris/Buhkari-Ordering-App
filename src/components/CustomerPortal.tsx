@@ -24,6 +24,7 @@ import {
   Search,
   ShieldCheck,
   ShoppingBag,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Truck,
@@ -87,6 +88,14 @@ import {
   normalizeBailenBarangay,
   resolveBailenBarangayId,
 } from '../lib/bailen';
+import {
+  buildCartItemSignature,
+  getActiveCustomizationGroups,
+  normalizeSelectedOptionSnapshots,
+  productHasActiveCustomizations,
+  roundMoney,
+  validateAndPriceCustomizedItem,
+} from '../lib/customization';
 import { pushAndroidHistoryState, useAndroidBack } from '../hooks/useAndroidBack';
 import {
   type AdSlide,
@@ -104,6 +113,7 @@ import {
   type MenuCategoryItem,
   type MenuItem,
   type Order,
+  type OrderLineItem,
   type OrderStatus,
   type Promotion,
   type SavedDeliveryAddress,
@@ -120,6 +130,11 @@ import {
 import { AdsSlideshow } from './AdsSlideshow';
 import { DeliveryLocationPickerModal } from './DeliveryMapPicker';
 import { FoodImage } from './FoodImage';
+import {
+  OrderItemCustomizationSummary,
+  OrderLineItemRow,
+} from './OrderItemCustomizationSummary';
+import { ProductCustomizationModal } from './ProductCustomizationModal';
 import { CustomerMessagesView } from './CustomerMessagesView';
 import { CustomerNotificationsView } from './CustomerNotificationsView';
 import { CustomerAuthModal, type CustomerAuthMode } from './CustomerAuthModal';
@@ -205,16 +220,58 @@ export function CustomerPortal({
     }
   }, [liveCategoryNames, selectedCategory]);
 
-  // Cart state persisted in session/local storage for Android continuity
+  // Cart state persisted in session/local storage for Android continuity (with safe legacy migration)
   const [cart, setCart] = useState<CartItem[]>(() => {
     try {
       const saved = localStorage.getItem('buhkari_cart_v1');
-      if (saved) return JSON.parse(saved) as CartItem[];
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed
+            .filter((entry) => entry && entry.menuItem && entry.menuItem.id)
+            .map((entry) => {
+              const menuItem = entry.menuItem as MenuItem;
+              const selectedOptions = normalizeSelectedOptionSnapshots(entry.selectedOptions);
+              const specialInstructions =
+                typeof entry.specialInstructions === 'string'
+                  ? entry.specialInstructions.trim().slice(0, FIELD_LIMITS.itemSpecialInstructions)
+                  : '';
+              const basePrice = roundMoney(Number(entry.basePrice ?? menuItem.price ?? 0));
+              const addOnTotal = roundMoney(
+                selectedOptions.reduce((sum, opt) => sum + opt.totalPrice, 0)
+              );
+              const customizedUnitPrice = roundMoney(basePrice + addOnTotal);
+              const cartItemId =
+                typeof entry.cartItemId === 'string' && entry.cartItemId
+                  ? entry.cartItemId
+                  : buildCartItemSignature(menuItem.id, selectedOptions, specialInstructions);
+              return {
+                cartItemId,
+                menuItem,
+                quantity: Math.max(
+                  1,
+                  Math.min(FIELD_LIMITS.maxItemQty, Math.floor(Number(entry.quantity || 1)))
+                ),
+                selectedOptions,
+                specialInstructions,
+                basePrice,
+                addOnTotal,
+                customizedUnitPrice,
+              } satisfies CartItem;
+            });
+        }
+      }
     } catch {
       // Ignore storage failures
     }
     return [];
   });
+
+  // Product Details & Food Customization modal state
+  const [customizingProduct, setCustomizingProduct] = useState<{
+    menuItem: MenuItem;
+    editingCartItem?: CartItem | null;
+  } | null>(null);
 
   // Saved delivery addresses & selected Bailen checkout barangay
   const [addresses, setAddresses] = useState<SavedDeliveryAddress[]>([]);
@@ -379,7 +436,7 @@ export function CustomerPortal({
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Keep cart synced with live menu prices/availability
+  // Keep cart synced with live menu prices, availability, and add-on configuration
   useEffect(() => {
     if (menuItems.length === 0) return;
     setCart((prev) => {
@@ -388,7 +445,42 @@ export function CustomerPortal({
         .map((entry) => {
           const fresh = map.get(entry.menuItem.id);
           if (!fresh || !fresh.isAvailable) return null;
-          return { menuItem: fresh, quantity: entry.quantity };
+          const priced = validateAndPriceCustomizedItem({
+            menuItem: fresh,
+            quantity: entry.quantity,
+            selections: (entry.selectedOptions || []).map((o) => ({
+              groupId: o.groupId,
+              optionId: o.optionId,
+              quantity: o.quantity,
+            })),
+            specialInstructions: entry.specialInstructions,
+          });
+          if (priced.valid && priced.lineItem) {
+            const nextSelected = priced.lineItem.selectedOptions || [];
+            const nextNote = priced.lineItem.specialInstructions || '';
+            return {
+              cartItemId: buildCartItemSignature(fresh.id, nextSelected, nextNote),
+              menuItem: fresh,
+              quantity: entry.quantity,
+              selectedOptions: nextSelected,
+              specialInstructions: nextNote,
+              basePrice: priced.lineItem.basePrice ?? fresh.price,
+              addOnTotal: priced.lineItem.addOnTotal ?? 0,
+              customizedUnitPrice: priced.lineItem.customizedUnitPrice ?? fresh.price,
+            } satisfies CartItem;
+          }
+          // Keep entry visible so customer can tap "Edit Options" if admin changed required options
+          const fallbackBase = roundMoney(fresh.price);
+          const fallbackAddOn = roundMoney(
+            (entry.selectedOptions || []).reduce((sum, opt) => sum + opt.totalPrice, 0)
+          );
+          return {
+            ...entry,
+            menuItem: fresh,
+            basePrice: fallbackBase,
+            addOnTotal: fallbackAddOn,
+            customizedUnitPrice: roundMoney(fallbackBase + fallbackAddOn),
+          };
         })
         .filter((x): x is CartItem => x !== null);
     });
@@ -898,6 +990,10 @@ export function CustomerPortal({
 
   // Android back-button handler
   useAndroidBack(() => {
+    if (customizingProduct) {
+      setCustomizingProduct(null);
+      return true;
+    }
     if (showAuthModal) {
       setShowAuthModal(false);
       return true;
@@ -1043,7 +1139,11 @@ export function CustomerPortal({
     () =>
       Number(
         cart
-          .reduce((sum, entry) => sum + entry.menuItem.price * entry.quantity, 0)
+          .reduce(
+            (sum, entry) =>
+              sum + Number(entry.customizedUnitPrice ?? entry.menuItem.price) * entry.quantity,
+            0
+          )
           .toFixed(2)
       ),
     [cart]
@@ -1300,34 +1400,144 @@ export function CustomerPortal({
     }
   };
 
+  // Product details & customization modal opener
+  const openProductCustomization = (item: MenuItem, editingCartItem?: CartItem | null) => {
+    const liveItem = menuItems.find((m) => m.id === item.id) || item;
+    pushAndroidHistoryState('product_customization');
+    setCustomizingProduct({ menuItem: liveItem, editingCartItem: editingCartItem ?? null });
+  };
+
   // Cart manipulation handlers
+  const handleConfirmCustomization = ({
+    menuItem,
+    pricedLineItem,
+    editingCartItemId,
+  }: {
+    menuItem: MenuItem;
+    pricedLineItem: OrderLineItem;
+    editingCartItemId?: string;
+  }) => {
+    const selectedOptions = pricedLineItem.selectedOptions || [];
+    const specialInstructions = pricedLineItem.specialInstructions || '';
+    const signature = buildCartItemSignature(menuItem.id, selectedOptions, specialInstructions);
+    const nextItem: CartItem = {
+      cartItemId: signature,
+      menuItem,
+      quantity: pricedLineItem.quantity,
+      selectedOptions,
+      specialInstructions,
+      basePrice: pricedLineItem.basePrice ?? menuItem.price,
+      addOnTotal: pricedLineItem.addOnTotal ?? 0,
+      customizedUnitPrice: pricedLineItem.customizedUnitPrice ?? pricedLineItem.unitPrice,
+    };
+
+    let limitHit = false;
+    setCart((prev) => {
+      if (editingCartItemId) {
+        const withoutEdited = prev.filter((c) => c.cartItemId !== editingCartItemId);
+        const matchingOther = withoutEdited.find((c) => c.cartItemId === signature);
+        if (matchingOther) {
+          return withoutEdited.map((c) =>
+            c.cartItemId === signature
+              ? {
+                  ...nextItem,
+                  quantity: Math.min(FIELD_LIMITS.maxItemQty, c.quantity + nextItem.quantity),
+                }
+              : c
+          );
+        }
+        // Preserve original slot position in cart
+        const origIdx = prev.findIndex((c) => c.cartItemId === editingCartItemId);
+        if (origIdx >= 0) {
+          const copy = [...prev];
+          copy[origIdx] = nextItem;
+          return copy;
+        }
+        return [...withoutEdited, nextItem];
+      }
+
+      const existingSame = prev.find((c) => c.cartItemId === signature);
+      if (existingSame) {
+        return prev.map((c) =>
+          c.cartItemId === signature
+            ? {
+                ...nextItem,
+                quantity: Math.min(FIELD_LIMITS.maxItemQty, c.quantity + nextItem.quantity),
+              }
+            : c
+        );
+      }
+
+      if (prev.length >= FIELD_LIMITS.maxDistinctCartItems) {
+        limitHit = true;
+        return prev;
+      }
+
+      return [...prev, nextItem];
+    });
+
+    if (limitHit) {
+      showToast(
+        'Cart item limit reached',
+        `Each delivery order supports up to ${FIELD_LIMITS.maxDistinctCartItems} customized items.`,
+        'error'
+      );
+      return;
+    }
+
+    setCustomizingProduct(null);
+    showToast(
+      editingCartItemId ? 'Cart Item Updated' : 'Added to Delivery Bag',
+      `${pricedLineItem.quantity}× ${menuItem.name} (${formatPHP(pricedLineItem.lineTotal)})`,
+      'success'
+    );
+  };
+
   const addToCart = (item: MenuItem) => {
     if (!item.isAvailable) return;
+    if (productHasActiveCustomizations(item)) {
+      openProductCustomization(item);
+      return;
+    }
+    const plainSignature = buildCartItemSignature(item.id, [], '');
     setCart((prev) => {
-      const existing = prev.find((c) => c.menuItem.id === item.id);
+      const existing = prev.find((c) => c.cartItemId === plainSignature);
       if (existing) {
         if (existing.quantity >= FIELD_LIMITS.maxItemQty) return prev;
         return prev.map((c) =>
-          c.menuItem.id === item.id ? { ...c, quantity: c.quantity + 1 } : c
+          c.cartItemId === plainSignature ? { ...c, quantity: c.quantity + 1 } : c
         );
       }
       if (prev.length >= FIELD_LIMITS.maxDistinctCartItems) {
         showToast(
           'Cart item limit reached',
-          `Each delivery order supports up to ${FIELD_LIMITS.maxDistinctCartItems} distinct dishes.`,
+          `Each delivery order supports up to ${FIELD_LIMITS.maxDistinctCartItems} items.`,
           'error'
         );
         return prev;
       }
-      return [...prev, { menuItem: item, quantity: 1 }];
+      const price = roundMoney(item.price);
+      return [
+        ...prev,
+        {
+          cartItemId: plainSignature,
+          menuItem: item,
+          quantity: 1,
+          selectedOptions: [],
+          specialInstructions: '',
+          basePrice: price,
+          addOnTotal: 0,
+          customizedUnitPrice: price,
+        },
+      ];
     });
   };
 
-  const updateCartQty = (menuItemId: string, delta: number) => {
+  const updateCartQty = (cartItemId: string, delta: number) => {
     setCart((prev) =>
       prev
         .map((c) =>
-          c.menuItem.id === menuItemId
+          c.cartItemId === cartItemId
             ? {
                 ...c,
                 quantity: Math.min(FIELD_LIMITS.maxItemQty, c.quantity + delta),
@@ -1338,8 +1548,17 @@ export function CustomerPortal({
     );
   };
 
+  const removeCartItem = (cartItemId: string) => {
+    setCart((prev) => prev.filter((c) => c.cartItemId !== cartItemId));
+  };
+
   const getItemCartQty = (menuItemId: string) =>
-    cart.find((c) => c.menuItem.id === menuItemId)?.quantity || 0;
+    cart
+      .filter((c) => c.menuItem.id === menuItemId)
+      .reduce((sum, c) => sum + c.quantity, 0);
+
+  const getPlainCartItem = (menuItemId: string) =>
+    cart.find((c) => c.cartItemId === buildCartItemSignature(menuItemId, [], '')) || null;
 
   // Address CRUD handlers (Locked strictly to General Emilio Aguinaldo (Bailen), Cavite)
   const openNewAddressForm = (presetBarangayOrId?: string) => {
@@ -1610,16 +1829,26 @@ export function CustomerPortal({
           now.getDate()
         ).padStart(2, '0')}`;
         const randCode = Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, 'X');
-        const orderItems = cart.map((entry) => {
-          const qty = Math.max(1, Math.floor(entry.quantity));
-          const price = Number(entry.menuItem.price);
-          return {
-            menuItemId: entry.menuItem.id,
-            name: entry.menuItem.name,
-            unitPrice: price,
-            quantity: qty,
-            lineTotal: Number((price * qty).toFixed(2)),
-          };
+        const liveMenuById = new Map(menuItems.map((m) => [m.id, m]));
+        const orderItems: OrderLineItem[] = cart.map((entry) => {
+          const authoritativeItem = liveMenuById.get(entry.menuItem.id) || entry.menuItem;
+          const priced = validateAndPriceCustomizedItem({
+            menuItem: authoritativeItem,
+            quantity: Math.max(1, Math.floor(entry.quantity)),
+            selections: (entry.selectedOptions || []).map((opt) => ({
+              groupId: opt.groupId,
+              optionId: opt.optionId,
+              quantity: opt.quantity,
+            })),
+            specialInstructions: entry.specialInstructions,
+          });
+          if (!priced.valid || !priced.lineItem) {
+            throw new Error(
+              priced.firstError ||
+                `Please review your customization choices for "${authoritativeItem.name}".`
+            );
+          }
+          return priced.lineItem;
         });
         const orderSubtotal = Number(
           orderItems.reduce((sum, item) => sum + item.lineTotal, 0).toFixed(2)
@@ -1700,6 +1929,14 @@ export function CustomerPortal({
             items: cart.map((entry) => ({
               menuItemId: entry.menuItem.id,
               quantity: Math.floor(entry.quantity),
+              selectedOptions: (entry.selectedOptions || []).map((opt) => ({
+                groupId: opt.groupId,
+                optionId: opt.optionId,
+                quantity: opt.quantity,
+              })),
+              ...(entry.specialInstructions
+                ? { specialInstructions: entry.specialInstructions }
+                : {}),
             })),
           },
           requireAuth: true,
@@ -2120,7 +2357,13 @@ export function CustomerPortal({
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
                   {filteredMenu.map((item) => {
-                    const qty = getItemCartQty(item.id);
+                    const totalQtyInCart = getItemCartQty(item.id);
+                    const hasCustomizations = productHasActiveCustomizations(item);
+                    const activeGroupCount = hasCustomizations
+                      ? getActiveCustomizationGroups(item).length
+                      : 0;
+                    const plainCartEntry = !hasCustomizations ? getPlainCartItem(item.id) : null;
+
                     return (
                       <article
                         key={item.id}
@@ -2128,17 +2371,35 @@ export function CustomerPortal({
                           !item.isAvailable ? 'opacity-65' : ''
                         }`}
                       >
-                        <FoodImage
-                          src={item.imageUrl}
-                          alt={item.name}
-                          aspectClass="aspect-[4/3]"
-                        />
+                        <button
+                          type="button"
+                          onClick={() => openProductCustomization(item)}
+                          className="text-left focus:outline-none group"
+                        >
+                          <FoodImage
+                            src={item.imageUrl}
+                            alt={item.name}
+                            aspectClass="aspect-[4/3]"
+                          />
+                        </button>
                         <div className="p-5 flex-1 flex flex-col justify-between gap-4">
-                          <div className="space-y-1.5">
-                            <div className="flex items-center gap-2 text-xs text-zinc-500">
+                          <button
+                            type="button"
+                            onClick={() => openProductCustomization(item)}
+                            className="space-y-1.5 text-left focus:outline-none group"
+                          >
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500">
                               <span>{item.category}</span>
                               <span aria-hidden="true">·</span>
                               <span>{item.servingSize}</span>
+                              {hasCustomizations && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-amber-700 font-semibold">
+                                    Customizable ({activeGroupCount})
+                                  </span>
+                                </>
+                              )}
                               {!item.isAvailable && (
                                 <>
                                   <span aria-hidden="true">·</span>
@@ -2146,20 +2407,39 @@ export function CustomerPortal({
                                 </>
                               )}
                             </div>
-                            <h3 className="text-base font-bold text-zinc-900 leading-snug">
+                            <h3 className="text-base font-bold text-zinc-900 group-hover:text-[#991B1B] transition-colors leading-snug">
                               {item.name}
                             </h3>
                             <p className="text-sm text-zinc-600 leading-relaxed line-clamp-2">
                               {item.description}
                             </p>
-                          </div>
+                          </button>
 
                           <div className="flex items-center justify-between gap-3 pt-3 border-t border-zinc-100">
-                            <span className="font-mono-num text-lg font-semibold text-zinc-900">
-                              {formatPHP(item.price)}
-                            </span>
+                            <div>
+                              <span className="font-mono-num text-lg font-semibold text-zinc-900">
+                                {formatPHP(item.price)}
+                              </span>
+                              {hasCustomizations && (
+                                <span className="block text-[11px] text-zinc-400">Base price</span>
+                              )}
+                            </div>
 
-                            {qty === 0 ? (
+                            {hasCustomizations ? (
+                              <button
+                                type="button"
+                                disabled={!item.isAvailable}
+                                onClick={() => openProductCustomization(item)}
+                                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#141416] text-white text-sm font-semibold hover:bg-[#991B1B] disabled:bg-zinc-200 disabled:text-zinc-500 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                              >
+                                <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
+                                <span>
+                                  {totalQtyInCart > 0
+                                    ? `Customize (${totalQtyInCart})`
+                                    : 'Customize'}
+                                </span>
+                              </button>
+                            ) : !plainCartEntry ? (
                               <button
                                 type="button"
                                 disabled={!item.isAvailable}
@@ -2174,18 +2454,18 @@ export function CustomerPortal({
                                 <button
                                   type="button"
                                   aria-label={`Decrease ${item.name}`}
-                                  onClick={() => updateCartQty(item.id, -1)}
+                                  onClick={() => updateCartQty(plainCartEntry.cartItemId, -1)}
                                   className="min-w-[38px] min-h-[38px] rounded-lg bg-white text-zinc-900 flex items-center justify-center border border-zinc-200 hover:bg-zinc-50"
                                 >
                                   <Minus className="w-4 h-4" />
                                 </button>
                                 <span className="w-8 text-center font-mono-num text-sm font-semibold text-zinc-900">
-                                  {qty}
+                                  {plainCartEntry.quantity}
                                 </span>
                                 <button
                                   type="button"
                                   aria-label={`Increase ${item.name}`}
-                                  onClick={() => updateCartQty(item.id, 1)}
+                                  onClick={() => updateCartQty(plainCartEntry.cartItemId, 1)}
                                   className="min-w-[38px] min-h-[38px] rounded-lg bg-[#991B1B] text-white flex items-center justify-center hover:bg-[#7F1D1D]"
                                 >
                                   <Plus className="w-4 h-4" />
@@ -2263,47 +2543,98 @@ export function CustomerPortal({
                     </div>
 
                     <div className="divide-y divide-zinc-100">
-                      {cart.map(({ menuItem, quantity }) => (
-                        <div key={menuItem.id} className="py-3.5 flex items-center gap-3.5">
-                          <FoodImage
-                            src={menuItem.imageUrl}
-                            alt={menuItem.name}
-                            aspectClass="w-16 h-16 rounded-xl shrink-0"
-                          />
-                          <div className="flex-1 min-w-0">
-                            <p className="text-sm font-semibold text-zinc-900 truncate">
-                              {menuItem.name}
-                            </p>
-                            <p className="text-xs text-zinc-500 mt-0.5 font-mono-num">
-                              {formatPHP(menuItem.price)} each
-                            </p>
+                      {cart.map((entry) => {
+                        const { menuItem, quantity, cartItemId } = entry;
+                        const unitPrice = entry.customizedUnitPrice ?? menuItem.price;
+                        const basePrice = entry.basePrice ?? menuItem.price;
+                        const addOnTotal = entry.addOnTotal ?? 0;
+                        const lineTotal = roundMoney(unitPrice * quantity);
+
+                        return (
+                          <div key={cartItemId} className="py-4 space-y-2.5">
+                            <div className="flex items-start gap-3.5">
+                              <FoodImage
+                                src={menuItem.imageUrl}
+                                alt={menuItem.name}
+                                aspectClass="w-16 h-16 rounded-xl shrink-0"
+                              />
+                              <div className="flex-1 min-w-0">
+                                <div className="flex items-start justify-between gap-2">
+                                  <p className="text-sm font-bold text-zinc-900 leading-snug">
+                                    {menuItem.name}
+                                  </p>
+                                  <span className="font-mono-num text-sm font-bold text-zinc-900 shrink-0">
+                                    {formatPHP(lineTotal)}
+                                  </span>
+                                </div>
+
+                                <p className="text-xs text-zinc-500 mt-0.5 font-mono-num">
+                                  Base {formatPHP(basePrice)}
+                                  {addOnTotal > 0 && (
+                                    <span className="text-[#991B1B] font-semibold">
+                                      {' '}
+                                      + Add-ons {formatPHP(addOnTotal)} = {formatPHP(unitPrice)} ea
+                                    </span>
+                                  )}
+                                  {addOnTotal === 0 && ' each'}
+                                </p>
+
+                                <OrderItemCustomizationSummary
+                                  selectedOptions={entry.selectedOptions}
+                                  specialInstructions={entry.specialInstructions}
+                                  basePrice={basePrice}
+                                  addOnTotal={addOnTotal}
+                                  customizedUnitPrice={unitPrice}
+                                  variant="cart"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pl-[78px]">
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => openProductCustomization(menuItem, entry)}
+                                  className="min-h-[34px] px-2.5 py-1 rounded-lg border border-zinc-200 bg-zinc-50 hover:border-[#991B1B] hover:text-[#991B1B] text-xs font-semibold text-zinc-700 inline-flex items-center gap-1 transition-colors"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                  <span>Edit Options</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Remove ${menuItem.name} from cart`}
+                                  onClick={() => removeCartItem(cartItemId)}
+                                  className="min-w-[34px] min-h-[34px] rounded-lg border border-zinc-200 text-zinc-400 hover:text-[#991B1B] hover:border-red-200 flex items-center justify-center transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  aria-label={`Remove one ${menuItem.name}`}
+                                  onClick={() => updateCartQty(cartItemId, -1)}
+                                  className="min-w-[36px] min-h-[36px] rounded-lg border border-zinc-200 flex items-center justify-center hover:bg-zinc-50"
+                                >
+                                  <Minus className="w-3.5 h-3.5" />
+                                </button>
+                                <span className="w-7 text-center font-mono-num text-sm font-semibold">
+                                  {quantity}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label={`Add one ${menuItem.name}`}
+                                  onClick={() => updateCartQty(cartItemId, 1)}
+                                  className="min-w-[36px] min-h-[36px] rounded-lg border border-zinc-200 flex items-center justify-center hover:bg-zinc-50"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              aria-label={`Remove one ${menuItem.name}`}
-                              onClick={() => updateCartQty(menuItem.id, -1)}
-                              className="min-w-[38px] min-h-[38px] rounded-lg border border-zinc-200 flex items-center justify-center hover:bg-zinc-50"
-                            >
-                              <Minus className="w-4 h-4" />
-                            </button>
-                            <span className="w-7 text-center font-mono-num text-sm font-semibold">
-                              {quantity}
-                            </span>
-                            <button
-                              type="button"
-                              aria-label={`Add one ${menuItem.name}`}
-                              onClick={() => updateCartQty(menuItem.id, 1)}
-                              className="min-w-[38px] min-h-[38px] rounded-lg border border-zinc-200 flex items-center justify-center hover:bg-zinc-50"
-                            >
-                              <Plus className="w-4 h-4" />
-                            </button>
-                          </div>
-                          <div className="w-20 text-right font-mono-num text-sm font-semibold text-zinc-900">
-                            {formatPHP(menuItem.price * quantity)}
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </section>
 
@@ -4276,6 +4607,16 @@ export function CustomerPortal({
         }}
         contextMessage={authModalContext}
       />
+
+      {/* Product Details & Food Customization Modal */}
+      {customizingProduct && (
+        <ProductCustomizationModal
+          menuItem={customizingProduct.menuItem}
+          editingCartItem={customizingProduct.editingCartItem}
+          onClose={() => setCustomizingProduct(null)}
+          onConfirm={handleConfirmCustomization}
+        />
+      )}
     </div>
   );
 }
@@ -4441,21 +4782,13 @@ function OrderDetailView({ order, onBack }: { order: Order; onBack: () => void }
         <div className="border-t border-zinc-100 pt-4 space-y-3">
           <h2 className="text-base font-bold text-zinc-900">Ordered Products</h2>
           <div className="divide-y divide-zinc-100">
-            {order.items.map((item) => (
-              <div
-                key={item.menuItemId}
-                className="py-2.5 flex items-center justify-between text-sm"
-              >
-                <div>
-                  <span className="font-mono-num font-semibold text-zinc-900 mr-2">
-                    {item.quantity}×
-                  </span>
-                  <span className="text-zinc-800">{item.name}</span>
-                </div>
-                <span className="font-mono-num font-medium text-zinc-900">
-                  {formatPHP(item.lineTotal)}
-                </span>
-              </div>
+            {order.items.map((item, idx) => (
+              <OrderLineItemRow
+                key={`${item.menuItemId}_${idx}`}
+                item={item}
+                variant="order"
+                showPriceBreakdown
+              />
             ))}
           </div>
         </div>

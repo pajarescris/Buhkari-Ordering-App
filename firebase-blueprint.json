@@ -212,6 +212,14 @@
         "sortOrder": {
           "type": "number"
         },
+        "customizationEnabled": {
+          "type": "boolean",
+          "description": "Whether customers can customize this dish with add-on groups."
+        },
+        "customizationGroups": {
+          "type": "array",
+          "description": "Admin-configured customization groups (rice, drinks, sauce, utensils, extra add-ons, custom groups) with per-option prices, selection rules, and sortOrder."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

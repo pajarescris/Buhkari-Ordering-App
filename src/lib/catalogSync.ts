@@ -12,6 +12,7 @@ import {
 } from 'firebase/firestore';
 import { apiRequest } from './api';
 import { sanitizeStr } from './catalog';
+import { normalizeCustomizationGroups } from './customization';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
   MENU_CATEGORIES,
@@ -52,6 +53,8 @@ function normalizeFirestoreMenuItem(id: string, raw: Record<string, unknown>): M
     isAvailable: Boolean(raw.isAvailable ?? true),
     isFeatured: Boolean(raw.isFeatured ?? false),
     sortOrder: Number(raw.sortOrder ?? 10),
+    customizationEnabled: Boolean(raw.customizationEnabled),
+    customizationGroups: normalizeCustomizationGroups(raw.customizationGroups),
     createdAt: (raw.createdAt as MenuItem['createdAt']) ?? null,
     updatedAt: (raw.updatedAt as MenuItem['updatedAt']) ?? null,
   };
@@ -177,6 +180,8 @@ export async function saveMenuItemToFirestore(item: MenuItem): Promise<void> {
     isAvailable: Boolean(item.isAvailable),
     isFeatured: Boolean(item.isFeatured),
     sortOrder: Math.max(0, Math.min(10000, Math.floor(Number(item.sortOrder ?? 10)))),
+    customizationEnabled: Boolean(item.customizationEnabled),
+    customizationGroups: normalizeCustomizationGroups(item.customizationGroups),
     updatedAt: serverTimestamp(),
   };
 
@@ -502,6 +507,8 @@ export async function migrateLegacyUploadedDishPhotos(items: MenuItem[]): Promis
           isAvailable: item.isAvailable,
           isFeatured: item.isFeatured,
           sortOrder: item.sortOrder,
+          customizationEnabled: Boolean(item.customizationEnabled),
+          customizationGroups: normalizeCustomizationGroups(item.customizationGroups),
         },
         requireAuth: true,
       });

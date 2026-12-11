@@ -195,7 +195,8 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'name', 'category', 'description', 'price',
           'servingSize', 'imageUrl', 'isAvailable', 'isFeatured',
-          'sortOrder', 'createdAt', 'updatedAt'
+          'sortOrder', 'customizationEnabled', 'customizationGroups',
+          'createdAt', 'updatedAt'
         ]) &&
         data.id == itemId &&
         isValidId(data.id) &&
@@ -208,6 +209,8 @@ service cloud.firestore {
         data.isAvailable is bool &&
         data.isFeatured is bool &&
         isNonNegNumber(data.sortOrder, 10000) &&
+        (!('customizationEnabled' in data) || data.customizationEnabled is bool) &&
+        (!('customizationGroups' in data) || (data.customizationGroups is list && data.customizationGroups.size() <= 12)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -388,8 +391,31 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    function isValidMenuItemData(menuData, unitPrice) {
-      return menuData.isAvailable == true && unitPrice == menuData.price;
+    function isValidMenuItemData(menuData, item) {
+      return menuData.isAvailable == true &&
+        (!('basePrice' in item) || item.basePrice == menuData.price) &&
+        (
+          (
+            (!('customizationEnabled' in menuData) || menuData.customizationEnabled == false) &&
+            item.unitPrice == menuData.price
+          ) ||
+          (
+            'customizationEnabled' in menuData &&
+            menuData.customizationEnabled == true &&
+            item.unitPrice >= menuData.price &&
+            item.unitPrice <= menuData.price + 50000 &&
+            (
+              !('addOnTotal' in item) ||
+              (
+                item.addOnTotal is number &&
+                item.addOnTotal >= 0 &&
+                item.addOnTotal <= 50000 &&
+                item.unitPrice >= (menuData.price + item.addOnTotal - 0.05) &&
+                item.unitPrice <= (menuData.price + item.addOnTotal + 0.05)
+              )
+            )
+          )
+        );
     }
 
     function isValidDeliveryAreaData(areaData, deliveryFee, subtotal) {
@@ -418,16 +444,31 @@ service cloud.firestore {
     function isSafeOrderItem(item) {
       return item is map &&
         item.keys().hasAll(['menuItemId', 'name', 'unitPrice', 'quantity', 'lineTotal']) &&
+        item.keys().hasOnly([
+          'menuItemId', 'productId', 'name', 'productName', 'basePrice',
+          'unitPrice', 'customizedUnitPrice', 'addOnTotal',
+          'selectedOptions', 'addOns', 'addOnPrices', 'specialInstructions',
+          'quantity', 'lineTotal'
+        ]) &&
         isValidId(item.menuItemId) &&
+        (!('productId' in item) || item.productId == item.menuItemId) &&
         item.name is string && item.name.size() >= 1 && item.name.size() <= 120 &&
-        item.unitPrice is number && item.unitPrice > 0 && item.unitPrice <= 100000 &&
+        (!('productName' in item) || isStringBetween(item.productName, 1, 120)) &&
+        item.unitPrice is number && item.unitPrice > 0 && item.unitPrice <= 150000 &&
+        (!('customizedUnitPrice' in item) || item.customizedUnitPrice == item.unitPrice) &&
         item.quantity is int && item.quantity >= 1 && item.quantity <= 50 &&
-        item.lineTotal is number && item.lineTotal > 0 && item.lineTotal <= 500000 &&
+        item.lineTotal is number &&
+        item.lineTotal >= (item.unitPrice * item.quantity - 0.05) &&
+        item.lineTotal <= (item.unitPrice * item.quantity + 0.05) &&
+        (!('selectedOptions' in item) || (item.selectedOptions is list && item.selectedOptions.size() <= 40)) &&
+        (!('addOns' in item) || (item.addOns is list && item.addOns.size() <= 40)) &&
+        (!('addOnPrices' in item) || item.addOnPrices is map) &&
+        (!('specialInstructions' in item) || isStringBetween(item.specialInstructions, 0, 200)) &&
         (
           !exists(/databases/$(database)/documents/menuItems/$(item.menuItemId)) ||
           isValidMenuItemData(
             get(/databases/$(database)/documents/menuItems/$(item.menuItemId)).data,
-            item.unitPrice
+            item
           )
         );
     }
@@ -779,7 +820,8 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'category', 'description', 'price', 'servingSize',
-          'imageUrl', 'isAvailable', 'isFeatured', 'sortOrder', 'updatedAt'
+          'imageUrl', 'isAvailable', 'isFeatured', 'sortOrder',
+          'customizationEnabled', 'customizationGroups', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(itemId);
     }

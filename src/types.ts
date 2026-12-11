@@ -60,8 +60,13 @@ export const FIELD_LIMITS = {
   plateNumber: 30,
   cancelReason: 200,
   historyNote: 200,
-  maxDistinctCartItems: 8,
+  maxDistinctCartItems: 20,
   maxItemQty: 50,
+  maxCustomizationGroups: 12,
+  maxOptionsPerGroup: 24,
+  customizationGroupName: 60,
+  customizationOptionName: 80,
+  itemSpecialInstructions: 200,
   messageText: 1000,
   lastMessage: 500,
   notificationTitle: 140,
@@ -70,6 +75,60 @@ export const FIELD_LIMITS = {
   promotionDescription: 800,
   maxTargetCustomers: 100,
 } as const;
+
+// === Food Customization & Product Add-On System ===
+
+export type CustomizationGroupCategory =
+  | 'rice'
+  | 'drinks'
+  | 'sauce'
+  | 'utensils'
+  | 'addons'
+  | 'custom';
+
+export type CustomizationSelectionType = 'single' | 'multiple';
+
+export interface ProductCustomizationOption {
+  id: string;
+  name: string;
+  price: number;
+  isPaid: boolean;
+  isActive: boolean;
+  allowQuantity: boolean;
+  maxQuantity: number;
+  sortOrder: number;
+}
+
+export interface ProductCustomizationGroup {
+  id: string;
+  name: string;
+  categoryType: CustomizationGroupCategory;
+  selectionType: CustomizationSelectionType;
+  isRequired: boolean;
+  minSelections: number;
+  maxSelections: number;
+  isActive: boolean;
+  sortOrder: number;
+  options: ProductCustomizationOption[];
+}
+
+export interface SelectedCustomizationInput {
+  groupId: string;
+  optionId: string;
+  quantity?: number;
+}
+
+export interface SelectedCustomizationOptionSnapshot {
+  groupId: string;
+  groupName: string;
+  categoryType: CustomizationGroupCategory;
+  optionId: string;
+  optionName: string;
+  unitPrice: number;
+  quantity: number;
+  totalPrice: number;
+  isPaid: boolean;
+}
 
 export interface UserProfile {
   uid: string;
@@ -121,6 +180,8 @@ export interface MenuItem {
   isAvailable: boolean;
   isFeatured: boolean;
   sortOrder: number;
+  customizationEnabled?: boolean;
+  customizationGroups?: ProductCustomizationGroup[];
   createdAt: TimestampLike;
   updatedAt: TimestampLike;
 }
@@ -235,6 +296,15 @@ export interface OrderLineItem {
   unitPrice: number;
   quantity: number;
   lineTotal: number;
+  productId?: string;
+  productName?: string;
+  basePrice?: number;
+  selectedOptions?: SelectedCustomizationOptionSnapshot[];
+  addOns?: string[];
+  addOnPrices?: Record<string, number>;
+  addOnTotal?: number;
+  customizedUnitPrice?: number;
+  specialInstructions?: string;
 }
 
 export interface StatusHistoryEntry {
@@ -300,8 +370,14 @@ export interface Order {
 }
 
 export interface CartItem {
+  cartItemId: string;
   menuItem: MenuItem;
   quantity: number;
+  selectedOptions: SelectedCustomizationOptionSnapshot[];
+  specialInstructions: string;
+  basePrice: number;
+  addOnTotal: number;
+  customizedUnitPrice: number;
 }
 
 // === Messaging, Promotions & Notification Center ===

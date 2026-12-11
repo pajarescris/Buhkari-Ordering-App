@@ -10,6 +10,19 @@ import {
   text,
   timestamp,
 } from 'drizzle-orm/pg-core';
+import type {
+  ProductCustomizationGroup,
+  SelectedCustomizationOptionSnapshot,
+} from '../types.ts';
+
+export interface StoredOrderItemCustomizationSnapshot {
+  selectedOptions: SelectedCustomizationOptionSnapshot[];
+  addOns: string[];
+  addOnPrices: Record<string, number>;
+  addOnTotal: number;
+  customizedUnitPrice: number;
+  specialInstructions?: string;
+}
 
 export interface StoredDeliveryAddress {
   fullName: string;
@@ -76,6 +89,11 @@ export const menuItems = pgTable('menu_items', {
   isAvailable: boolean('is_available').notNull().default(true),
   isFeatured: boolean('is_featured').notNull().default(false),
   sortOrder: integer('sort_order').notNull().default(10),
+  customizationEnabled: boolean('customization_enabled').notNull().default(false),
+  customizationGroups: jsonb('customization_groups')
+    .$type<ProductCustomizationGroup[]>()
+    .notNull()
+    .default([]),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
@@ -146,9 +164,11 @@ export const orderItems = pgTable('order_items', {
     .references(() => orders.id, { onDelete: 'cascade' }),
   menuItemId: text('menu_item_id').notNull(),
   name: text('name').notNull(),
+  basePrice: doublePrecision('base_price'),
   unitPrice: doublePrecision('unit_price').notNull(),
   quantity: integer('quantity').notNull(),
   lineTotal: doublePrecision('line_total').notNull(),
+  customizationSnapshot: jsonb('customization_snapshot').$type<StoredOrderItemCustomizationSnapshot | null>(),
 });
 
 export const orderStatusHistory = pgTable('order_status_history', {

@@ -25,6 +25,7 @@ import {
   ORDER_STATUS_META,
   sanitizeStr,
 } from './catalog';
+import { normalizeOrderLineItem } from './customization';
 import {
   FIELD_LIMITS,
   type Order,
@@ -222,7 +223,11 @@ export function normalizeFirestoreOrder(docId: string, raw: Record<string, unkno
       resolveBailenBarangayId(barangay) || raw.deliveryAreaId || ''
     ),
     estimatedDeliveryTime: String(raw.estimatedDeliveryTime || '30-45 mins'),
-    items: Array.isArray(raw.items) ? (raw.items as Order['items']) : [],
+    items: Array.isArray(raw.items)
+      ? raw.items
+          .map((item) => normalizeOrderLineItem(item))
+          .filter((item): item is NonNullable<typeof item> => Boolean(item))
+      : [],
     subtotal: Number(raw.subtotal || 0),
     deliveryFee: Number(raw.deliveryFee || 0),
     totalAmount: Number(raw.totalAmount || 0),
@@ -405,13 +410,35 @@ function buildCanonicalOrderDoc(order: Order, mode: 'customer_create' | 'admin_b
       order.estimatedDeliveryTime || '30-45 mins',
       FIELD_LIMITS.estimatedTime
     ),
-    items: order.items.map((it) => ({
-      menuItemId: it.menuItemId,
-      name: sanitizeStr(it.name, FIELD_LIMITS.menuName),
-      unitPrice: Number(it.unitPrice),
-      quantity: Math.floor(Number(it.quantity)),
-      lineTotal: Number((Number(it.unitPrice) * Math.floor(Number(it.quantity))).toFixed(2)),
-    })),
+    items: order.items.map((it) => {
+      const normalized = normalizeOrderLineItem(it);
+      const unitPrice = normalized ? normalized.unitPrice : Number(it.unitPrice);
+      const quantity = normalized ? normalized.quantity : Math.max(1, Math.floor(Number(it.quantity)));
+      const lineTotal = Number((unitPrice * quantity).toFixed(2));
+      const basePrice = normalized ? normalized.basePrice : unitPrice;
+      const selectedOptions = normalized?.selectedOptions ?? [];
+      const addOns = normalized?.addOns ?? [];
+      const addOnPrices = normalized?.addOnPrices ?? {};
+      const addOnTotal = normalized?.addOnTotal ?? 0;
+      const specialInstructions = normalized?.specialInstructions;
+
+      return {
+        menuItemId: it.menuItemId,
+        productId: it.menuItemId,
+        name: sanitizeStr(it.name, FIELD_LIMITS.menuName),
+        productName: sanitizeStr(it.name, FIELD_LIMITS.menuName),
+        basePrice,
+        unitPrice,
+        customizedUnitPrice: unitPrice,
+        addOnTotal,
+        selectedOptions,
+        addOns,
+        addOnPrices,
+        ...(specialInstructions ? { specialInstructions } : {}),
+        quantity,
+        lineTotal,
+      };
+    }),
     subtotal: Number(order.subtotal),
     deliveryFee: Number(order.deliveryFee),
     totalAmount: Number((Number(order.subtotal) + Number(order.deliveryFee)).toFixed(2)),
