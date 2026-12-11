@@ -2240,6 +2240,9 @@ export async function dispatchPushNotification(params: {
 function isSafeSlideMediaUrl(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed || trimmed.length > 500) return false;
+  if (/^fsmedia:\/\/[a-zA-Z0-9_-]{1,128}$/.test(trimmed)) {
+    return true;
+  }
   if (trimmed.startsWith('/')) {
     return !trimmed.startsWith('//');
   }

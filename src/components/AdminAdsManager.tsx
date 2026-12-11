@@ -11,15 +11,18 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, isNativeBundledApp } from '../lib/api';
 import { IMAGE_PRESETS, sanitizeStr } from '../lib/catalog';
 import {
   deleteAdSlideFromFirestore,
   saveAdSlideToFirestore,
+  subscribeToLiveAdSlides,
   syncAdSlidesToFirestoreIfNeeded,
+  uploadMenuDishPhoto,
 } from '../lib/catalogSync';
 import { formatUserFriendlyError } from '../lib/firebase';
 import type { AdSlide, AdSlideCtaTarget, AdSlideMediaType } from '../types';
+import { FoodImage } from './FoodImage';
 
 interface AdminAdsManagerProps {
   onNotify: (text: string, tone?: 'success' | 'error') => void;
@@ -64,6 +67,10 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadSlides = useCallback(async () => {
+    if (isNativeBundledApp()) {
+      setLoading(false);
+      return;
+    }
     try {
       const data = await apiRequest<AdSlide[]>('/api/admin/ads', { requireAuth: true });
       if (Array.isArray(data)) {
@@ -71,14 +78,19 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
         void syncAdSlidesToFirestoreIfNeeded(data);
       }
     } catch (err) {
-      onNotify(formatUserFriendlyError(err), 'error');
+      console.warn('Secondary SQL ad slides refresh skipped:', err);
     } finally {
       setLoading(false);
     }
-  }, [onNotify]);
+  }, []);
 
   useEffect(() => {
-    loadSlides();
+    const unsub = subscribeToLiveAdSlides((liveSlides) => {
+      setSlides(liveSlides);
+      setLoading(false);
+    });
+    void loadSlides();
+    return () => unsub();
   }, [loadSlides]);
 
   const resetForm = () => {
@@ -92,15 +104,15 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
   const handleEditSlide = (slide: AdSlide) => {
     setEditingSlide(slide);
     setForm({
-      title: slide.title,
-      subtitle: slide.subtitle,
-      mediaType: slide.mediaType,
-      mediaUrl: slide.mediaUrl,
-      ctaLabel: slide.ctaLabel,
-      ctaTarget: slide.ctaTarget,
+      title: slide.title || '',
+      subtitle: slide.subtitle || '',
+      mediaType: slide.mediaType === 'video' ? 'video' : 'image',
+      mediaUrl: slide.mediaUrl || '',
+      ctaLabel: slide.ctaLabel || '',
+      ctaTarget: slide.ctaTarget || 'menu',
       durationSeconds: String(slide.durationSeconds || 5),
       sortOrder: String(slide.sortOrder ?? 10),
-      isActive: slide.isActive,
+      isActive: Boolean(slide.isActive),
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -133,6 +145,26 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
 
     setUploadingMedia(true);
     try {
+      // Upload ad images to shared Firestore /mediaAssets so they render immediately across web, preview, and Android APK
+      if (isImage) {
+        const fsUrl = await uploadMenuDishPhoto(file);
+        setForm((prev) => ({
+          ...prev,
+          mediaUrl: fsUrl,
+          mediaType: 'image',
+        }));
+        onNotify('Image ad uploaded. Click Save Slide to publish.');
+        return;
+      }
+
+      if (isNativeBundledApp()) {
+        onNotify(
+          'To add a video slide from the Android app, paste a direct HTTPS MP4/WebM URL or upload the video from the web Admin Dashboard.',
+          'error'
+        );
+        return;
+      }
+
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
@@ -140,22 +172,29 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
         reader.readAsDataURL(file);
       });
 
-      const uploaded = await apiRequest<{ url: string; mediaType: AdSlideMediaType }>(
-        '/api/admin/ads/upload-media',
-        {
-          method: 'POST',
-          body: { dataUrl, filename: file.name },
-          requireAuth: true,
-        }
-      );
+      const uploaded = await apiRequest<{
+        mediaUrl?: string;
+        url?: string;
+        mediaType?: AdSlideMediaType;
+      }>('/api/admin/ads/upload-media', {
+        method: 'POST',
+        body: { dataUrl, filename: file.name },
+        requireAuth: true,
+      });
+
+      const uploadedUrl = String(uploaded?.mediaUrl || uploaded?.url || '').trim();
+      if (!uploadedUrl) {
+        throw new Error('Server did not return a valid media URL for the uploaded file.');
+      }
+      const nextMediaType: AdSlideMediaType = uploaded?.mediaType === 'video' ? 'video' : 'image';
 
       setForm((prev) => ({
         ...prev,
-        mediaUrl: uploaded.url,
-        mediaType: uploaded.mediaType,
+        mediaUrl: uploadedUrl,
+        mediaType: nextMediaType,
       }));
       onNotify(
-        uploaded.mediaType === 'video'
+        nextMediaType === 'video'
           ? 'Video ad uploaded. Click Save Slide to publish.'
           : 'Image ad uploaded. Click Save Slide to publish.'
       );
@@ -192,23 +231,44 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
         isActive: form.isActive,
       };
 
-      if (editingSlide) {
-        const updated = await apiRequest<AdSlide>(`/api/admin/ads/${editingSlide.id}`, {
-          method: 'PUT',
-          body: payload,
-          requireAuth: true,
-        });
-        await saveAdSlideToFirestore(updated);
-        onNotify('Updated ad slideshow item — live on customer app now.');
-      } else {
-        const created = await apiRequest<AdSlide>('/api/admin/ads', {
-          method: 'POST',
-          body: payload,
-          requireAuth: true,
-        });
-        await saveAdSlideToFirestore(created);
-        onNotify('Added new ad slide — live on customer app now.');
+      const slideId = editingSlide
+        ? editingSlide.id
+        : `slide_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const nowIso = new Date().toISOString();
+      const slideToSave: AdSlide = {
+        id: slideId,
+        ...payload,
+        createdAt: editingSlide?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+
+      await saveAdSlideToFirestore(slideToSave);
+
+      if (!isNativeBundledApp()) {
+        try {
+          if (editingSlide) {
+            await apiRequest<AdSlide>(`/api/admin/ads/${slideId}`, {
+              method: 'PUT',
+              body: payload,
+              requireAuth: true,
+            });
+          } else {
+            await apiRequest<AdSlide>('/api/admin/ads', {
+              method: 'POST',
+              body: { id: slideId, ...payload },
+              requireAuth: true,
+            });
+          }
+        } catch (sqlErr) {
+          console.warn('Secondary SQL ad slide sync note (Firestore succeeded):', sqlErr);
+        }
       }
+
+      onNotify(
+        editingSlide
+          ? 'Updated ad slideshow item — live on customer app now.'
+          : 'Added new ad slide — live on customer app now.'
+      );
 
       await Promise.all([loadSlides(), onRefreshCatalog()]);
       resetForm();
@@ -222,22 +282,32 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
   const handleToggleActive = async (slide: AdSlide) => {
     setBusyId(slide.id);
     try {
-      const updated = await apiRequest<AdSlide>(`/api/admin/ads/${slide.id}`, {
-        method: 'PUT',
-        body: {
-          title: slide.title,
-          subtitle: slide.subtitle,
-          mediaType: slide.mediaType,
-          mediaUrl: slide.mediaUrl,
-          ctaLabel: slide.ctaLabel,
-          ctaTarget: slide.ctaTarget,
-          durationSeconds: slide.durationSeconds,
-          sortOrder: slide.sortOrder,
-          isActive: !slide.isActive,
-        },
-        requireAuth: true,
-      });
-      await saveAdSlideToFirestore(updated);
+      const updatedSlide: AdSlide = {
+        ...slide,
+        isActive: !slide.isActive,
+      };
+      await saveAdSlideToFirestore(updatedSlide);
+      if (!isNativeBundledApp()) {
+        try {
+          await apiRequest<AdSlide>(`/api/admin/ads/${slide.id}`, {
+            method: 'PUT',
+            body: {
+              title: slide.title,
+              subtitle: slide.subtitle,
+              mediaType: slide.mediaType,
+              mediaUrl: slide.mediaUrl,
+              ctaLabel: slide.ctaLabel,
+              ctaTarget: slide.ctaTarget,
+              durationSeconds: slide.durationSeconds,
+              sortOrder: slide.sortOrder,
+              isActive: !slide.isActive,
+            },
+            requireAuth: true,
+          });
+        } catch (sqlErr) {
+          console.warn('Secondary SQL ad slide toggle note (Firestore succeeded):', sqlErr);
+        }
+      }
       await Promise.all([loadSlides(), onRefreshCatalog()]);
       onNotify(slide.isActive ? 'Slide hidden from homepage.' : 'Slide activated on homepage.');
     } catch (err) {
@@ -250,11 +320,17 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
   const handleDeleteSlide = async (slide: AdSlide) => {
     setBusyId(slide.id);
     try {
-      await apiRequest<{ ok: boolean }>(`/api/admin/ads/${slide.id}`, {
-        method: 'DELETE',
-        requireAuth: true,
-      });
       await deleteAdSlideFromFirestore(slide.id);
+      if (!isNativeBundledApp()) {
+        try {
+          await apiRequest<{ ok: boolean }>(`/api/admin/ads/${slide.id}`, {
+            method: 'DELETE',
+            requireAuth: true,
+          });
+        } catch (sqlErr) {
+          console.warn('Secondary SQL ad slide delete note (Firestore succeeded):', sqlErr);
+        }
+      }
       if (editingSlide?.id === slide.id) {
         resetForm();
       }
@@ -382,7 +458,7 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
           </div>
 
           {/* Live Preview */}
-          {form.mediaUrl.trim() && (
+          {(form.mediaUrl || '').trim() && (
             <div className="space-y-1.5">
               <span className="text-[11px] font-medium text-zinc-500 block">Slide Preview</span>
               <div className="aspect-[16/9] rounded-xl overflow-hidden bg-[#141416] border border-zinc-200 relative">
@@ -396,11 +472,10 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
                     className="w-full h-full object-cover"
                   />
                 ) : (
-                  <img
+                  <FoodImage
                     src={form.mediaUrl}
                     alt={form.title || 'Ad slide preview'}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
+                    aspectClass="w-full h-full"
                   />
                 )}
               </div>
@@ -578,11 +653,10 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
                       className="w-full h-full object-cover"
                     />
                   ) : (
-                    <img
+                    <FoodImage
                       src={slide.mediaUrl}
                       alt={slide.title || 'Ad slide'}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
+                      aspectClass="w-full h-full"
                     />
                   )}
                   <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/70 text-[10px] font-semibold text-white uppercase tracking-wide flex items-center gap-1">

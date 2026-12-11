@@ -20,7 +20,8 @@ import {
   X,
 } from 'lucide-react';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
-import { apiRequest } from '../lib/api';
+import { apiRequest, isNativeBundledApp } from '../lib/api';
+import { uploadMenuDishPhoto } from '../lib/catalogSync';
 import {
   BRAND_LOGO_URL,
   formatDateTime,
@@ -157,13 +158,15 @@ export function AdminCommunicationsHub({
     setLoadingCustomers(true);
     try {
       let sqlList: AdminCustomerRecord[] = [];
-      try {
-        const res = await apiRequest<AdminCustomerRecord[]>('/api/admin/customers', {
-          requireAuth: true,
-        });
-        if (Array.isArray(res)) sqlList = res;
-      } catch (sqlErr) {
-        console.warn('Cloud SQL customer directory fallback note:', sqlErr);
+      if (!isNativeBundledApp()) {
+        try {
+          const res = await apiRequest<AdminCustomerRecord[]>('/api/admin/customers', {
+            requireAuth: true,
+          });
+          if (Array.isArray(res)) sqlList = res;
+        } catch (sqlErr) {
+          console.warn('Cloud SQL customer directory fallback note:', sqlErr);
+        }
       }
 
       const merged = await loadSharedAdminCustomerDirectory(sqlList);
@@ -178,6 +181,10 @@ export function AdminCommunicationsHub({
   }, [onNotify]);
 
   const loadHistory = useCallback(async () => {
+    if (isNativeBundledApp()) {
+      setLoadingHistory(false);
+      return;
+    }
     setLoadingHistory(true);
     try {
       const list = await apiRequest<PushDispatchLog[]>('/api/admin/notification-history', {
@@ -366,6 +373,13 @@ export function AdminCommunicationsHub({
 
     setUploadingBanner(true);
     try {
+      if (isNativeBundledApp()) {
+        const fsUrl = await uploadMenuDishPhoto(file);
+        setPromoForm((f) => ({ ...f, imageUrl: fsUrl }));
+        onNotify('Promotional banner uploaded successfully.');
+        return;
+      }
+
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));

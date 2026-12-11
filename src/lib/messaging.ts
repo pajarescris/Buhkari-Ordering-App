@@ -43,6 +43,9 @@ export const DEFAULT_NOTIFICATION_SETTINGS: Omit<CustomerNotificationSettings, '
 export function isSafeImageUrl(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return true;
+  if (/^fsmedia:\/\/[a-zA-Z0-9_-]{1,128}$/.test(trimmed)) {
+    return true;
+  }
   if (trimmed.startsWith('/')) {
     return !trimmed.startsWith('//');
   }

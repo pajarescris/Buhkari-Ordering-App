@@ -10,7 +10,7 @@ import {
   updateDoc,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { apiRequest } from './api';
+import { apiRequest, isNativeBundledApp } from './api';
 import { sanitizeStr } from './catalog';
 import { normalizeCustomizationGroups } from './customization';
 import { db, handleFirestoreError, OperationType } from './firebase';
@@ -170,12 +170,13 @@ export function subscribeToLiveAdSlides(
 export async function saveMenuItemToFirestore(item: MenuItem): Promise<void> {
   const path = `menuItems/${item.id}`;
   const docRef = doc(db, 'menuItems', item.id);
+  const cleanCategory = sanitizeStr(item.category, 40);
   const mutableFields = {
     name: sanitizeStr(item.name, 100),
-    category: sanitizeStr(item.category, 40),
+    category: cleanCategory.length >= 2 ? cleanCategory : 'Bukhari',
     description: sanitizeStr(item.description, 300),
     price: Number(Number(item.price).toFixed(2)),
-    servingSize: sanitizeStr(item.servingSize || 'Good for 1', 60),
+    servingSize: sanitizeStr(item.servingSize || 'Good for 1', 60) || 'Good for 1',
     imageUrl: sanitizeStr(item.imageUrl || '', 500),
     isAvailable: Boolean(item.isAvailable),
     isFeatured: Boolean(item.isFeatured),
@@ -483,6 +484,7 @@ export async function uploadMenuDishPhoto(file: File): Promise<string> {
  * `/mediaAssets` so it immediately displays across all environments and installed PWAs.
  */
 export async function migrateLegacyUploadedDishPhotos(items: MenuItem[]): Promise<boolean> {
+  if (isNativeBundledApp()) return false;
   let migratedAny = false;
   for (const item of items) {
     if (!item.imageUrl || !item.imageUrl.startsWith('/uploads/')) continue;

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { FOOD_IMAGES } from '../lib/catalog';
 import type { AdSlide, AdSlideCtaTarget } from '../types';
+import { FoodImage } from './FoodImage';
 
 interface AdsSlideshowProps {
   slides: AdSlide[];
@@ -64,8 +65,9 @@ const DEFAULT_SHOWCASE_SLIDES: AdSlide[] = [
 ];
 
 function isRenderableMediaUrl(url: string): boolean {
-  const trimmed = url.trim();
+  const trimmed = typeof url === 'string' ? url.trim() : '';
   if (!trimmed) return false;
+  if (/^fsmedia:\/\/[a-zA-Z0-9_-]{1,128}$/.test(trimmed)) return true;
   if (trimmed.startsWith('/')) return true;
   try {
     const parsed = new URL(trimmed);
@@ -228,15 +230,11 @@ export function AdsSlideshow({
             className="w-full h-full object-cover"
           />
         ) : (
-          <img
+          <FoodImage
             key={currentSlide.id}
             src={currentSlide.mediaUrl}
             alt={currentSlide.title || 'BUHKARI HOUSE featured advertisement'}
-            referrerPolicy="no-referrer"
-            onError={() =>
-              setFailedMediaIds((prev) => ({ ...prev, [currentSlide.id]: true }))
-            }
-            className="w-full h-full object-cover transition-opacity duration-500"
+            aspectClass="w-full h-full"
           />
         )}
 

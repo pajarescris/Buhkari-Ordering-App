@@ -36,7 +36,7 @@ import {
   sanitizeStr,
   SIGNATURE_MENU_SEEDS,
 } from '../lib/catalog';
-import { apiRequest } from '../lib/api';
+import { apiRequest, isNativeBundledApp } from '../lib/api';
 import {
   BAILEN_BARANGAYS,
   BAILEN_BARANGAY_ITEMS,
@@ -333,6 +333,10 @@ export function AdminPortal({
 
   const refreshAdminData = useCallback(async (silent = false) => {
     if (silent && typeof document !== 'undefined' && document.hidden) return;
+    if (isNativeBundledApp()) {
+      setLoadingOrders(false);
+      return;
+    }
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setLoadingOrders(false);
       return;
@@ -412,6 +416,7 @@ export function AdminPortal({
     if (catalogBackfilledRef.current) return;
     catalogBackfilledRef.current = true;
     void seedDefaultCategoriesIfEmpty();
+    if (isNativeBundledApp()) return;
     void (async () => {
       try {
         const sqlMenu = await apiRequest<MenuItem[]>('/api/menu');
@@ -488,7 +493,7 @@ export function AdminPortal({
   // `/deliveryAreas/{barangayId}` documents once on Admin mount (and clean up legacy duplicates).
   const areasReconciledRef = useRef(false);
   useEffect(() => {
-    if (areasReconciledRef.current) return;
+    if (areasReconciledRef.current || isNativeBundledApp()) return;
     areasReconciledRef.current = true;
     void (async () => {
       try {
@@ -642,16 +647,18 @@ export function AdminPortal({
         note: cleanNote,
       });
 
-      // Best-effort local SQL sync (never fails if order originated on another environment)
-      void apiRequest<Order>(`/api/admin/orders/${order.id}`, {
-        method: 'PATCH',
-        body: {
-          action: 'status',
-          status: nextStatus,
-          note: cleanNote,
-        },
-        requireAuth: true,
-      }).catch(() => {});
+      // Best-effort local SQL sync (never fails if order originated on another environment or APK)
+      if (!isNativeBundledApp()) {
+        void apiRequest<Order>(`/api/admin/orders/${order.id}`, {
+          method: 'PATCH',
+          body: {
+            action: 'status',
+            status: nextStatus,
+            note: cleanNote,
+          },
+          requireAuth: true,
+        }).catch(() => {});
+      }
 
       if (result.statusChanged) {
         await ensureOrderNotification(
@@ -707,14 +714,16 @@ export function AdminPortal({
         rider,
       });
 
-      void apiRequest<Order>(`/api/admin/orders/${order.id}`, {
-        method: 'PATCH',
-        body: {
-          action: 'assign_rider',
-          riderId: rider.id,
-        },
-        requireAuth: true,
-      }).catch(() => {});
+      if (!isNativeBundledApp()) {
+        void apiRequest<Order>(`/api/admin/orders/${order.id}`, {
+          method: 'PATCH',
+          body: {
+            action: 'assign_rider',
+            riderId: rider.id,
+          },
+          requireAuth: true,
+        }).catch(() => {});
+      }
 
       const runTag = Date.now().toString(36);
       // Notify newly assigned rider inside their private Rider Notification Center + Push
@@ -730,7 +739,7 @@ export function AdminPortal({
         orderNumber: order.orderNumber,
       });
 
-      if (rider.authUid || rider.uid) {
+      if (!isNativeBundledApp() && (rider.authUid || rider.uid)) {
         void apiRequest('/api/push/send', {
           method: 'POST',
           requireAuth: true,
@@ -815,14 +824,16 @@ export function AdminPortal({
         cancelReason: reason,
       });
 
-      void apiRequest<Order>(`/api/admin/orders/${cancelTarget.id}`, {
-        method: 'PATCH',
-        body: {
-          action: 'cancel',
-          cancelReason: reason,
-        },
-        requireAuth: true,
-      }).catch(() => {});
+      if (!isNativeBundledApp()) {
+        void apiRequest<Order>(`/api/admin/orders/${cancelTarget.id}`, {
+          method: 'PATCH',
+          body: {
+            action: 'cancel',
+            cancelReason: reason,
+          },
+          requireAuth: true,
+        }).catch(() => {});
+      }
 
       if (assignedRiderObj) {
         void createRiderNotificationInFirestore({
@@ -861,13 +872,15 @@ export function AdminPortal({
         action: 'collect_cod',
       });
 
-      void apiRequest<Order>(`/api/admin/orders/${order.id}`, {
-        method: 'PATCH',
-        body: {
-          action: 'collect_cod',
-        },
-        requireAuth: true,
-      }).catch(() => {});
+      if (!isNativeBundledApp()) {
+        void apiRequest<Order>(`/api/admin/orders/${order.id}`, {
+          method: 'PATCH',
+          body: {
+            action: 'collect_cod',
+          },
+          requireAuth: true,
+        }).catch(() => {});
+      }
 
       notify(`COD collection recorded for ${order.orderNumber}`);
     } catch (err) {
@@ -942,19 +955,36 @@ export function AdminPortal({
         isActive: areaForm.isActive,
       };
 
-      const saved = existingTarget
-        ? await apiRequest<DeliveryArea>(`/api/admin/delivery-areas/${existingTarget.id}`, {
-            method: 'PUT',
-            body: cleaned,
-            requireAuth: true,
-          })
-        : await apiRequest<DeliveryArea>('/api/admin/delivery-areas', {
-            method: 'POST',
-            body: cleaned,
-            requireAuth: true,
-          });
+      const nowIso = new Date().toISOString();
+      const saved: DeliveryArea = {
+        id: canonicalBarangayId,
+        ...cleaned,
+        createdAt: existingTarget?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      };
 
       await syncDeliveryAreaToFirestore(saved);
+
+      if (!isNativeBundledApp()) {
+        try {
+          if (existingTarget) {
+            await apiRequest<DeliveryArea>(`/api/admin/delivery-areas/${existingTarget.id}`, {
+              method: 'PUT',
+              body: cleaned,
+              requireAuth: true,
+            });
+          } else {
+            await apiRequest<DeliveryArea>('/api/admin/delivery-areas', {
+              method: 'POST',
+              body: cleaned,
+              requireAuth: true,
+            });
+          }
+        } catch (sqlErr) {
+          console.warn('Secondary SQL delivery area sync note (Firestore succeeded):', sqlErr);
+        }
+      }
+
       await onRefreshCatalog();
       setEditingArea(saved);
       setAreaForm({
@@ -997,24 +1027,41 @@ export function AdminPortal({
     setBusyId(canonicalBarangayId);
     try {
       const nextActive = !area.isActive;
-      const saved = await apiRequest<DeliveryArea>(`/api/admin/delivery-areas/${area.id}`, {
-        method: 'PUT',
-        body: {
-          barangayId: canonicalBarangayId,
-          barangayName: canonicalBarangay,
-          municipality: BAILEN_MUNICIPALITY,
-          province: BAILEN_PROVINCE,
-          city: BAILEN_MUNICIPALITY,
-          barangay: canonicalBarangay,
-          deliveryFee: area.deliveryFee,
-          feeConfigured: area.feeConfigured,
-          minOrderAmount: area.minOrderAmount,
-          estimatedTime: area.estimatedTime,
-          isActive: nextActive,
-        },
-        requireAuth: true,
-      });
+      const bodyPayload = {
+        barangayId: canonicalBarangayId,
+        barangayName: canonicalBarangay,
+        municipality: BAILEN_MUNICIPALITY,
+        province: BAILEN_PROVINCE,
+        city: BAILEN_MUNICIPALITY,
+        barangay: canonicalBarangay,
+        deliveryFee: area.deliveryFee,
+        feeConfigured: area.feeConfigured,
+        minOrderAmount: area.minOrderAmount,
+        estimatedTime: area.estimatedTime,
+        isActive: nextActive,
+      };
+      const nowIso = new Date().toISOString();
+      const saved: DeliveryArea = {
+        id: canonicalBarangayId,
+        ...bodyPayload,
+        createdAt: area.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+
       await syncDeliveryAreaToFirestore(saved);
+
+      if (!isNativeBundledApp()) {
+        try {
+          await apiRequest<DeliveryArea>(`/api/admin/delivery-areas/${area.id}`, {
+            method: 'PUT',
+            body: bodyPayload,
+            requireAuth: true,
+          });
+        } catch (sqlErr) {
+          console.warn('Secondary SQL delivery area toggle note (Firestore succeeded):', sqlErr);
+        }
+      }
+
       await onRefreshCatalog();
       if (
         editingArea &&
@@ -1100,15 +1147,27 @@ export function AdminPortal({
   const handleLoadSignatureMenu = async () => {
     setSeedingMenu(true);
     try {
-      await apiRequest<{ count: number }>('/api/admin/menu/seed', {
-        method: 'POST',
-        body: { items: SIGNATURE_MENU_SEEDS },
-        requireAuth: true,
-      });
       await seedDefaultCategoriesIfEmpty();
-      const freshItems = await apiRequest<MenuItem[]>('/api/menu');
-      for (const dish of freshItems) {
-        await saveMenuItemToFirestore(dish);
+      const nowIso = new Date().toISOString();
+      for (const seed of SIGNATURE_MENU_SEEDS) {
+        await saveMenuItemToFirestore({
+          ...seed,
+          customizationEnabled: false,
+          customizationGroups: [],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+      if (!isNativeBundledApp()) {
+        try {
+          await apiRequest<{ count: number }>('/api/admin/menu/seed', {
+            method: 'POST',
+            body: { items: SIGNATURE_MENU_SEEDS },
+            requireAuth: true,
+          });
+        } catch (sqlErr) {
+          console.warn('Secondary SQL signature menu seed note (Firestore succeeded):', sqlErr);
+        }
       }
       await onRefreshCatalog();
       notify(`Published ${SIGNATURE_MENU_SEEDS.length} signature BUHKARI HOUSE dishes live to customers.`);
@@ -1149,12 +1208,15 @@ export function AdminPortal({
 
     setBusyId(editingMenu ? editingMenu.id : 'new_dish');
     try {
+      const rawCategory = sanitizeStr(menuForm.category, 40) || categoryOptions[0] || 'Bukhari';
       const cleaned = {
         name: sanitizeStr(menuForm.name, FIELD_LIMITS.menuName),
-        category: sanitizeStr(menuForm.category, 40) || categoryOptions[0] || 'Bukhari',
+        category: rawCategory.length >= 2 ? rawCategory : 'Bukhari',
         description: sanitizeStr(menuForm.description, FIELD_LIMITS.menuDescription),
         price: Number(price.toFixed(2)),
-        servingSize: sanitizeStr(menuForm.servingSize || 'Good for 1', FIELD_LIMITS.servingSize),
+        servingSize:
+          sanitizeStr(menuForm.servingSize || 'Good for 1', FIELD_LIMITS.servingSize) ||
+          'Good for 1',
         imageUrl: sanitizeStr(menuForm.imageUrl, FIELD_LIMITS.imageUrl),
         isAvailable: menuForm.isAvailable,
         isFeatured: menuForm.isFeatured,
@@ -1162,31 +1224,47 @@ export function AdminPortal({
         customizationEnabled: Boolean(menuForm.customizationEnabled),
         customizationGroups: normalizedGroups,
       };
-      if (editingMenu) {
-        const updated = await apiRequest<MenuItem>(`/api/admin/menu/${editingMenu.id}`, {
-          method: 'PUT',
-          body: cleaned,
-          requireAuth: true,
-        });
-        await saveMenuItemToFirestore({
-          ...updated,
-          customizationEnabled: cleaned.customizationEnabled,
-          customizationGroups: cleaned.customizationGroups,
-        });
-        notify(`Updated "${cleaned.name}" — synced live to Customer Page.`);
-      } else {
-        const created = await apiRequest<MenuItem>('/api/admin/menu', {
-          method: 'POST',
-          body: cleaned,
-          requireAuth: true,
-        });
-        await saveMenuItemToFirestore({
-          ...created,
-          customizationEnabled: cleaned.customizationEnabled,
-          customizationGroups: cleaned.customizationGroups,
-        });
-        notify(`Added "${cleaned.name}" — synced live to Customer Page.`);
+      const itemId = editingMenu
+        ? editingMenu.id
+        : `dish_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+      const nowIso = new Date().toISOString();
+      const itemToSave: MenuItem = {
+        id: itemId,
+        ...cleaned,
+        createdAt: editingMenu?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+
+      // Write directly to shared Firebase Firestore first so Android APK & all live customer devices sync immediately
+      await saveMenuItemToFirestore(itemToSave);
+
+      // Best-effort secondary mirror to Cloud SQL when running with web backend attached
+      if (!isNativeBundledApp()) {
+        try {
+          if (editingMenu) {
+            await apiRequest<MenuItem>(`/api/admin/menu/${itemId}`, {
+              method: 'PUT',
+              body: cleaned,
+              requireAuth: true,
+            });
+          } else {
+            await apiRequest<MenuItem>('/api/admin/menu', {
+              method: 'POST',
+              body: { id: itemId, ...cleaned },
+              requireAuth: true,
+            });
+          }
+        } catch (sqlErr) {
+          console.warn('Secondary SQL menu sync note (Firestore succeeded):', sqlErr);
+        }
       }
+
+      notify(
+        editingMenu
+          ? `Updated "${cleaned.name}" — synced live to Customer Page.`
+          : `Added "${cleaned.name}" — synced live to Customer Page.`
+      );
       await onRefreshCatalog();
       setEditingMenu(null);
       if (dishPhotoInputRef.current) {
@@ -1215,28 +1293,39 @@ export function AdminPortal({
   const toggleMenuAvailability = async (item: MenuItem) => {
     setBusyId(item.id);
     try {
-      const updated = await apiRequest<MenuItem>(`/api/admin/menu/${item.id}`, {
-        method: 'PUT',
-        body: {
-          name: item.name,
-          category: item.category,
-          description: item.description,
-          price: item.price,
-          servingSize: item.servingSize,
-          imageUrl: item.imageUrl,
-          isAvailable: !item.isAvailable,
-          isFeatured: item.isFeatured,
-          sortOrder: item.sortOrder,
-          customizationEnabled: Boolean(item.customizationEnabled),
-          customizationGroups: normalizeCustomizationGroups(item.customizationGroups),
-        },
-        requireAuth: true,
-      });
-      await saveMenuItemToFirestore({
-        ...updated,
+      const normalizedGroups = normalizeCustomizationGroups(item.customizationGroups);
+      const updatedItem: MenuItem = {
+        ...item,
+        isAvailable: !item.isAvailable,
         customizationEnabled: Boolean(item.customizationEnabled),
-        customizationGroups: normalizeCustomizationGroups(item.customizationGroups),
-      });
+        customizationGroups: normalizedGroups,
+      };
+      await saveMenuItemToFirestore(updatedItem);
+
+      if (!isNativeBundledApp()) {
+        try {
+          await apiRequest<MenuItem>(`/api/admin/menu/${item.id}`, {
+            method: 'PUT',
+            body: {
+              name: item.name,
+              category: item.category,
+              description: item.description,
+              price: item.price,
+              servingSize: item.servingSize,
+              imageUrl: item.imageUrl,
+              isAvailable: !item.isAvailable,
+              isFeatured: item.isFeatured,
+              sortOrder: item.sortOrder,
+              customizationEnabled: Boolean(item.customizationEnabled),
+              customizationGroups: normalizedGroups,
+            },
+            requireAuth: true,
+          });
+        } catch (sqlErr) {
+          console.warn('Secondary SQL menu toggle note (Firestore succeeded):', sqlErr);
+        }
+      }
+
       await onRefreshCatalog();
       notify(
         !item.isAvailable
@@ -1253,11 +1342,17 @@ export function AdminPortal({
   const deleteMenuItem = async (item: MenuItem) => {
     setBusyId(item.id);
     try {
-      await apiRequest<{ ok: boolean }>(`/api/admin/menu/${item.id}`, {
-        method: 'DELETE',
-        requireAuth: true,
-      });
       await deleteMenuItemFromFirestore(item.id);
+      if (!isNativeBundledApp()) {
+        try {
+          await apiRequest<{ ok: boolean }>(`/api/admin/menu/${item.id}`, {
+            method: 'DELETE',
+            requireAuth: true,
+          });
+        } catch (sqlErr) {
+          console.warn('Secondary SQL menu delete note (Firestore succeeded):', sqlErr);
+        }
+      }
       if (editingMenu?.id === item.id) {
         setEditingMenu(null);
       }
