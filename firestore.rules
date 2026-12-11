@@ -957,6 +957,23 @@ service cloud.firestore {
                 ])
               )
             )
+          ) ||
+          // Tier 3: Customer self-cancellation ONLY while order is still pending ('placed') and unconfirmed
+          (
+            existing().customerId == request.auth.uid &&
+            existing().status == 'placed' &&
+            (!('orderStatus' in existing()) || existing().orderStatus == 'placed') &&
+            existing().paymentStatus == 'pending_collection' &&
+            incoming().status == 'cancelled' &&
+            incoming().orderStatus == 'cancelled' &&
+            incoming().paymentStatus == 'pending_collection' &&
+            isStringBetween(incoming().cancelReason, 1, 240) &&
+            incoming().cancelledAt == request.time &&
+            incoming().statusHistory is list &&
+            incoming().statusHistory.size() <= 40 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'orderStatus', 'cancelReason', 'cancelledAt', 'statusHistory', 'updatedAt'
+            ])
           )
         );
 

@@ -1751,6 +1751,78 @@ export async function adminUpdateOrder(params: {
   }
 }
 
+export async function customerCancelPendingOrder(params: {
+  orderId: string;
+  customerId: string;
+  cancelReason?: string;
+}) {
+  try {
+    const cleanId = clampStr(params.orderId, 128);
+    const reason = clampStr(
+      params.cancelReason?.trim() || 'Cancelled by customer before confirmation',
+      200
+    );
+
+    const updated = await sqlDb.transaction(async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, cleanId), eq(orders.customerId, params.customerId)))
+        .limit(1);
+
+      if (!existing) {
+        throw new ApiBusinessError(404, 'Order not found.');
+      }
+
+      if (existing.status !== 'placed') {
+        throw new ApiBusinessError(
+          409,
+          existing.status === 'cancelled'
+            ? 'This order has already been cancelled.'
+            : 'This order has already been confirmed by BUHKARI HOUSE and can no longer be cancelled.'
+        );
+      }
+
+      const [row] = await tx
+        .update(orders)
+        .set({
+          status: 'cancelled',
+          cancelReason: reason,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(orders.id, existing.id),
+            eq(orders.customerId, params.customerId),
+            eq(orders.status, 'placed')
+          )
+        )
+        .returning();
+
+      if (!row) {
+        throw new ApiBusinessError(
+          409,
+          'This order has already been confirmed by BUHKARI HOUSE and can no longer be cancelled.'
+        );
+      }
+
+      await tx.insert(orderStatusHistory).values({
+        orderId: existing.id,
+        status: 'cancelled',
+        note: clampStr(`Cancelled by customer: ${reason}`, 200),
+        timestampMs: Date.now(),
+        actorRole: 'customer',
+      });
+      return row;
+    });
+
+    const [hydrated] = await hydrateOrders([updated]);
+    return hydrated;
+  } catch (error) {
+    wrapDbError('customerCancelPendingOrder', error);
+  }
+}
+
 // === Rider Sequential Order Transitions ===
 
 export async function riderUpdateOrder(params: {

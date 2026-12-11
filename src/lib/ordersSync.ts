@@ -6,6 +6,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -589,6 +590,87 @@ export interface OrderUpdateResult {
   updatedOrder: Order;
   previousStatus: OrderStatus;
   statusChanged: boolean;
+}
+
+/**
+ * Customer atomically cancels their own pending order in shared Firestore `/orders/{orderId}`.
+ * Uses a Firestore transaction so if the admin confirmed the order moments earlier,
+ * cancellation is rejected cleanly and never overwrites a confirmed order.
+ */
+export async function customerCancelPendingOrderInFirestore(params: {
+  order: Order;
+  customerUid: string;
+  cancelReason?: string;
+}): Promise<Order> {
+  const { order, customerUid } = params;
+  const cleanReason = sanitizeStr(
+    params.cancelReason?.trim() || 'Cancelled by customer before confirmation',
+    FIELD_LIMITS.cancelReason
+  );
+  const ref = doc(db, 'orders', order.id);
+  const nowMs = Date.now();
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) {
+        throw new Error('Order could not be found. Please refresh your orders.');
+      }
+
+      const current = normalizeFirestoreOrder(snap.id, snap.data() as Record<string, unknown>);
+      if (current.customerId !== customerUid) {
+        throw new Error('You do not have permission to cancel this order.');
+      }
+      if (current.status !== 'placed') {
+        throw new Error(
+          current.status === 'cancelled'
+            ? 'This order has already been cancelled.'
+            : 'This order has already been confirmed by BUHKARI HOUSE and can no longer be cancelled.'
+        );
+      }
+
+      const nextHistory: StatusHistoryEntry[] = [
+        ...current.statusHistory,
+        {
+          status: 'cancelled' as const,
+          timestampMs: nowMs,
+          note: sanitizeStr(`Cancelled by customer: ${cleanReason}`, FIELD_LIMITS.historyNote),
+          actorUid: customerUid,
+          actorRole: 'customer' as const,
+        },
+      ].slice(-40);
+
+      tx.update(ref, {
+        status: 'cancelled',
+        orderStatus: 'cancelled',
+        cancelReason: cleanReason,
+        cancelledAt: serverTimestamp(),
+        statusHistory: nextHistory,
+        updatedAt: serverTimestamp(),
+      });
+
+      return {
+        ...current,
+        status: 'cancelled',
+        orderStatus: 'cancelled',
+        cancelReason: cleanReason,
+        cancelledAt: nowMs,
+        statusHistory: nextHistory,
+        updatedAt: nowMs,
+      };
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('already been confirmed') ||
+        error.message.includes('already been cancelled') ||
+        error.message.includes('could not be found') ||
+        error.message.includes('do not have permission'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+  }
 }
 
 /**

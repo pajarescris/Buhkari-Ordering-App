@@ -73,6 +73,7 @@ import {
   saveCustomerNotificationSettings,
 } from '../lib/messaging';
 import {
+  customerCancelPendingOrderInFirestore,
   mergeOrdersWithFirestorePriority,
   reconcileCustomerPlacedOrdersToFirestore,
   subscribeToCustomerOrders,
@@ -295,6 +296,9 @@ export function CustomerPortal({
   const [orderSyncWarning, setOrderSyncWarning] = useState<string | null>(null);
   const [retryingOrderSync, setRetryingOrderSync] = useState(false);
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
+  const [cancelOrderTarget, setCancelOrderTarget] = useState<Order | null>(null);
+  const [cancelOrderReason, setCancelOrderReason] = useState('');
+  const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(null);
   const prevStatusesRef = useRef<Record<string, OrderStatus>>({});
   const ordersBaselineLoadedRef = useRef(false);
 
@@ -1024,6 +1028,13 @@ export function CustomerPortal({
       setCustomizingProduct(null);
       return true;
     }
+    if (cancelOrderTarget) {
+      if (!cancellingOrderId) {
+        setCancelOrderTarget(null);
+        setCancelOrderReason('');
+      }
+      return true;
+    }
     if (showAuthModal) {
       setShowAuthModal(false);
       return true;
@@ -1051,6 +1062,91 @@ export function CustomerPortal({
     }
     return false;
   });
+
+  // Auto-close the Cancel Order dialog immediately if the Admin confirms the order in real time
+  useEffect(() => {
+    if (!cancelOrderTarget) return;
+    const live = orders.find((o) => o.id === cancelOrderTarget.id);
+    if (!live) return;
+    if (live.status !== 'placed') {
+      setCancelOrderTarget(null);
+      setCancelOrderReason('');
+      if (live.status !== 'cancelled') {
+        showToast(
+          'Order Already Confirmed',
+          `Order ${live.orderNumber} was just confirmed by BUHKARI HOUSE and can no longer be cancelled.`,
+          'info'
+        );
+      }
+    }
+  }, [cancelOrderTarget, orders, showToast]);
+
+  const openCancelOrderDialog = (order: Order) => {
+    if (order.status !== 'placed') return;
+    pushAndroidHistoryState(`cancel_order_${order.id}`);
+    setCancelOrderTarget(order);
+    setCancelOrderReason('');
+  };
+
+  const handleConfirmCustomerCancelOrder = async () => {
+    if (!user || !cancelOrderTarget) return;
+    const target = cancelOrderTarget;
+    const live = orders.find((o) => o.id === target.id) || target;
+    if (live.status !== 'placed') {
+      setCancelOrderTarget(null);
+      setCancelOrderReason('');
+      showToast(
+        'Cannot Cancel Order',
+        'This order has already been confirmed by BUHKARI HOUSE and can no longer be cancelled.',
+        'error'
+      );
+      return;
+    }
+
+    const reason = sanitizeStr(
+      cancelOrderReason.trim() || 'Cancelled by customer before confirmation',
+      FIELD_LIMITS.cancelReason
+    );
+    setCancellingOrderId(target.id);
+    try {
+      const updated = await customerCancelPendingOrderInFirestore({
+        order: live,
+        customerUid: user.uid,
+        cancelReason: reason,
+      });
+
+      setFirestoreOrders((prev) =>
+        prev.some((o) => o.id === updated.id)
+          ? prev.map((o) => (o.id === updated.id ? updated : o))
+          : [updated, ...prev]
+      );
+
+      if (!isNativeBundledApp()) {
+        void apiRequest<Order>(`/api/orders/${encodeURIComponent(target.id)}/cancel`, {
+          method: 'POST',
+          requireAuth: true,
+          body: { cancelReason: reason },
+        }).catch(() => {});
+      }
+
+      setCancelOrderTarget(null);
+      setCancelOrderReason('');
+      showToast(
+        'Order Cancelled',
+        `Order ${target.orderNumber} has been cancelled.`,
+        'success'
+      );
+    } catch (err) {
+      const msg = formatUserFriendlyError(err);
+      if (msg.toLowerCase().includes('already been confirmed')) {
+        setCancelOrderTarget(null);
+        setCancelOrderReason('');
+      }
+      showToast('Unable to Cancel Order', msg, 'error');
+    } finally {
+      setCancellingOrderId(null);
+    }
+  };
 
   const navigateTab = (tab: CustomerTab) => {
     if (tab !== activeTab) {
@@ -3278,6 +3374,8 @@ export function CustomerPortal({
                   <OrderDetailView
                     order={selectedOrder}
                     onBack={() => setSelectedOrderId(null)}
+                    onRequestCancel={openCancelOrderDialog}
+                    cancelling={cancellingOrderId === selectedOrder.id}
                   />
                 ) : (
                   <>
@@ -3322,65 +3420,89 @@ export function CustomerPortal({
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {orders.map((order) => {
                       const meta = ORDER_STATUS_META[order.status];
+                      const canCustomerCancel = order.status === 'placed';
                       return (
-                        <button
+                        <div
                           key={order.id}
-                          type="button"
-                          onClick={() => {
-                            pushAndroidHistoryState(`order_${order.id}`);
-                            setSelectedOrderId(order.id);
-                          }}
-                          className="text-left bg-white border border-zinc-200 rounded-2xl p-5 hover:border-zinc-400 transition-colors space-y-4"
+                          className="bg-white border border-zinc-200 rounded-2xl hover:border-zinc-400 transition-colors flex flex-col justify-between overflow-hidden"
                         >
-                          <div className="flex items-start justify-between gap-3">
-                            <div>
-                              <p className="font-mono-num text-sm font-bold text-zinc-900">
-                                {order.orderNumber}
-                              </p>
-                              <p className="text-xs text-zinc-500 mt-0.5">
-                                {formatDateTime(order.createdAt)} · Cash on Delivery
-                              </p>
-                            </div>
-                            <span
-                              className={`text-xs font-semibold ${
-                                order.status === 'cancelled'
-                                  ? 'text-red-700'
-                                  : order.status === 'delivered'
-                                  ? 'text-emerald-700'
-                                  : 'text-[#991B1B]'
-                              }`}
-                            >
-                              {meta.label}
-                            </span>
-                          </div>
-
-                          <div className="text-xs text-zinc-600 space-y-1">
-                            <p className="truncate">
-                              {order.items
-                                .map((i) => `${i.quantity}× ${i.name}`)
-                                .join(', ')}
-                            </p>
-                            <p className="text-zinc-500 truncate">
-                              Deliver to: Brgy. {order.deliveryAddress.barangay},{' '}
-                              {order.deliveryAddress.city}
-                            </p>
-                          </div>
-
-                          <div className="flex items-center justify-between pt-3 border-t border-zinc-100">
-                            <div className="text-xs text-zinc-500">
-                              COD Status:{' '}
-                              <span className="font-semibold text-zinc-800">
-                                {order.paymentStatus === 'collected'
-                                  ? 'Payment Collected'
-                                  : 'Pending Collection'}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              pushAndroidHistoryState(`order_${order.id}`);
+                              setSelectedOrderId(order.id);
+                            }}
+                            className="w-full text-left p-5 space-y-4"
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div>
+                                <p className="font-mono-num text-sm font-bold text-zinc-900">
+                                  {order.orderNumber}
+                                </p>
+                                <p className="text-xs text-zinc-500 mt-0.5">
+                                  {formatDateTime(order.createdAt)} · Cash on Delivery
+                                </p>
+                              </div>
+                              <span
+                                className={`text-xs font-semibold ${
+                                  order.status === 'cancelled'
+                                    ? 'text-red-700'
+                                    : order.status === 'delivered'
+                                    ? 'text-emerald-700'
+                                    : 'text-[#991B1B]'
+                                }`}
+                              >
+                                {meta.label}
                               </span>
                             </div>
-                            <div className="flex items-center gap-1.5 font-mono-num text-base font-bold text-zinc-900">
-                              <span>{formatPHP(order.totalAmount)}</span>
-                              <ChevronRight className="w-4 h-4 text-zinc-400" />
+
+                            <div className="text-xs text-zinc-600 space-y-1">
+                              <p className="truncate">
+                                {order.items
+                                  .map((i) => `${i.quantity}× ${i.name}`)
+                                  .join(', ')}
+                              </p>
+                              <p className="text-zinc-500 truncate">
+                                Deliver to: Brgy. {order.deliveryAddress.barangay},{' '}
+                                {order.deliveryAddress.city}
+                              </p>
                             </div>
-                          </div>
-                        </button>
+
+                            <div className="flex items-center justify-between pt-3 border-t border-zinc-100">
+                              <div className="text-xs text-zinc-500">
+                                COD Status:{' '}
+                                <span className="font-semibold text-zinc-800">
+                                  {order.paymentStatus === 'collected'
+                                    ? 'Payment Collected'
+                                    : 'Pending Collection'}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 font-mono-num text-base font-bold text-zinc-900">
+                                <span>{formatPHP(order.totalAmount)}</span>
+                                <ChevronRight className="w-4 h-4 text-zinc-400" />
+                              </div>
+                            </div>
+                          </button>
+
+                          {canCustomerCancel && (
+                            <div className="px-5 pb-4 pt-0 flex items-center justify-between gap-3">
+                              <span className="text-[11px] text-zinc-500">
+                                Waiting for restaurant confirmation
+                              </span>
+                              <button
+                                type="button"
+                                disabled={cancellingOrderId === order.id}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openCancelOrderDialog(order);
+                                }}
+                                className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-red-200 bg-red-50/70 text-xs font-semibold text-[#991B1B] hover:bg-red-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                              >
+                                {cancellingOrderId === order.id ? 'Cancelling...' : 'Cancel Order'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
@@ -4647,13 +4769,105 @@ export function CustomerPortal({
           onConfirm={handleConfirmCustomization}
         />
       )}
+
+      {/* Customer Pending Order Cancellation Modal */}
+      {cancelOrderTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cancel-order-modal-title"
+        >
+          <div className="w-full max-w-md bg-white rounded-2xl border border-zinc-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2
+                  id="cancel-order-modal-title"
+                  className="font-display text-xl font-bold text-zinc-900"
+                >
+                  Cancel Pending Order?
+                </h2>
+                <p className="text-xs text-zinc-500 mt-1">
+                  Order <span className="font-mono-num font-semibold text-zinc-800">{cancelOrderTarget.orderNumber}</span> · {formatPHP(cancelOrderTarget.totalAmount)}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(cancellingOrderId)}
+                onClick={() => {
+                  setCancelOrderTarget(null);
+                  setCancelOrderReason('');
+                }}
+                aria-label="Close cancel order dialog"
+                className="w-9 h-9 rounded-xl border border-zinc-200 flex items-center justify-center text-zinc-500 hover:text-zinc-800 disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-sm text-zinc-600 leading-relaxed">
+              You can cancel this order while it is still waiting for confirmation from BUHKARI HOUSE. Once confirmed by the kitchen, cancellation is no longer available.
+            </p>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-semibold text-zinc-700">
+                Reason for cancellation (optional)
+              </span>
+              <input
+                type="text"
+                maxLength={180}
+                value={cancelOrderReason}
+                onChange={(e) => setCancelOrderReason(e.target.value)}
+                placeholder="e.g., Changed my mind or need to edit items"
+                disabled={Boolean(cancellingOrderId)}
+                className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B] disabled:bg-zinc-50"
+              />
+            </label>
+
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={Boolean(cancellingOrderId)}
+                onClick={() => {
+                  setCancelOrderTarget(null);
+                  setCancelOrderReason('');
+                }}
+                className="min-h-[44px] px-4 py-2.5 rounded-xl border border-zinc-200 text-sm font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+              >
+                Keep Order
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(cancellingOrderId)}
+                onClick={() => void handleConfirmCustomerCancelOrder()}
+                className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#991B1B] text-white text-sm font-semibold hover:bg-[#7F1D1D] disabled:opacity-50"
+              >
+                {cancellingOrderId === cancelOrderTarget.id
+                  ? 'Cancelling Order...'
+                  : 'Confirm Cancel Order'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-function OrderDetailView({ order, onBack }: { order: Order; onBack: () => void }) {
+function OrderDetailView({
+  order,
+  onBack,
+  onRequestCancel,
+  cancelling,
+}: {
+  order: Order;
+  onBack: () => void;
+  onRequestCancel: (order: Order) => void;
+  cancelling: boolean;
+}) {
   const currentMeta = ORDER_STATUS_META[order.status];
   const isCancelled = order.status === 'cancelled';
+  const canCustomerCancel = order.status === 'placed';
 
   return (
     <div className="max-w-3xl mx-auto space-y-6">
@@ -4766,6 +4980,26 @@ function OrderDetailView({ order, onBack }: { order: Order; onBack: () => void }
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {/* Cancel Order Action — visible ONLY while order is pending ('placed') and unconfirmed */}
+        {canCustomerCancel && (
+          <div className="bg-red-50/60 border border-red-200/80 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-sm font-semibold text-zinc-900">Need to cancel this order?</p>
+              <p className="text-xs text-zinc-600">
+                Available only while your order is still pending confirmation from BUHKARI HOUSE.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={cancelling}
+              onClick={() => onRequestCancel(order)}
+              className="min-h-[44px] px-4 py-2 rounded-xl border border-red-300 bg-white text-xs font-bold text-[#991B1B] hover:bg-red-50 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              {cancelling ? 'Cancelling...' : 'Cancel Order'}
+            </button>
           </div>
         )}
 

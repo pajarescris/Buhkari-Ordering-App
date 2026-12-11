@@ -17,6 +17,7 @@ import {
   ApiBusinessError,
   checkRegistrationAvailability,
   createServerValidatedOrder,
+  customerCancelPendingOrder,
   deleteAdSlideById,
   deleteDeliveryAreaById,
   deleteMenuItemById,
@@ -560,6 +561,19 @@ async function startServer() {
       });
     } catch (error) {
       handleRouteError(res, error, 'Failed to place delivery order.');
+    }
+  });
+
+  app.post('/api/orders/:id/cancel', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const updated = await customerCancelPendingOrder({
+        orderId: String(req.params.id),
+        customerId: req.user!.uid,
+        cancelReason: typeof req.body?.cancelReason === 'string' ? req.body.cancelReason : undefined,
+      });
+      res.json(updated);
+    } catch (error) {
+      handleRouteError(res, error, 'Failed to cancel pending order.');
     }
   });
 
