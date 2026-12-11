@@ -89,8 +89,17 @@ jobs:
           rm -rf android
           npx cap add android
           if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > android/app/google-services.json
-            echo "Wrote android/app/google-services.json from secret."
+            node -e '
+              const fs = require("fs");
+              const raw = (process.env.GOOGLE_SERVICES_JSON_BASE64 || "").trim();
+              let text = raw;
+              if (!raw.startsWith("{")) {
+                text = Buffer.from(raw.replace(/\s+/g, ""), "base64").toString("utf8").trim();
+              }
+              JSON.parse(text);
+              fs.writeFileSync("android/app/google-services.json", text + "\n", "utf8");
+              console.log("Wrote valid android/app/google-services.json from secret.");
+            '
           else
             echo "No GOOGLE_SERVICES_JSON_BASE64 secret configured; native local notifications remain active."
           fi
