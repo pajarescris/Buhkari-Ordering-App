@@ -1076,25 +1076,45 @@ export function subscribeToAllAdminOrders(
   onOrders: (orders: Order[]) => void,
   onError?: (err: unknown) => void
 ): () => void {
-  const q = query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(250));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const deduped = new Map<string, Order>();
-      for (const d of snap.docs) {
-        const normalized = normalizeFirestoreOrder(d.id, d.data() as Record<string, unknown>);
-        deduped.set(normalized.id, normalized);
-      }
-      const list = Array.from(deduped.values()).sort(
-        (a, b) => getOrderSortMs(b) - getOrderSortMs(a)
-      );
-      onOrders(list);
-    },
+  let activeUnsub: (() => void) | null = null;
+  let disposed = false;
+
+  const handleSnap = (snap: { docs: Array<{ id: string; data: () => Record<string, unknown> }> }) => {
+    const deduped = new Map<string, Order>();
+    for (const d of snap.docs) {
+      const normalized = normalizeFirestoreOrder(d.id, d.data());
+      deduped.set(normalized.id, normalized);
+    }
+    const list = Array.from(deduped.values()).sort(
+      (a, b) => getOrderSortMs(b) - getOrderSortMs(a)
+    );
+    onOrders(list);
+  };
+
+  const orderedQuery = query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(250));
+  activeUnsub = onSnapshot(
+    orderedQuery,
+    (snap) => handleSnap(snap),
     (err) => {
-      if (onError) onError(err);
-      else console.error('Admin Live Delivery Queue listener error:', err);
+      if (disposed) return;
+      console.warn('Admin ordered Live Delivery Queue listener fell back to unordered query:', err);
+      const fallbackQuery = query(collection(db, 'orders'), limit(250));
+      activeUnsub = onSnapshot(
+        fallbackQuery,
+        (snap) => handleSnap(snap),
+        (fallbackErr) => {
+          if (disposed) return;
+          if (onError) onError(fallbackErr);
+          else console.error('Admin Live Delivery Queue listener error:', fallbackErr);
+        }
+      );
     }
   );
+
+  return () => {
+    disposed = true;
+    if (activeUnsub) activeUnsub();
+  };
 }
 
 /**

@@ -432,8 +432,14 @@ export async function ensureOrderNotification(
   const ref = doc(db, 'NOTIFICATIONS', notifId);
 
   try {
-    const existingSnap = await getDoc(ref);
-    if (existingSnap.exists()) return false;
+    if (status !== 'placed') {
+      try {
+        const existingSnap = await getDoc(ref);
+        if (existingSnap.exists()) return false;
+      } catch {
+        // Non-admin callers cannot read a non-existent notification doc before creating it
+      }
+    }
 
     const copy = buildOrderNotificationCopy(order.orderNumber, status, {
       riderName: order.riderName,

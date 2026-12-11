@@ -1,0 +1,98 @@
+#!/usr/bin/env node
+import fs from 'fs';
+import path from 'path';
+
+const rootDir = process.cwd();
+const androidDir = path.join(rootDir, 'android');
+const manifestPath = path.join(androidDir, 'app', 'src', 'main', 'AndroidManifest.xml');
+const buildGradlePath = path.join(androidDir, 'app', 'build.gradle');
+const resDir = path.join(androidDir, 'app', 'src', 'main', 'res');
+
+if (!fs.existsSync(manifestPath)) {
+  console.error('AndroidManifest.xml not found at:', manifestPath);
+  process.exit(1);
+}
+
+// 1. Patch AndroidManifest.xml with GPS, Notification, and Google Maps / Phone intent queries
+let manifest = fs.readFileSync(manifestPath, 'utf8');
+
+const requiredPermissions = [
+  'android.permission.INTERNET',
+  'android.permission.ACCESS_COARSE_LOCATION',
+  'android.permission.ACCESS_FINE_LOCATION',
+  'android.permission.POST_NOTIFICATIONS',
+];
+
+for (const perm of requiredPermissions) {
+  if (!manifest.includes(perm)) {
+    manifest = manifest.replace(
+      '<application',
+      `    <uses-permission android:name="${perm}" />\n\n    <application`
+    );
+  }
+}
+
+if (!manifest.includes('android.hardware.location.gps')) {
+  manifest = manifest.replace(
+    '<application',
+    `    <uses-feature android:name="android.hardware.location.gps" android:required="false" />\n\n    <application`
+  );
+}
+
+if (!manifest.includes('<queries>')) {
+  const queriesBlock = `    <queries>
+        <package android:name="com.google.android.apps.maps" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="geo" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DIAL" />
+            <data android:scheme="tel" />
+        </intent>
+    </queries>\n\n    <application`;
+  manifest = manifest.replace('<application', queriesBlock);
+}
+
+fs.writeFileSync(manifestPath, manifest, 'utf8');
+console.log('Updated AndroidManifest.xml with location, notification, and navigation permissions.');
+
+// 2. Bump versionCode / versionName from GitHub Actions run number when provided
+const runNumber = Number.parseInt(process.env.ANDROID_VERSION_CODE || process.env.GITHUB_RUN_NUMBER || '', 10);
+if (Number.isFinite(runNumber) && runNumber > 0 && fs.existsSync(buildGradlePath)) {
+  let gradle = fs.readFileSync(buildGradlePath, 'utf8');
+  gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${runNumber}`);
+  const versionName = process.env.ANDROID_VERSION_NAME || `1.0.${runNumber}`;
+  gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${versionName}"`);
+  fs.writeFileSync(buildGradlePath, gradle, 'utf8');
+  console.log(`Updated build.gradle versionCode=${runNumber}, versionName=${versionName}`);
+}
+
+// 3. Apply BUHKARI HOUSE icon to Android mipmap folders and dark gold-theme adaptive background
+const sourceIcon = path.join(rootDir, 'public', 'pwa-512x512.png');
+if (fs.existsSync(sourceIcon) && fs.existsSync(resDir)) {
+  const mipmapDirs = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
+  for (const dirName of mipmapDirs) {
+    const targetDir = path.join(resDir, dirName);
+    if (!fs.existsSync(targetDir)) continue;
+    for (const fileName of ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']) {
+      const dest = path.join(targetDir, fileName);
+      if (fs.existsSync(dest)) {
+        fs.copyFileSync(sourceIcon, dest);
+      }
+    }
+  }
+
+  const bgColorsPath = path.join(resDir, 'values', 'ic_launcher_background.xml');
+  if (fs.existsSync(bgColorsPath)) {
+    const bgXml = fs
+      .readFileSync(bgColorsPath, 'utf8')
+      .replace(/#[0-9a-fA-F]{6,8}/, '#141416');
+    fs.writeFileSync(bgColorsPath, bgXml, 'utf8');
+  }
+  console.log('Applied BUHKARI HOUSE launcher icon and #141416 adaptive background.');
+}

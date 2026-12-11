@@ -1,75 +1,66 @@
-# BUHKARI HOUSE — Android Studio & APK Build Guide
+# BUHKARI HOUSE — Android APK Build Guide (GitHub Actions & Android Studio)
 
-This application is a mobile-first React + Vite + Firebase application pre-configured with **Capacitor** (`capacitor.config.ts`) and native Android hardware back-button support (`@capacitor/app`).
+This application is pre-configured with **Capacitor** (`capacitor.config.ts`), native Android hardware back-button support (`@capacitor/app`), GPS location & Google Maps navigation intents (`scripts/configure-android-manifest.mjs`), and an automated **GitHub Actions** workflow (`.github/workflows/build-android-apk.yml`) that compiles installable Android `.apk` files directly in the cloud.
 
-> **Note:** No APK file is pre-built inside the web preview environment. Follow the steps below on a workstation with **Node.js 20+**, **JDK 17+**, and **Android Studio** installed to generate the Android Studio project and build your Debug or Release APK.
+---
 
-## 1. Prerequisites
+## Option 1 (Recommended — No Android Studio Required): Build APK via GitHub Actions
 
-- Node.js 20+ and npm
-- Java Development Kit (JDK) 17 or 21
-- Android Studio (Ladybug or newer) with Android SDK Platform 34+
+You can build an installable APK for **BUHKARI HOUSE (Customer & Admin App)**, **BUHKARI Rider (Rider Portal)**, or **both at once** directly on GitHub for free:
 
-## 2. Install Dependencies & Build Web Bundle
+### Step 1: Export / Push This Project to GitHub
+1. In AI Studio, click **Save / Export to GitHub** (or push this repository to your GitHub account).
+2. Make sure the `.github/workflows/build-android-apk.yml` file is included in your repository's default branch (`main`).
+
+### Step 2: Run the Android APK Workflow on GitHub
+1. Open your GitHub repository in a browser and click the **Actions** tab.
+2. In the left sidebar, click **Build Android APK (BUHKARI HOUSE)**.
+3. Click the **Run workflow** dropdown button on the right:
+   - **Which Android APK to build**:
+     - `customer` — builds **BUHKARI HOUSE** (`com.buhkarihouse.delivery`)
+     - `rider` — builds **BUHKARI Rider** (`com.buhkarihouse.rider`, opens directly to `/rider`)
+     - `both` — builds both APKs in parallel!
+   - **Live published BUHKARI HOUSE URL**: Keep the pre-filled published HTTPS URL (or replace it with your own custom domain if you deploy elsewhere). Using your live HTTPS URL ensures `/api/*`, Cloud SQL orders, Firestore real-time sync, and Google Maps pin picking all work seamlessly inside the APK.
+   - **APK build type**: Choose `debug` for an immediately installable APK (no keystore required), or `release` if you have configured signing secrets below.
+4. Click the green **Run workflow** button and wait about **3–5 minutes**.
+
+### Step 3: Download & Install the APK on Android
+1. Click the completed workflow run (green checkmark).
+2. Scroll down to **Artifacts** and download:
+   - `buhkari-customer-debug-apk` → unzip to get `buhkari-house-debug-v1.0.x.apk`
+   - `buhkari-rider-debug-apk` → unzip to get `buhkari-rider-debug-v1.0.x.apk`
+3. Copy the `.apk` to your Android phone, tap it, allow **Install unknown apps** if prompted, and install.
+
+### Important Notes for Installed APKs
+- **Sign-In inside Android WebView**: Email & Password login works directly inside the APK WebView. Google blocks browser-popup Google Sign-In (`signInWithPopup`) inside standard Android WebViews (`403 disallowed_useragent`); for seamless Google Sign-In on Android phones, customers can either use Email & Password in the APK or install the **BUHKARI HOUSE PWA** directly from Android Chrome.
+- **GPS & Google Maps Navigation**: The workflow automatically injects `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `POST_NOTIFICATIONS`, and Google Maps `<queries>` intents so **PIN YOUR DELIVERY LOCATION** and **NAVIGATE TO CUSTOMER** work natively.
+- **Optional GitHub Secrets for Signed Release APKs & Native Push**:
+  - `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (for Play Store / signed release APKs)
+  - `GOOGLE_SERVICES_JSON_BASE64` (base64-encoded `google-services.json` from Firebase Console if enabling native Capacitor FCM push)
+
+---
+
+## Option 2: Build Locally in Android Studio
+
+Follow these steps on a computer with **Node.js 20+**, **JDK 21**, and **Android Studio** installed:
 
 ```bash
 npm install
-npm install @capacitor/android
+npm install --no-save @capacitor/android@9.0.0
 npm run build
-```
-
-This builds the production web assets into `dist/` (including `src/assets/images/*` and `public/assets/*`).
-
-## 3. Generate the Android Studio Project
-
-Run once to scaffold the `android/` native project directory:
-
-```bash
-npx cap add android
-```
-
-Sync the compiled web assets and Capacitor plugins (`@capacitor/app`) into Android:
-
-```bash
-npx cap sync android
-```
-
-## 4. Configure Firebase Auth for Android WebView
-
-In the Firebase Console (**Authentication → Settings → Authorized domains**), ensure `localhost` is listed (Capacitor serves bundled Android assets over `https://localhost` via `server.androidScheme: "https"`).
-
-## 5. Build the APK in Android Studio
-
-Open the native Android project:
-
-```bash
+CAPACITOR_APP_TARGET=customer CAPACITOR_SERVER_URL=https://ais-pre-l2sncqq2xuvevxhoaf52jo-320812388234.asia-east1.run.app npx cap add android
+node scripts/configure-android-manifest.mjs
+CAPACITOR_APP_TARGET=customer CAPACITOR_SERVER_URL=https://ais-pre-l2sncqq2xuvevxhoaf52jo-320812388234.asia-east1.run.app npx cap sync android
 npx cap open android
 ```
 
 Inside Android Studio:
 1. Wait for Gradle Sync to complete.
-2. For testing on an Android device: **Build → Build Bundle(s) / APK(s) → Build APK(s)**.
-   - Output location: `android/app/build/outputs/apk/debug/app-debug.apk`
-3. For Google Play or production distribution: **Build → Generate Signed App Bundle / APK** using your release keystore.
+2. For testing on an Android device: **Build → Build Bundle(s) / APK(s) → Build APK(s)** (`android/app/build/outputs/apk/debug/app-debug.apk`).
+3. For Google Play or production distribution: **Build → Generate Signed App Bundle / APK**.
 
-### Command-Line Debug APK Build (Optional)
-
+### Command-Line Debug APK Build
 ```bash
 cd android
 ./gradlew assembleDebug
 ```
-
-## 6. Enable Native Android Push Notifications (Firebase Cloud Messaging)
-
-The app already wires `@capacitor/push-notifications` at runtime (`src/lib/fcm.ts`), registers device tokens with `POST /api/push/token`, and targets Android notification channel `buhkari_house_alerts`.
-
-To activate background/closed-app Android push notifications in your compiled APK:
-1. Install the Capacitor Push plugin in your local project:
-   ```bash
-   npm install @capacitor/push-notifications
-   npx cap sync android
-   ```
-2. In the Firebase Console (**Project Settings → Your apps → Add Android app**), register package ID `com.buhkarihouse.delivery`, download `google-services.json`, and place it at `android/app/google-services.json`.
-3. Confirm `<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />` is present in `android/app/src/main/AndroidManifest.xml` (required for Android 13+ / API 33+).
-4. For Chrome/PWA Web Push on desktop & Android browsers, add your Firebase Cloud Messaging Web Push certificate key as `VITE_FIREBASE_VAPID_KEY` in your environment variables.
-

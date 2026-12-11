@@ -13,6 +13,7 @@ import {
   MapPin,
   Package,
   Plus,
+  RefreshCw,
   Smartphone,
   Store,
   Tag,
@@ -322,7 +323,7 @@ export function AdminPortal({
       }
     );
     return () => unsubOrders();
-  }, [ordersListenerKey]);
+  }, [ordersListenerKey, user?.uid]);
 
   const refreshAdminData = useCallback(async (silent = false) => {
     if (silent && typeof document !== 'undefined' && document.hidden) return;
@@ -1508,9 +1509,22 @@ export function AdminPortal({
             {/* Order Queue Filter Bar */}
             <section className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <h1 className="font-display text-2xl font-bold text-zinc-900">
-                  Live Delivery Queue
-                </h1>
+                <div className="flex items-center gap-3">
+                  <h1 className="font-display text-2xl font-bold text-zinc-900">
+                    Live Delivery Queue
+                  </h1>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOrdersListenerKey((k) => k + 1);
+                      void refreshAdminData(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1 rounded-lg bg-white border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingOrders ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
                   {(
                     [

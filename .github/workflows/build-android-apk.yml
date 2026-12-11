@@ -1,0 +1,149 @@
+name: Build Android APK (BUHKARI HOUSE)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_target:
+        description: 'Which Android APK to build'
+        required: true
+        default: 'customer'
+        type: choice
+        options:
+          - customer
+          - rider
+          - both
+      site_url:
+        description: 'Live published BUHKARI HOUSE URL (must be HTTPS)'
+        required: true
+        default: 'https://ais-pre-l2sncqq2xuvevxhoaf52jo-320812388234.asia-east1.run.app'
+        type: string
+      build_type:
+        description: 'APK build type (debug installs directly on Android without a keystore)'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ github.event.inputs.app_target == 'both' && fromJson('["customer", "rider"]') || fromJson(format('["{0}"]', github.event.inputs.app_target || 'customer')) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up Java 21 (for Capacitor 9 / Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install project dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Install Capacitor Android platform (matching @capacitor/core)
+        run: |
+          CAP_VER=$(node -p "require('./node_modules/@capacitor/core/package.json').version")
+          npm install --no-save "@capacitor/android@${CAP_VER}" --legacy-peer-deps
+
+      - name: Build web assets
+        env:
+          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
+          VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
+        run: npm run build
+
+      - name: Scaffold and configure Android project (${{ matrix.target }})
+        env:
+          CAPACITOR_APP_TARGET: ${{ matrix.target }}
+          CAPACITOR_SERVER_URL: ${{ github.event.inputs.site_url || 'https://ais-pre-l2sncqq2xuvevxhoaf52jo-320812388234.asia-east1.run.app' }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          rm -rf android
+          npx cap add android
+          node scripts/configure-android-manifest.mjs
+          npx cap sync android
+
+      - name: Add Firebase google-services.json (optional secret)
+        if: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 != '' }}
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > android/app/google-services.json
+
+      - name: Build Debug APK
+        if: ${{ (github.event.inputs.build_type || 'debug') == 'debug' }}
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Build Release APK
+        if: ${{ github.event.inputs.build_type == 'release' }}
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Sign Release APK (when keystore secrets are configured)
+        if: ${{ github.event.inputs.build_type == 'release' && secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.keystore
+          BUILD_TOOLS=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="android/app/build/outputs/apk/release/app-release-aligned.apk"
+          SIGNED_APK="android/app/build/outputs/apk/release/app-release-signed.apk"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+          rm -f release.keystore
+
+      - name: Prepare named APK output
+        env:
+          TARGET: ${{ matrix.target }}
+          BUILD_TYPE: ${{ github.event.inputs.build_type || 'debug' }}
+        run: |
+          mkdir -p apk-output
+          PREFIX="buhkari-house"
+          if [ "$TARGET" = "rider" ]; then
+            PREFIX="buhkari-rider"
+          fi
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            cp android/app/build/outputs/apk/debug/app-debug.apk "apk-output/${PREFIX}-debug-v1.0.${GITHUB_RUN_NUMBER}.apk"
+          elif [ -f android/app/build/outputs/apk/release/app-release-signed.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release-signed.apk "apk-output/${PREFIX}-release-signed-v1.0.${GITHUB_RUN_NUMBER}.apk"
+          else
+            cp android/app/build/outputs/apk/release/app-release-unsigned.apk "apk-output/${PREFIX}-release-unsigned-v1.0.${GITHUB_RUN_NUMBER}.apk"
+          fi
+          ls -lh apk-output
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: buhkari-${{ matrix.target }}-${{ github.event.inputs.build_type || 'debug' }}-apk
+          path: apk-output/*.apk
+          retention-days: 30

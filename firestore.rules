@@ -68,18 +68,16 @@ service cloud.firestore {
       return isVerifiedSignedIn() && request.auth.uid == userId;
     }
 
+    function isActiveRiderData(riderData) {
+      return riderData.isActive == true &&
+        (!('accountStatus' in riderData) || riderData.accountStatus == 'active') &&
+        (riderData.uid == '' || riderData.uid == request.auth.uid);
+    }
+
     function isActiveRider() {
       return hasCustomerEmailSignedIn() &&
         exists(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))) &&
-        get(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))).data.isActive == true &&
-        (
-          !('accountStatus' in get(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))).data) ||
-          get(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))).data.accountStatus == 'active'
-        ) &&
-        (
-          get(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))).data.uid == '' ||
-          get(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))).data.uid == request.auth.uid
-        );
+        isActiveRiderData(get(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))).data);
     }
 
     function isStringBetween(val, minLen, maxLen) {
@@ -390,19 +388,46 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidMenuItemData(menuData, unitPrice) {
+      return menuData.isAvailable == true && unitPrice == menuData.price;
+    }
+
+    function isValidDeliveryAreaData(areaData, deliveryFee, subtotal) {
+      return areaData.isActive == true &&
+        (!('feeConfigured' in areaData) || areaData.feeConfigured == true) &&
+        deliveryFee == areaData.deliveryFee &&
+        (!('minOrderAmount' in areaData) || subtotal >= areaData.minOrderAmount);
+    }
+
+    function isValidPinMap(obj) {
+      return (!('latitude' in obj) || obj.latitude == null || (obj.latitude is number && obj.latitude >= -90 && obj.latitude <= 90)) &&
+        (!('longitude' in obj) || obj.longitude == null || (obj.longitude is number && obj.longitude >= -180 && obj.longitude <= 180)) &&
+        (!('mapAddress' in obj) || obj.mapAddress == null || (obj.mapAddress is string && obj.mapAddress.size() <= 240)) &&
+        (!('locationConfirmed' in obj) || obj.locationConfirmed == null || obj.locationConfirmed is bool) &&
+        (!('locationUpdatedAt' in obj) || obj.locationUpdatedAt == null || obj.locationUpdatedAt is timestamp || (obj.locationUpdatedAt is string && obj.locationUpdatedAt.size() <= 64));
+    }
+
+    function isValidTopLevelPinMirror(data, addr) {
+      return (!('latitude' in data) || data.latitude == null || ('latitude' in addr && data.latitude == addr.latitude) || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
+        (!('longitude' in data) || data.longitude == null || ('longitude' in addr && data.longitude == addr.longitude) || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
+        (!('mapAddress' in data) || data.mapAddress == null || ('mapAddress' in addr && data.mapAddress == addr.mapAddress) || (data.mapAddress is string && data.mapAddress.size() <= 240)) &&
+        (!('locationConfirmed' in data) || data.locationConfirmed == null || ('locationConfirmed' in addr && data.locationConfirmed == addr.locationConfirmed) || data.locationConfirmed is bool) &&
+        (!('locationUpdatedAt' in data) || data.locationUpdatedAt == null || ('locationUpdatedAt' in addr && data.locationUpdatedAt == addr.locationUpdatedAt) || data.locationUpdatedAt is timestamp || (data.locationUpdatedAt is string && data.locationUpdatedAt.size() <= 64));
+    }
+
     function isSafeOrderItem(item) {
       return item is map &&
         item.keys().hasAll(['menuItemId', 'name', 'unitPrice', 'quantity', 'lineTotal']) &&
         isValidId(item.menuItemId) &&
-        isStringBetween(item.name, 1, 120) &&
+        item.name is string && item.name.size() >= 1 && item.name.size() <= 120 &&
         item.unitPrice is number && item.unitPrice > 0 && item.unitPrice <= 100000 &&
         item.quantity is int && item.quantity >= 1 && item.quantity <= 50 &&
         item.lineTotal is number && item.lineTotal > 0 && item.lineTotal <= 500000 &&
         (
           !exists(/databases/$(database)/documents/menuItems/$(item.menuItemId)) ||
-          (
-            get(/databases/$(database)/documents/menuItems/$(item.menuItemId)).data.isAvailable == true &&
-            item.unitPrice == get(/databases/$(database)/documents/menuItems/$(item.menuItemId)).data.price
+          isValidMenuItemData(
+            get(/databases/$(database)/documents/menuItems/$(item.menuItemId)).data,
+            item.unitPrice
           )
         );
     }
@@ -429,13 +454,13 @@ service cloud.firestore {
         ]) &&
         data.id == orderId &&
         (!('orderId' in data) || data.orderId == orderId) &&
-        isValidId(data.id) &&
-        isStringBetween(data.orderNumber, 4, 40) &&
+        data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 40 &&
         data.customerId == request.auth.uid &&
         (
           !('customerEmail' in data) ||
+          data.customerEmail == null ||
           data.customerEmail == '' ||
-          (hasCustomerEmailSignedIn() && data.customerEmail.lower() == request.auth.token.email.lower())
+          ('email' in request.auth.token && request.auth.token.email is string && data.customerEmail.lower() == request.auth.token.email.lower())
         ) &&
         data.deliveryAddress is map &&
         'province' in data.deliveryAddress &&
@@ -446,24 +471,15 @@ service cloud.firestore {
           data.deliveryAddress.city,
           data.deliveryAddress.barangay
         ) &&
-        (!('latitude' in data.deliveryAddress) || data.deliveryAddress.latitude == null || (data.deliveryAddress.latitude is number && data.deliveryAddress.latitude >= -90 && data.deliveryAddress.latitude <= 90)) &&
-        (!('longitude' in data.deliveryAddress) || data.deliveryAddress.longitude == null || (data.deliveryAddress.longitude is number && data.deliveryAddress.longitude >= -180 && data.deliveryAddress.longitude <= 180)) &&
-        (!('mapAddress' in data.deliveryAddress) || isStringBetween(data.deliveryAddress.mapAddress, 0, 240)) &&
-        (!('locationConfirmed' in data.deliveryAddress) || data.deliveryAddress.locationConfirmed is bool) &&
-        (!('locationUpdatedAt' in data.deliveryAddress) || data.deliveryAddress.locationUpdatedAt == null || data.deliveryAddress.locationUpdatedAt is timestamp || isStringBetween(data.deliveryAddress.locationUpdatedAt, 0, 64)) &&
-        (!('latitude' in data) || data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
-        (!('longitude' in data) || data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
-        (!('mapAddress' in data) || isStringBetween(data.mapAddress, 0, 240)) &&
-        (!('locationConfirmed' in data) || data.locationConfirmed is bool) &&
-        (!('locationUpdatedAt' in data) || data.locationUpdatedAt == null || data.locationUpdatedAt is timestamp || isStringBetween(data.locationUpdatedAt, 0, 64)) &&
+        isValidPinMap(data.deliveryAddress) &&
+        isValidTopLevelPinMirror(data, data.deliveryAddress) &&
         isValidId(data.deliveryAreaId) &&
         (
           !exists(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)) ||
-          (
-            get(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)).data.isActive == true &&
-            (!('feeConfigured' in get(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)).data) || get(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)).data.feeConfigured == true) &&
-            data.deliveryFee == get(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)).data.deliveryFee &&
-            (!('minOrderAmount' in get(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)).data) || data.subtotal >= get(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)).data.minOrderAmount)
+          isValidDeliveryAreaData(
+            get(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)).data,
+            data.deliveryFee,
+            data.subtotal
           )
         ) &&
         data.items is list && data.items.size() >= 1 && data.items.size() <= 20 &&

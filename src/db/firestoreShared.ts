@@ -414,7 +414,9 @@ export async function syncCustomerOrderToSharedFirestore(
   const docName = `projects/${config.projectId}/databases/${databaseId}/documents/orders/${order.id}`;
   const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
     config.projectId
-  )}/databases/${encodeURIComponent(databaseId)}/documents:commit`;
+  )}/databases/${encodeURIComponent(databaseId)}/documents:commit?key=${encodeURIComponent(
+    config.apiKey
+  )}`;
 
   const canonicalBarangay =
     normalizeBailenBarangay(order.barangay || order.deliveryAddress.barangay) ||
@@ -557,6 +559,7 @@ export async function syncCustomerOrderToSharedFirestore(
           },
         ],
       }),
+      signal: AbortSignal.timeout(8000),
     });
 
     if (res.ok) {
