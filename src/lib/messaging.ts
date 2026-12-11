@@ -13,7 +13,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db, emailToId, handleFirestoreError, OperationType } from './firebase';
-import { apiRequest } from './api';
+import { apiRequest, isNativeBundledApp } from './api';
 import { generateSafeId, sanitizeStr } from './catalog';
 import {
   FIELD_LIMITS,
@@ -565,17 +565,23 @@ export async function saveCustomerNotificationSettings(
     );
   }
 
-  // Mirror preferences to Cloud SQL so backend FCM push dispatch enforces them server-side
-  await apiRequest('/api/notification-settings', {
-    method: 'PUT',
-    requireAuth: true,
-    body: {
-      orderNotifications: Boolean(settings.orderNotifications),
-      messageNotifications: Boolean(settings.messageNotifications),
-      promotionalNotifications: Boolean(settings.promotionalNotifications),
-      generalAnnouncements: Boolean(settings.generalAnnouncements),
-    },
-  });
+  // Mirror preferences to Cloud SQL when connected to backend API (skipped in offline-bundled Android APK)
+  if (!isNativeBundledApp()) {
+    try {
+      await apiRequest('/api/notification-settings', {
+        method: 'PUT',
+        requireAuth: true,
+        body: {
+          orderNotifications: Boolean(settings.orderNotifications),
+          messageNotifications: Boolean(settings.messageNotifications),
+          promotionalNotifications: Boolean(settings.promotionalNotifications),
+          generalAnnouncements: Boolean(settings.generalAnnouncements),
+        },
+      });
+    } catch {
+      // Firestore settings are already saved; ignore transient SQL mirror failures
+    }
+  }
 }
 
 // === Admin Promotional Campaigns & Direct Announcements ===

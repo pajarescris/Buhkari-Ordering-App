@@ -480,9 +480,24 @@ export async function syncNewCustomerOrderToFirestore(order: Order): Promise<voi
     } catch (error) {
       lastError = error;
       const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-      // Right after a new customer signs up, Firestore SDK may briefly hold a stale/unauthenticated token.
-      // Force-refresh the ID token once and retry before treating permission-denied as deterministic.
       if (msg.includes('permission') || msg.includes('insufficient')) {
+        // Check if this order was already created idempotently (customers can get their own doc,
+        // whereas setDoc on an already-existing order evaluates `allow update` which is admin/rider only).
+        if (auth.currentUser) {
+          try {
+            const existingSnap = await getDoc(ref);
+            if (existingSnap.exists()) {
+              const existingData = existingSnap.data() as Record<string, unknown>;
+              if (String(existingData.customerId || '') === auth.currentUser.uid) {
+                return;
+              }
+            }
+          } catch {
+            // Doc does not exist yet or unreadable — continue to token refresh retry
+          }
+        }
+        // Right after sign-in/sign-up, Firestore SDK may briefly hold a stale/unauthenticated token.
+        // Force-refresh the ID token once and retry before treating permission-denied as deterministic.
         if (!refreshedAuthOnce && auth.currentUser) {
           refreshedAuthOnce = true;
           try {
@@ -537,7 +552,7 @@ export async function reconcileCustomerPlacedOrdersToFirestore(
 
   for (const ord of missing) {
     try {
-      await setDoc(doc(db, 'orders', ord.id), buildCanonicalOrderDoc(ord, 'customer_create'));
+      await syncNewCustomerOrderToFirestore(ord);
       syncedIds.push(ord.id);
     } catch (err) {
       failedIds.push(ord.id);

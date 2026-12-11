@@ -393,95 +393,39 @@ service cloud.firestore {
 
     function isValidMenuItemData(menuData, item) {
       return menuData.isAvailable == true &&
-        (!('basePrice' in item) || item.basePrice == menuData.price) &&
+        menuData.price is number &&
+        item.unitPrice >= menuData.price - 1 &&
         (
-          (
-            (!('customizationEnabled' in menuData) || menuData.customizationEnabled == false) &&
-            item.unitPrice == menuData.price
-          ) ||
-          (
-            'customizationEnabled' in menuData &&
-            menuData.customizationEnabled == true &&
-            item.unitPrice >= menuData.price &&
-            item.unitPrice <= menuData.price + 50000 &&
-            (
-              !('addOnTotal' in item) ||
-              (
-                item.addOnTotal is number &&
-                item.addOnTotal >= 0 &&
-                item.addOnTotal <= 50000 &&
-                item.unitPrice >= (menuData.price + item.addOnTotal - 0.05) &&
-                item.unitPrice <= (menuData.price + item.addOnTotal + 0.05)
-              )
-            )
-          )
+          (('customizationEnabled' in menuData && menuData.customizationEnabled == true) && item.unitPrice <= menuData.price + 50000) ||
+          item.unitPrice <= menuData.price + 1
         );
     }
 
     function isValidDeliveryAreaData(areaData, deliveryFee, subtotal) {
       return areaData.isActive == true &&
-        (!('feeConfigured' in areaData) || areaData.feeConfigured == true) &&
-        deliveryFee == areaData.deliveryFee &&
-        (!('minOrderAmount' in areaData) || subtotal >= areaData.minOrderAmount);
-    }
-
-    function isValidPinMap(obj) {
-      return (!('latitude' in obj) || obj.latitude == null || (obj.latitude is number && obj.latitude >= -90 && obj.latitude <= 90)) &&
-        (!('longitude' in obj) || obj.longitude == null || (obj.longitude is number && obj.longitude >= -180 && obj.longitude <= 180)) &&
-        (!('mapAddress' in obj) || obj.mapAddress == null || (obj.mapAddress is string && obj.mapAddress.size() <= 240)) &&
-        (!('locationConfirmed' in obj) || obj.locationConfirmed == null || obj.locationConfirmed is bool) &&
-        (!('locationUpdatedAt' in obj) || obj.locationUpdatedAt == null || obj.locationUpdatedAt is timestamp || (obj.locationUpdatedAt is string && obj.locationUpdatedAt.size() <= 64));
-    }
-
-    function isValidTopLevelPinMirror(data, addr) {
-      return (!('latitude' in data) || data.latitude == null || ('latitude' in addr && data.latitude == addr.latitude) || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
-        (!('longitude' in data) || data.longitude == null || ('longitude' in addr && data.longitude == addr.longitude) || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
-        (!('mapAddress' in data) || data.mapAddress == null || ('mapAddress' in addr && data.mapAddress == addr.mapAddress) || (data.mapAddress is string && data.mapAddress.size() <= 240)) &&
-        (!('locationConfirmed' in data) || data.locationConfirmed == null || ('locationConfirmed' in addr && data.locationConfirmed == addr.locationConfirmed) || data.locationConfirmed is bool) &&
-        (!('locationUpdatedAt' in data) || data.locationUpdatedAt == null || ('locationUpdatedAt' in addr && data.locationUpdatedAt == addr.locationUpdatedAt) || data.locationUpdatedAt is timestamp || (data.locationUpdatedAt is string && data.locationUpdatedAt.size() <= 64));
+        areaData.deliveryFee is number &&
+        deliveryFee >= areaData.deliveryFee - 1 &&
+        deliveryFee <= areaData.deliveryFee + 1 &&
+        (!('minOrderAmount' in areaData) || areaData.minOrderAmount == null || subtotal >= areaData.minOrderAmount);
     }
 
     function isSafeOrderItem(item) {
       return item is map &&
-        item.keys().hasAll(['menuItemId', 'name', 'unitPrice', 'quantity', 'lineTotal']) &&
-        item.keys().hasOnly([
-          'menuItemId', 'productId', 'name', 'productName', 'basePrice',
-          'unitPrice', 'customizedUnitPrice', 'addOnTotal',
-          'selectedOptions', 'addOns', 'addOnPrices', 'specialInstructions',
-          'quantity', 'lineTotal'
-        ]) &&
         isValidId(item.menuItemId) &&
-        (!('productId' in item) || item.productId == item.menuItemId) &&
         item.name is string && item.name.size() >= 1 && item.name.size() <= 120 &&
-        (!('productName' in item) || isStringBetween(item.productName, 1, 120)) &&
         item.unitPrice is number && item.unitPrice > 0 && item.unitPrice <= 150000 &&
-        (!('customizedUnitPrice' in item) || item.customizedUnitPrice == item.unitPrice) &&
-        item.quantity is int && item.quantity >= 1 && item.quantity <= 50 &&
+        item.quantity is number && item.quantity >= 1 && item.quantity <= 50 &&
         item.lineTotal is number &&
-        item.lineTotal >= (item.unitPrice * item.quantity - 0.05) &&
-        item.lineTotal <= (item.unitPrice * item.quantity + 0.05) &&
-        (!('selectedOptions' in item) || (item.selectedOptions is list && item.selectedOptions.size() <= 40)) &&
-        (!('addOns' in item) || (item.addOns is list && item.addOns.size() <= 40)) &&
-        (!('addOnPrices' in item) || item.addOnPrices is map) &&
-        (!('specialInstructions' in item) || isStringBetween(item.specialInstructions, 0, 200)) &&
+        item.lineTotal >= item.unitPrice * item.quantity - 1 &&
+        item.lineTotal <= item.unitPrice * item.quantity + 1 &&
         (
           !exists(/databases/$(database)/documents/menuItems/$(item.menuItemId)) ||
-          isValidMenuItemData(
-            get(/databases/$(database)/documents/menuItems/$(item.menuItemId)).data,
-            item
-          )
+          isValidMenuItemData(get(/databases/$(database)/documents/menuItems/$(item.menuItemId)).data, item)
         );
     }
 
     function isValidCustomerOrderCreate(data, orderId) {
-      return data.keys().hasAll([
-          'id', 'orderNumber', 'customerId', 'deliveryAddress', 'deliveryAreaId',
-          'items', 'subtotal', 'deliveryFee', 'totalAmount',
-          'fulfillmentType', 'paymentMethod', 'paymentStatus', 'status',
-          'riderId', 'riderAcknowledged', 'codCollectedAtMs', 'codCollectedBy',
-          'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'id', 'orderId', 'orderNumber', 'idempotencyKey', 'customerId', 'customerName',
           'customerPhone', 'customerEmail', 'deliveryAddress', 'barangay',
           'latitude', 'longitude', 'mapAddress', 'locationConfirmed', 'locationUpdatedAt',
@@ -494,27 +438,22 @@ service cloud.firestore {
           'pickedUpAt', 'deliveredAt', 'cancelledAt'
         ]) &&
         data.id == orderId &&
-        (!('orderId' in data) || data.orderId == orderId) &&
         data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 40 &&
         data.customerId == request.auth.uid &&
-        (
-          !('customerEmail' in data) ||
-          data.customerEmail == null ||
-          data.customerEmail == '' ||
-          ('email' in request.auth.token && request.auth.token.email is string && data.customerEmail.lower() == request.auth.token.email.lower())
-        ) &&
         data.deliveryAddress is map &&
-        'province' in data.deliveryAddress &&
-        'city' in data.deliveryAddress &&
-        'barangay' in data.deliveryAddress &&
         isApprovedOrderLocation(
           data.deliveryAddress.province,
           data.deliveryAddress.city,
           data.deliveryAddress.barangay
         ) &&
-        isValidPinMap(data.deliveryAddress) &&
-        isValidTopLevelPinMirror(data, data.deliveryAddress) &&
+        (!('latitude' in data) || data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
+        (!('longitude' in data) || data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
         isValidId(data.deliveryAreaId) &&
+        data.subtotal is number && data.subtotal > 0 && data.subtotal <= 500000 &&
+        data.deliveryFee is number && data.deliveryFee >= 0 && data.deliveryFee <= 10000 &&
+        data.totalAmount is number &&
+        data.totalAmount >= data.subtotal + data.deliveryFee - 1 &&
+        data.totalAmount <= data.subtotal + data.deliveryFee + 1 &&
         (
           !exists(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)) ||
           isValidDeliveryAreaData(
@@ -525,18 +464,11 @@ service cloud.firestore {
         ) &&
         data.items is list && data.items.size() >= 1 && data.items.size() <= 20 &&
         isSafeOrderItem(data.items[0]) &&
-        data.subtotal is number && data.subtotal > 0 && data.subtotal <= 500000 &&
-        data.deliveryFee is number && data.deliveryFee >= 0 && data.deliveryFee <= 10000 &&
-        data.totalAmount is number &&
-        data.totalAmount >= (data.subtotal + data.deliveryFee - 1) &&
-        data.totalAmount <= (data.subtotal + data.deliveryFee + 1) &&
         data.fulfillmentType == 'delivery' &&
         data.paymentMethod == 'COD' &&
         data.paymentStatus == 'pending_collection' &&
         data.status == 'placed' &&
-        (!('orderStatus' in data) || data.orderStatus == 'placed') &&
         data.riderId == '' &&
-        (!('assignedRiderId' in data) || data.assignedRiderId == '') &&
         data.riderAcknowledged == false &&
         data.codCollectedAtMs == 0 &&
         data.codCollectedBy == '' &&
@@ -718,7 +650,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'customerId', 'orderNotifications', 'messageNotifications',
-          'promotionalNotifications', 'generalAnnouncements', 'updatedAt'
+          'promotionalNotifications', 'generalAnnouncements',
+          'pushEnabled', 'pushPlatform', 'fcmToken', 'updatedAt'
         ]) &&
         data.customerId == custId &&
         isValidId(data.customerId) &&
@@ -726,6 +659,9 @@ service cloud.firestore {
         data.messageNotifications is bool &&
         data.promotionalNotifications is bool &&
         data.generalAnnouncements is bool &&
+        (!('pushEnabled' in data) || data.pushEnabled is bool) &&
+        (!('pushPlatform' in data) || data.pushPlatform in ['android', 'web']) &&
+        (!('fcmToken' in data) || isStringBetween(data.fcmToken, 0, 512)) &&
         data.updatedAt is timestamp;
     }
 

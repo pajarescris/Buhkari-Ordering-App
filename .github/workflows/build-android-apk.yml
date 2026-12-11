@@ -84,22 +84,18 @@ jobs:
           CAPACITOR_APP_TARGET: ${{ matrix.target }}
           CAPACITOR_SERVER_URL: ${{ github.event.inputs.site_url || '' }}
           ANDROID_VERSION_CODE: ${{ github.run_number }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           rm -rf android
           npx cap add android
-          node scripts/configure-android-manifest.mjs
-          npx cap sync android
-
-      - name: Add Firebase google-services.json (optional secret)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
           if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
             echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > android/app/google-services.json
             echo "Wrote android/app/google-services.json from secret."
           else
-            echo "No GOOGLE_SERVICES_JSON_BASE64 secret configured; skipping."
+            echo "No GOOGLE_SERVICES_JSON_BASE64 secret configured; native local notifications remain active."
           fi
+          node scripts/configure-android-manifest.mjs
+          npx cap sync android
 
       - name: Cache persistent Android debug keystore (keeps SHA-1 stable for Google Sign-In)
         if: ${{ (github.event.inputs.build_type || 'debug') == 'debug' }}

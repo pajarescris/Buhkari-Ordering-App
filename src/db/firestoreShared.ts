@@ -233,6 +233,32 @@ function parseSharedDeliveryAreaDoc(
   };
 }
 
+const DELIVERY_AREAS_CACHE_TTL_MS = 30_000;
+const MENU_ITEMS_CACHE_TTL_MS = 30_000;
+const RATE_LIMIT_COOLDOWN_MS = 60_000;
+
+let cachedDeliveryAreasMap: Map<string, SharedFirestoreDeliveryArea> | null = null;
+let cachedDeliveryAreasAtMs = 0;
+let inflightDeliveryAreasPromise: Promise<Map<string, SharedFirestoreDeliveryArea>> | null = null;
+let deliveryAreasRateLimitedUntilMs = 0;
+
+const cachedMenuItemById = new Map<string, { item: SharedFirestoreMenuItem; fetchedAtMs: number }>();
+let menuItemsRateLimitedUntilMs = 0;
+
+function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('HTTP 429') || msg.toLowerCase().includes('resource_exhausted') || msg.toLowerCase().includes('quota');
+}
+
+export function invalidateSharedDeliveryAreasCache(): void {
+  cachedDeliveryAreasMap = null;
+  cachedDeliveryAreasAtMs = 0;
+}
+
+export function invalidateSharedMenuItemsCache(): void {
+  cachedMenuItemById.clear();
+}
+
 /**
  * Reads a single authoritative Bailen delivery barangay directly from the shared
  * Firebase Firestore `/deliveryAreas/{barangayId}` database via stateless REST API
@@ -245,15 +271,37 @@ export async function fetchSharedDeliveryAreaById(
   try {
     const canonicalId = resolveBailenBarangayId(barangayId);
     if (!canonicalId) return null;
+    const now = Date.now();
+    if (
+      cachedDeliveryAreasMap &&
+      now - cachedDeliveryAreasAtMs < DELIVERY_AREAS_CACHE_TTL_MS &&
+      cachedDeliveryAreasMap.has(canonicalId)
+    ) {
+      return cachedDeliveryAreasMap.get(canonicalId) ?? null;
+    }
+    if (now < deliveryAreasRateLimitedUntilMs) {
+      return cachedDeliveryAreasMap?.get(canonicalId) ?? null;
+    }
     const docData = await fetchFirestoreRestJson<FirestoreRestDocument>(
       `deliveryAreas/${encodeURIComponent(canonicalId)}`
     );
     if (!docData) return null;
-    return parseSharedDeliveryAreaDoc(
+    const parsed = parseSharedDeliveryAreaDoc(
       extractRestDocId(docData.name) || canonicalId,
       fromFirestoreRestFields(docData.fields)
     );
+    if (parsed) {
+      if (!cachedDeliveryAreasMap) {
+        cachedDeliveryAreasMap = new Map();
+      }
+      cachedDeliveryAreasMap.set(parsed.barangayId, parsed);
+    }
+    return parsed;
   } catch (err) {
+    if (isRateLimitError(err)) {
+      deliveryAreasRateLimitedUntilMs = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+      return cachedDeliveryAreasMap?.get(resolveBailenBarangayId(barangayId) || '') ?? null;
+    }
     console.warn(`Shared Firestore deliveryAreas/${barangayId} lookup fell back to SQL:`, err);
     return null;
   }
@@ -261,29 +309,59 @@ export async function fetchSharedDeliveryAreaById(
 
 /**
  * Reads all canonical Bailen delivery areas from shared Firebase Firestore `/deliveryAreas`
- * using stateless HTTPS REST `runQuery` requests.
+ * using stateless HTTPS REST `runQuery` requests with short TTL caching and inflight
+ * deduplication to prevent Firestore REST rate-limit (HTTP 429) spikes.
  */
 export async function fetchAllSharedDeliveryAreas(): Promise<
   Map<string, SharedFirestoreDeliveryArea>
 > {
-  const result = new Map<string, SharedFirestoreDeliveryArea>();
-
-  try {
-    const docs = await runFirestoreRestCollectionQuery('deliveryAreas', 50);
-    for (const d of docs) {
-      const docId = extractRestDocId(d.name);
-      const parsed = parseSharedDeliveryAreaDoc(docId, fromFirestoreRestFields(d.fields));
-      if (!parsed) continue;
-      // Prefer canonical doc ID over any legacy duplicate
-      const existing = result.get(parsed.barangayId);
-      if (!existing || docId === parsed.barangayId) {
-        result.set(parsed.barangayId, parsed);
-      }
-    }
-  } catch (err) {
-    console.warn('Shared Firestore deliveryAreas list fell back to SQL:', err);
+  const now = Date.now();
+  if (
+    cachedDeliveryAreasMap &&
+    cachedDeliveryAreasMap.size > 0 &&
+    now - cachedDeliveryAreasAtMs < DELIVERY_AREAS_CACHE_TTL_MS
+  ) {
+    return cachedDeliveryAreasMap;
   }
-  return result;
+  if (now < deliveryAreasRateLimitedUntilMs) {
+    return cachedDeliveryAreasMap ?? new Map<string, SharedFirestoreDeliveryArea>();
+  }
+  if (inflightDeliveryAreasPromise) {
+    return inflightDeliveryAreasPromise;
+  }
+
+  inflightDeliveryAreasPromise = (async () => {
+    const result = new Map<string, SharedFirestoreDeliveryArea>();
+    try {
+      const docs = await runFirestoreRestCollectionQuery('deliveryAreas', 50);
+      for (const d of docs) {
+        const docId = extractRestDocId(d.name);
+        const parsed = parseSharedDeliveryAreaDoc(docId, fromFirestoreRestFields(d.fields));
+        if (!parsed) continue;
+        // Prefer canonical doc ID over any legacy duplicate
+        const existing = result.get(parsed.barangayId);
+        if (!existing || docId === parsed.barangayId) {
+          result.set(parsed.barangayId, parsed);
+        }
+      }
+      if (result.size > 0) {
+        cachedDeliveryAreasMap = result;
+        cachedDeliveryAreasAtMs = Date.now();
+      }
+      return result;
+    } catch (err) {
+      if (isRateLimitError(err)) {
+        deliveryAreasRateLimitedUntilMs = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+        return cachedDeliveryAreasMap ?? result;
+      }
+      console.warn('Shared Firestore deliveryAreas list fell back to SQL:', err);
+      return cachedDeliveryAreasMap ?? result;
+    } finally {
+      inflightDeliveryAreasPromise = null;
+    }
+  })();
+
+  return inflightDeliveryAreasPromise;
 }
 
 /**
@@ -297,22 +375,46 @@ export async function fetchSharedMenuItemsByIds(
   const result = new Map<string, SharedFirestoreMenuItem>();
   if (menuIds.length === 0) return result;
 
+  const now = Date.now();
+  const uniqueIds = Array.from(new Set(menuIds.filter(Boolean)));
+  const missingIds: string[] = [];
+
+  for (const id of uniqueIds) {
+    const cached = cachedMenuItemById.get(id);
+    if (cached && now - cached.fetchedAtMs < MENU_ITEMS_CACHE_TTL_MS) {
+      result.set(id, cached.item);
+    } else if (now >= menuItemsRateLimitedUntilMs) {
+      missingIds.push(id);
+    } else if (cached) {
+      result.set(id, cached.item);
+    }
+  }
+
+  if (missingIds.length === 0) {
+    return result;
+  }
+
   try {
-    const uniqueIds = Array.from(new Set(menuIds.filter(Boolean)));
     const docs = await Promise.all(
-      uniqueIds.map((id) =>
+      missingIds.map((id) =>
         fetchFirestoreRestJson<FirestoreRestDocument>(
           `menuItems/${encodeURIComponent(id)}`
-        ).catch(() => null)
+        ).catch((err) => {
+          if (isRateLimitError(err)) {
+            menuItemsRateLimitedUntilMs = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+          }
+          return null;
+        })
       )
     );
+    const fetchedAtMs = Date.now();
     for (const d of docs) {
       if (!d) continue;
       const docId = extractRestDocId(d.name);
       const raw = fromFirestoreRestFields(d.fields);
       const price = Number(raw.price ?? 0);
       if (!Number.isFinite(price) || price <= 0) continue;
-      result.set(docId, {
+      const item: SharedFirestoreMenuItem = {
         id: docId,
         name: String(raw.name || 'Dish').slice(0, 100),
         category: String(raw.category || 'Biryani').slice(0, 40),
@@ -325,10 +427,16 @@ export async function fetchSharedMenuItemsByIds(
         sortOrder: Number.isFinite(Number(raw.sortOrder)) ? Number(raw.sortOrder) : 10,
         customizationEnabled: Boolean(raw.customizationEnabled),
         customizationGroups: normalizeCustomizationGroups(raw.customizationGroups),
-      });
+      };
+      cachedMenuItemById.set(docId, { item, fetchedAtMs });
+      result.set(docId, item);
     }
   } catch (err) {
-    console.warn('Shared Firestore menuItems lookup fell back to SQL:', err);
+    if (isRateLimitError(err)) {
+      menuItemsRateLimitedUntilMs = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+    } else {
+      console.warn('Shared Firestore menuItems lookup fell back to SQL:', err);
+    }
   }
   return result;
 }

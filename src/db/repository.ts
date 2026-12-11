@@ -31,6 +31,8 @@ import {
   fetchAllSharedDeliveryAreas,
   fetchSharedDeliveryAreaById,
   fetchSharedMenuItemsByIds,
+  invalidateSharedDeliveryAreasCache,
+  invalidateSharedMenuItemsCache,
 } from './firestoreShared.ts';
 import {
   buildCartItemSignature,
@@ -453,6 +455,7 @@ export async function upsertMenuItem(input: {
       })
       .returning();
 
+    invalidateSharedMenuItemsCache();
     return row;
   } catch (error) {
     wrapDbError('upsertMenuItem', error);
@@ -501,6 +504,7 @@ export async function seedMenuItems(
 export async function deleteMenuItemById(id: string) {
   try {
     await sqlDb.delete(menuItems).where(eq(menuItems.id, id));
+    invalidateSharedMenuItemsCache();
   } catch (error) {
     wrapDbError('deleteMenuItemById', error);
   }
@@ -737,6 +741,7 @@ export async function upsertDeliveryArea(input: {
       })
       .returning();
 
+    invalidateSharedDeliveryAreasCache();
     return {
       ...row,
       barangayId: getBailenAreaId(canonicalBarangay),
@@ -756,6 +761,7 @@ export async function deleteDeliveryAreaById(id: string) {
       .set({ isActive: false, updatedAt: new Date() })
       .where(eq(deliveryAreas.id, id))
       .returning();
+    invalidateSharedDeliveryAreasCache();
     return { softDisabled: true, area: disabled };
   } catch (error) {
     wrapDbError('deleteDeliveryAreaById', error);

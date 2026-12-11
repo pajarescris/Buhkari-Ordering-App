@@ -1,12 +1,18 @@
+import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
+import { LocalNotifications } from '@capacitor/local-notifications';
+import { PushNotifications } from '@capacitor/push-notifications';
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { getMessaging, getToken, isSupported, onMessage } from 'firebase/messaging';
-import { app } from './firebase';
-import { apiRequest } from './api';
+import { apiRequest, isNativeBundledApp } from './api';
+import { app, auth, db } from './firebase';
+
+export const ANDROID_NOTIFICATION_CHANNEL_ID = 'buhkari_updates';
 
 export interface ForegroundPushPayload {
   title: string;
   body: string;
   dedupeKey: string;
-  actionTarget: 'orders' | 'messages' | 'promotions' | 'account' | 'menu';
+  actionTarget: 'orders' | 'messages' | 'promotions' | 'account' | 'menu' | 'notifications';
   notificationType: 'order' | 'message' | 'promotion' | 'account';
   relatedOrderId?: string;
   relatedPromotionId?: string;
@@ -17,6 +23,15 @@ export interface PushSetupResult {
   token?: string;
   platform: 'web' | 'android';
   message: string;
+}
+
+export interface NativeDeviceNotificationInput {
+  title: string;
+  body: string;
+  dedupeKey?: string;
+  actionTarget?: 'orders' | 'messages' | 'promotions' | 'account' | 'menu' | 'notifications';
+  relatedOrderId?: string;
+  relatedPromotionId?: string;
 }
 
 // Client-side deduplication cache so foreground & Firestore listeners never double-alert
@@ -34,90 +49,234 @@ export function markAlertSeen(key: string): boolean {
   return false;
 }
 
-interface CapacitorPushPlugin {
-  requestPermissions: () => Promise<{ receive: string }>;
-  register: () => Promise<void>;
-  addListener: (
-    event: string,
-    cb: (payload: Record<string, unknown>) => void
-  ) => Promise<{ remove: () => Promise<void> }>;
+let androidChannelReady = false;
+let nativeNotificationSeq = Math.floor(Date.now() % 100000);
+
+function isNativeAndroidApp(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
 }
 
-function getCapacitorPushPlugin(): CapacitorPushPlugin | null {
-  const win = window as unknown as {
-    Capacitor?: {
-      isNativePlatform?: () => boolean;
-      Plugins?: { PushNotifications?: CapacitorPushPlugin };
-    };
-  };
-  if (win.Capacitor?.isNativePlatform?.() && win.Capacitor.Plugins?.PushNotifications) {
-    return win.Capacitor.Plugins.PushNotifications;
+async function ensureAndroidNotificationChannel(): Promise<void> {
+  if (!isNativeAndroidApp() || androidChannelReady) return;
+  try {
+    await LocalNotifications.createChannel({
+      id: ANDROID_NOTIFICATION_CHANNEL_ID,
+      name: 'BUHKARI HOUSE Alerts',
+      description: 'Live delivery order updates, restaurant messages, and promotions',
+      importance: 5,
+      visibility: 1,
+      vibration: true,
+      lights: true,
+    });
+    androidChannelReady = true;
+  } catch {
+    // Channel creation is Android 8+ only and safe to ignore on unsupported devices
   }
-  return null;
+}
+
+async function persistPushRegistrationToFirestore(params: {
+  platform: 'android' | 'web';
+  token?: string;
+  pushEnabled: boolean;
+}): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  try {
+    const ref = doc(db, 'CUSTOMER_NOTIFICATION_SETTINGS', uid);
+    const snap = await getDoc(ref).catch(() => null);
+    const existing = snap?.exists() ? (snap.data() as Record<string, unknown>) : {};
+    const payload: Record<string, unknown> = {
+      customerId: uid,
+      orderNotifications: existing.orderNotifications !== false,
+      messageNotifications: existing.messageNotifications !== false,
+      promotionalNotifications: existing.promotionalNotifications !== false,
+      generalAnnouncements: existing.generalAnnouncements !== false,
+      pushEnabled: params.pushEnabled,
+      pushPlatform: params.platform,
+      updatedAt: serverTimestamp(),
+    };
+    if (params.token) {
+      payload.fcmToken = params.token.slice(0, 512);
+    }
+    await setDoc(ref, payload);
+  } catch {
+    // Best-effort Firestore persistence — never block native notification activation
+  }
 }
 
 export function getNotificationPermissionState(): 'granted' | 'denied' | 'default' | 'unsupported' {
-  if (getCapacitorPushPlugin()) return 'default';
+  if (isNativeAndroidApp()) return 'default';
   if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
   return Notification.permission;
+}
+
+export async function checkNativeNotificationPermission(): Promise<
+  'granted' | 'denied' | 'default' | 'unsupported'
+> {
+  if (!isNativeAndroidApp()) {
+    return getNotificationPermissionState();
+  }
+  try {
+    const status = await LocalNotifications.checkPermissions();
+    if (status.display === 'granted') return 'granted';
+    if (status.display === 'denied') return 'denied';
+    return 'default';
+  } catch {
+    return 'default';
+  }
+}
+
+/**
+ * Posts a real Android system tray / heads-up notification when running inside the
+ * Capacitor Android APK and notification permission has been granted.
+ */
+export async function showNativeDeviceNotification(
+  input: NativeDeviceNotificationInput
+): Promise<void> {
+  if (!isNativeAndroidApp()) return;
+  try {
+    const perm = await LocalNotifications.checkPermissions();
+    if (perm.display !== 'granted') return;
+    await ensureAndroidNotificationChannel();
+
+    nativeNotificationSeq = (nativeNotificationSeq + 1) % 2147480000;
+    const id = Math.max(1, nativeNotificationSeq);
+
+    await LocalNotifications.schedule({
+      notifications: [
+        {
+          id,
+          title: (input.title || 'BUHKARI HOUSE').slice(0, 120),
+          body: (input.body || '').slice(0, 300),
+          channelId: ANDROID_NOTIFICATION_CHANNEL_ID,
+          smallIcon: 'ic_launcher',
+          extra: {
+            tab: input.actionTarget || 'notifications',
+            orderId: input.relatedOrderId || '',
+            promotionId: input.relatedPromotionId || '',
+          },
+        },
+      ],
+    });
+  } catch {
+    // Non-fatal: in-app toast already displays the live update
+  }
+}
+
+async function tryRegisterNativeFcmToken(): Promise<string | null> {
+  const handles: PluginListenerHandle[] = [];
+  try {
+    const pushPerm = await PushNotifications.checkPermissions();
+    const finalStatus =
+      pushPerm.receive === 'granted'
+        ? 'granted'
+        : (await PushNotifications.requestPermissions()).receive;
+    if (finalStatus !== 'granted') return null;
+
+    const tokenPromise = new Promise<string | null>((resolve) => {
+      const timeout = window.setTimeout(() => resolve(null), 8000);
+      void PushNotifications.addListener('registration', (token) => {
+        window.clearTimeout(timeout);
+        resolve(token?.value ? String(token.value) : null);
+      }).then((h) => {
+        handles.push(h);
+      });
+      void PushNotifications.addListener('registrationError', () => {
+        window.clearTimeout(timeout);
+        resolve(null);
+      }).then((h) => {
+        handles.push(h);
+      });
+    });
+
+    await PushNotifications.register();
+    return await tokenPromise;
+  } catch {
+    // If google-services.json was not bundled in this APK build, FCM registration
+    // gracefully falls back to native LocalNotifications alerts without erroring.
+    return null;
+  } finally {
+    for (const handle of handles) {
+      try {
+        await handle.remove();
+      } catch {
+        // Ignore listener cleanup errors
+      }
+    }
+  }
 }
 
 export async function registerDeviceForPush(
   role: 'customer' | 'admin' | 'rider'
 ): Promise<PushSetupResult> {
-  // 1. Native Android Capacitor PushNotifications bridge
-  const capPush = getCapacitorPushPlugin();
-  if (capPush) {
+  // 1. Native Android Capacitor App (LocalNotifications + optional FCM PushNotifications)
+  if (isNativeAndroidApp()) {
     try {
-      const perm = await capPush.requestPermissions();
-      if (perm.receive !== 'granted') {
+      await ensureAndroidNotificationChannel();
+
+      const currentPerm = await LocalNotifications.checkPermissions();
+      const granted =
+        currentPerm.display === 'granted'
+          ? 'granted'
+          : (await LocalNotifications.requestPermissions()).display;
+
+      if (granted !== 'granted') {
         return {
           status: 'denied',
           platform: 'android',
-          message: 'Android notification permission was declined. Enable it in App Settings anytime.',
+          message:
+            'Android notification permission was declined. Enable notifications for BUHKARI HOUSE in Android App Settings.',
         };
       }
 
-      const tokenPromise = new Promise<string>((resolve, reject) => {
-        const timeout = window.setTimeout(
-          () => reject(new Error('Timed out waiting for Android FCM registration token.')),
-          12000
-        );
-        void capPush.addListener('registration', (data) => {
-          window.clearTimeout(timeout);
-          resolve(String(data.value || ''));
-        });
-        void capPush.addListener('registrationError', (err) => {
-          window.clearTimeout(timeout);
-          reject(new Error(String(err.error || 'Android push registration failed')));
-        });
+      // Attempt background FCM token registration (succeeds automatically when google-services.json is bundled)
+      const fcmToken = await tryRegisterNativeFcmToken();
+
+      await persistPushRegistrationToFirestore({
+        platform: 'android',
+        token: fcmToken || undefined,
+        pushEnabled: true,
       });
 
-      await capPush.register();
-      const token = await tokenPromise;
-      if (token) {
-        await apiRequest('/api/push/token', {
-          method: 'POST',
-          requireAuth: true,
-          body: { token, role, platform: 'android' },
-        });
+      if (fcmToken && !isNativeBundledApp()) {
+        try {
+          await apiRequest('/api/push/token', {
+            method: 'POST',
+            requireAuth: true,
+            body: { token: fcmToken, role, platform: 'android' },
+          });
+        } catch {
+          // Token is already saved in Firestore; ignore backend mirror failures
+        }
+      }
+
+      if (fcmToken) {
         return {
           status: 'enabled',
-          token,
+          token: fcmToken,
           platform: 'android',
-          message: 'Android push notifications are active on this device.',
+          message: 'Android push notifications are enabled on this device.',
         };
       }
+
       return {
-        status: 'error',
+        status: 'enabled',
         platform: 'android',
-        message: 'Could not retrieve Android push token.',
+        message:
+          'Android device notifications are enabled! Order updates, messages, and promos will alert your phone.',
       };
     } catch (err) {
       return {
         status: 'error',
         platform: 'android',
-        message: err instanceof Error ? err.message : 'Android push setup failed.',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Could not enable Android notifications. Please check App Settings.',
       };
     }
   }
@@ -180,11 +339,19 @@ export async function registerDeviceForPush(
       };
     }
 
-    await apiRequest('/api/push/token', {
-      method: 'POST',
-      requireAuth: true,
-      body: { token, role, platform: 'web' },
+    await persistPushRegistrationToFirestore({
+      platform: 'web',
+      token,
+      pushEnabled: true,
     });
+
+    if (!isNativeBundledApp()) {
+      await apiRequest('/api/push/token', {
+        method: 'POST',
+        requireAuth: true,
+        body: { token, role, platform: 'web' },
+      });
+    }
 
     return {
       status: 'enabled',
@@ -206,9 +373,70 @@ export function subscribeToForegroundPush(
   onNavigate?: (target: { tab: string; orderId?: string; promotionId?: string }) => void
 ): () => void {
   let unsubFcm: (() => void) | null = null;
+  const nativeHandles: PluginListenerHandle[] = [];
   let active = true;
 
-  // Listen to Service Worker click navigation messages
+  // 1. Native Android Capacitor PushNotifications & LocalNotifications listeners
+  if (isNativeAndroidApp()) {
+    void LocalNotifications.addListener('localNotificationActionPerformed', (event) => {
+      if (!active || !onNavigate) return;
+      const extra = (event.notification?.extra || {}) as Record<string, string | undefined>;
+      onNavigate({
+        tab: extra.tab || 'notifications',
+        orderId: extra.orderId || undefined,
+        promotionId: extra.promotionId || undefined,
+      });
+    })
+      .then((h) => {
+        if (active) nativeHandles.push(h);
+        else void h.remove();
+      })
+      .catch(() => {});
+
+    void PushNotifications.addListener('pushNotificationReceived', (notification) => {
+      if (!active) return;
+      const data = (notification.data || {}) as Record<string, string | undefined>;
+      const dedupeKey = data.dedupeKey || notification.id || `native_fcm_${Date.now()}`;
+      if (markAlertSeen(dedupeKey)) return;
+
+      const title = notification.title || data.title || 'BUHKARI HOUSE';
+      const body = notification.body || data.body || '';
+      const actionTarget = (data.actionTarget || 'notifications') as ForegroundPushPayload['actionTarget'];
+      const notificationType = (data.notificationType || 'account') as ForegroundPushPayload['notificationType'];
+
+      onReceive({
+        title,
+        body,
+        dedupeKey,
+        actionTarget,
+        notificationType,
+        relatedOrderId: data.relatedOrderId || undefined,
+        relatedPromotionId: data.relatedPromotionId || undefined,
+      });
+    })
+      .then((h) => {
+        if (active) nativeHandles.push(h);
+        else void h.remove();
+      })
+      .catch(() => {});
+
+    void PushNotifications.addListener('pushNotificationActionPerformed', (event) => {
+      if (!active || !onNavigate) return;
+      const data = (event.notification?.data || {}) as Record<string, string | undefined>;
+      onNavigate({
+        tab: data.actionTarget || data.tab || 'notifications',
+        orderId: data.relatedOrderId || data.orderId || undefined,
+        promotionId: data.relatedPromotionId || data.promotionId || undefined,
+      });
+    })
+      .then((h) => {
+        if (active) nativeHandles.push(h);
+        else void h.remove();
+      })
+      .catch(() => {});
+  }
+
+  // 2. Web Service Worker click navigation messages
   const handleSwMessage = (event: MessageEvent) => {
     const data = event.data as
       | { type?: string; tab?: string; orderId?: string; promotionId?: string }
@@ -225,39 +453,44 @@ export function subscribeToForegroundPush(
     navigator.serviceWorker.addEventListener('message', handleSwMessage);
   }
 
-  // Subscribe to Firebase Messaging foreground messages
-  void isSupported()
-    .then((supported) => {
-      if (!supported || !active) return;
-      const messaging = getMessaging(app);
-      unsubFcm = onMessage(messaging, (msg) => {
-        const data = msg.data || {};
-        const dedupeKey = data.dedupeKey || `fcm_${Date.now()}`;
-        if (markAlertSeen(dedupeKey)) return;
+  // 3. Web Firebase Messaging foreground messages
+  if (!isNativeAndroidApp()) {
+    void isSupported()
+      .then((supported) => {
+        if (!supported || !active) return;
+        const messaging = getMessaging(app);
+        unsubFcm = onMessage(messaging, (msg) => {
+          const data = msg.data || {};
+          const dedupeKey = data.dedupeKey || `fcm_${Date.now()}`;
+          if (markAlertSeen(dedupeKey)) return;
 
-        const title = msg.notification?.title || data.title || 'BUHKARI HOUSE';
-        const body = msg.notification?.body || data.body || '';
-        const actionTarget = (data.actionTarget || 'notifications') as ForegroundPushPayload['actionTarget'];
-        const notificationType = (data.notificationType || 'account') as ForegroundPushPayload['notificationType'];
+          const title = msg.notification?.title || data.title || 'BUHKARI HOUSE';
+          const body = msg.notification?.body || data.body || '';
+          const actionTarget = (data.actionTarget || 'notifications') as ForegroundPushPayload['actionTarget'];
+          const notificationType = (data.notificationType || 'account') as ForegroundPushPayload['notificationType'];
 
-        onReceive({
-          title,
-          body,
-          dedupeKey,
-          actionTarget,
-          notificationType,
-          relatedOrderId: data.relatedOrderId || undefined,
-          relatedPromotionId: data.relatedPromotionId || undefined,
+          onReceive({
+            title,
+            body,
+            dedupeKey,
+            actionTarget,
+            notificationType,
+            relatedOrderId: data.relatedOrderId || undefined,
+            relatedPromotionId: data.relatedPromotionId || undefined,
+          });
         });
+      })
+      .catch(() => {
+        // Unsupported context — real-time Firestore listeners still drive foreground alerts
       });
-    })
-    .catch(() => {
-      // Unsupported context — real-time Firestore listeners still drive foreground alerts
-    });
+  }
 
   return () => {
     active = false;
     if (unsubFcm) unsubFcm();
+    for (const handle of nativeHandles) {
+      void handle.remove().catch(() => {});
+    }
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.removeEventListener('message', handleSwMessage);
     }

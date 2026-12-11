@@ -55,9 +55,10 @@ import {
   OperationType,
 } from '../lib/firebase';
 import {
-  getNotificationPermissionState,
+  checkNativeNotificationPermission,
   markAlertSeen,
   registerDeviceForPush,
+  showNativeDeviceNotification,
   subscribeToForegroundPush,
 } from '../lib/fcm';
 import {
@@ -597,21 +598,34 @@ export function CustomerPortal({
   // any newly placed SQL order missing from shared Firestore `/orders` so Admin Live Delivery Queue
   // always receives it. Tracks in-flight IDs only (so transient failures retry cleanly).
   const reconcilingOrderIdsRef = useRef<Set<string>>(new Set());
-  const runCustomerOrderReconcile = useCallback(async () => {
+  const lastReconcileAttemptMsRef = useRef<Map<string, number>>(new Map());
+  const runCustomerOrderReconcile = useCallback(async (force = false) => {
     if (!user || !firestoreOrdersLoaded || sqlOrders.length === 0) return;
+    const now = Date.now();
     const fsIds = new Set(firestoreOrders.map((o) => o.id));
-    const missingPlaced = sqlOrders.filter(
-      (o) =>
-        o.customerId === user.uid &&
-        o.status === 'placed' &&
-        !fsIds.has(o.id) &&
-        !reconcilingOrderIdsRef.current.has(o.id)
-    );
+    const missingPlaced = sqlOrders.filter((o) => {
+      if (o.customerId !== user.uid || o.status !== 'placed' || fsIds.has(o.id)) return false;
+      if (reconcilingOrderIdsRef.current.has(o.id)) return false;
+      if (!force) {
+        const lastTry = lastReconcileAttemptMsRef.current.get(o.id) ?? 0;
+        if (now - lastTry < 45_000) return false;
+      }
+      return true;
+    });
     if (missingPlaced.length === 0) {
-      setOrderSyncWarning(null);
+      if (
+        sqlOrders.every(
+          (o) => o.customerId !== user.uid || o.status !== 'placed' || fsIds.has(o.id)
+        )
+      ) {
+        setOrderSyncWarning(null);
+      }
       return;
     }
-    for (const o of missingPlaced) reconcilingOrderIdsRef.current.add(o.id);
+    for (const o of missingPlaced) {
+      reconcilingOrderIdsRef.current.add(o.id);
+      lastReconcileAttemptMsRef.current.set(o.id, now);
+    }
     try {
       const result = await reconcileCustomerPlacedOrdersToFirestore(missingPlaced, firestoreOrders);
       if (result.failedIds.length > 0) {
@@ -629,7 +643,7 @@ export function CustomerPortal({
   }, [user, firestoreOrdersLoaded, sqlOrders, firestoreOrders]);
 
   useEffect(() => {
-    void runCustomerOrderReconcile();
+    void runCustomerOrderReconcile(false);
   }, [runCustomerOrderReconcile]);
 
   // Emit deduplicated live toast whenever any customer order transitions status in real time
@@ -844,6 +858,14 @@ export function CustomerPortal({
                   (incoming.notificationType === 'account' && prefs.generalAnnouncements);
                 if (allowed) {
                   showToast(incoming.title, incoming.message, 'success');
+                  void showNativeDeviceNotification({
+                    title: incoming.title,
+                    body: incoming.message,
+                    dedupeKey: incoming.notificationId,
+                    actionTarget: incoming.actionTarget || 'notifications',
+                    relatedOrderId: incoming.relatedOrderId,
+                    relatedPromotionId: incoming.relatedPromotionId,
+                  });
                 }
               }
             }
@@ -893,6 +915,12 @@ export function CustomerPortal({
                 !markAlertSeen(`ann_live_${incoming.announcementId}`)
               ) {
                 showToast(incoming.title, incoming.message, 'success');
+                void showNativeDeviceNotification({
+                  title: incoming.title,
+                  body: incoming.message,
+                  dedupeKey: `ann_live_${incoming.announcementId}`,
+                  actionTarget: 'notifications',
+                });
               }
             }
           }
@@ -951,14 +979,16 @@ export function CustomerPortal({
       }
     );
 
-    // If permission was already granted previously, silently refresh FCM token
-    if (getNotificationPermissionState() === 'granted') {
-      void registerDeviceForPush('customer').then((res) => {
-        if (res.status === 'enabled') {
-          setPushStatusText(res.message);
-        }
-      });
-    }
+    // If permission was already granted previously (Web or Android), silently refresh push registration
+    void checkNativeNotificationPermission().then((perm) => {
+      if (perm === 'granted') {
+        void registerDeviceForPush('customer').then((res) => {
+          if (res.status === 'enabled') {
+            setPushStatusText(res.message);
+          }
+        });
+      }
+    });
 
     return () => {
       unsubConv();
@@ -3232,7 +3262,7 @@ export function CustomerPortal({
                       onClick={async () => {
                         setRetryingOrderSync(true);
                         try {
-                          await runCustomerOrderReconcile();
+                          await runCustomerOrderReconcile(true);
                         } finally {
                           setRetryingOrderSync(false);
                         }

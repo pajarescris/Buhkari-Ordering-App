@@ -21,6 +21,7 @@ const requiredPermissions = [
   'android.permission.ACCESS_COARSE_LOCATION',
   'android.permission.ACCESS_FINE_LOCATION',
   'android.permission.POST_NOTIFICATIONS',
+  'android.permission.VIBRATE',
 ];
 
 for (const perm of requiredPermissions) {
@@ -56,6 +57,19 @@ if (!manifest.includes('<queries>')) {
         </intent>
     </queries>\n\n    <application`;
   manifest = manifest.replace('<application', queriesBlock);
+}
+
+if (!manifest.includes('com.google.firebase.messaging.default_notification_channel_id')) {
+  manifest = manifest.replace(
+    '</application>',
+    `        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="buhkari_updates" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@mipmap/ic_launcher" />
+    </application>`
+  );
 }
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');
