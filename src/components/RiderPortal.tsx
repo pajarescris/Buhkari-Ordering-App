@@ -674,10 +674,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
   };
 
   return (
-    <div className="min-h-screen bg-[#111113] text-zinc-100 pb-24 md:pb-10">
+    <div className="rider-shell bg-[#111113] text-zinc-100">
       {/* Compact Sticky Mobile-First Top Bar */}
-      <header className="sticky top-0 z-30 h-14 bg-[#141416]/95 backdrop-blur border-b border-zinc-800/90 px-4">
-        <div className="max-w-5xl mx-auto h-full flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-30 bg-[#141416]/95 backdrop-blur border-b border-zinc-800/90 rider-header-safe">
+        <div className="max-w-5xl mx-auto min-h-14 py-2 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#991B1B] to-[#651111] border border-amber-400/40 flex items-center justify-center shrink-0">
               <Bike className="w-4 h-4 text-amber-300" />
@@ -745,7 +745,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       </header>
 
       {/* Main Content Container */}
-      <main className="max-w-5xl mx-auto px-4 py-5 space-y-5">
+      <main className="w-full max-w-5xl mx-auto flex-1 pt-5 space-y-5 rider-main-safe md:pb-10">
         {feedback && (
           <div
             className={`rounded-xl px-4 py-3 text-xs font-semibold flex items-start justify-between gap-3 border ${
@@ -1468,7 +1468,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       </main>
 
       {/* Mobile Fixed Thumb-Zone Bottom Navigation Bar */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#141416]/95 backdrop-blur border-t border-zinc-800 px-2 pb-[env(safe-area-inset-bottom)]">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#141416]/95 backdrop-blur border-t border-zinc-800 rider-bottom-nav-safe">
         <div className="grid grid-cols-5 h-16">
           {navItems.map((item) => {
             const Icon = item.icon;
@@ -1502,10 +1502,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
 
       {/* ================= REPORT DELIVERY ISSUE MODAL ================= */}
       {issueModalOrder && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center rider-modal-safe">
           <form
             onSubmit={handleSubmitDeliveryIssue}
-            className="w-full max-w-md rounded-2xl bg-[#1C1C20] border border-zinc-700 p-6 space-y-4 shadow-2xl"
+            className="w-full max-w-md max-h-[calc(100dvh-2rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] overflow-y-auto rounded-2xl bg-[#1C1C20] border border-zinc-700 p-6 space-y-4 shadow-2xl"
           >
             <div className="flex items-start justify-between gap-3">
               <div>
@@ -1593,10 +1593,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
 
       {/* ================= SEPARATE COD COLLECTION CONFIRMATION MODAL ================= */}
       {codModalOrder && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center rider-modal-safe">
           <form
             onSubmit={handleConfirmCodCollection}
-            className="w-full max-w-md rounded-2xl bg-[#1C1C20] border border-emerald-700/60 p-6 space-y-4 shadow-2xl"
+            className="w-full max-w-md max-h-[calc(100dvh-2rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] overflow-y-auto rounded-2xl bg-[#1C1C20] border border-emerald-700/60 p-6 space-y-4 shadow-2xl"
           >
             <div className="flex items-start justify-between gap-3">
               <div>

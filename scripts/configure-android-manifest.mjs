@@ -161,3 +161,141 @@ if (fs.existsSync(pushPluginPath)) {
   }
 }
 
+// 5. Rider Portal APK ONLY: Configure Android WindowInsets and System Bars natively so
+// the WebView starts cleanly below the status bar / display cutout and ends cleanly above
+// the bottom Android navigation bar (and soft keyboard) across Android 10–16+, without
+// altering the web browser layout or affecting the Customer/Admin APK.
+const appTarget = String(process.env.CAPACITOR_APP_TARGET || 'customer')
+  .trim()
+  .toLowerCase();
+if (appTarget === 'rider') {
+  const riderMainActivityPath = path.join(
+    androidDir,
+    'app',
+    'src',
+    'main',
+    'java',
+    'com',
+    'buhkarihouse',
+    'rider',
+    'MainActivity.java'
+  );
+
+  if (fs.existsSync(riderMainActivityPath)) {
+    const riderMainActivitySrc = `package com.buhkarihouse.rider;
+
+import android.graphics.Color;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.View;
+import android.view.Window;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+    private static final int RIDER_SYSTEM_BAR_COLOR = Color.parseColor("#141416");
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        configureRiderSystemBarsAndInsets();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        applyRiderSystemBarAppearance();
+        View contentView = findViewById(android.R.id.content);
+        if (contentView != null) {
+            ViewCompat.requestApplyInsets(contentView);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void configureRiderSystemBarsAndInsets() {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+
+        // Consistently manage edge-to-edge insets at the native Android container level so
+        // the WebView always starts below the status bar/cutout and above the navigation bar
+        // on Android 10 through Android 16+ without touching the web app layout.
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+
+        if (Build.VERSION.SDK_INT < 35) {
+            window.setStatusBarColor(RIDER_SYSTEM_BAR_COLOR);
+            window.setNavigationBarColor(RIDER_SYSTEM_BAR_COLOR);
+        }
+
+        window.getDecorView().setBackgroundColor(RIDER_SYSTEM_BAR_COLOR);
+        applyRiderSystemBarAppearance();
+
+        View contentView = findViewById(android.R.id.content);
+        if (contentView != null) {
+            contentView.setBackgroundColor(RIDER_SYSTEM_BAR_COLOR);
+            ViewCompat.setOnApplyWindowInsetsListener(contentView, (view, windowInsets) -> {
+                Insets systemBars = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                );
+                Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                int bottomInset = Math.max(systemBars.bottom, ime.bottom);
+                view.setPadding(
+                    systemBars.left,
+                    systemBars.top,
+                    systemBars.right,
+                    bottomInset
+                );
+                return WindowInsetsCompat.CONSUMED;
+            });
+            ViewCompat.requestApplyInsets(contentView);
+        }
+    }
+
+    private void applyRiderSystemBarAppearance() {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        View decorView = window.getDecorView();
+        WindowInsetsControllerCompat controller =
+            WindowCompat.getInsetsController(window, decorView);
+        if (controller != null) {
+            // Preserve visible light/white system icons on the dark #141416 Rider theme
+            controller.setAppearanceLightStatusBars(false);
+            controller.setAppearanceLightNavigationBars(false);
+        }
+    }
+}
+`;
+    fs.writeFileSync(riderMainActivityPath, riderMainActivitySrc, 'utf8');
+    console.log('Configured Rider MainActivity.java with native Android WindowInsets and status/navigation bar handling.');
+  } else {
+    console.warn('Rider MainActivity.java not found at expected path:', riderMainActivityPath);
+  }
+
+  // Match cold-launch Android theme status/navigation bars to the #141416 dark Rider header
+  const stylesPath = path.join(resDir, 'values', 'styles.xml');
+  if (fs.existsSync(stylesPath)) {
+    let stylesXml = fs.readFileSync(stylesPath, 'utf8');
+    if (!stylesXml.includes('android:statusBarColor')) {
+      stylesXml = stylesXml.replace(
+        /<style name="AppTheme\.NoActionBar"[^>]*>/,
+        (match) =>
+          `${match}
+        <item name="android:statusBarColor">#141416</item>
+        <item name="android:navigationBarColor">#141416</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">#141416</item>`
+      );
+      fs.writeFileSync(stylesPath, stylesXml, 'utf8');
+      console.log('Updated Rider Android styles.xml with dark #141416 status and navigation bar theme.');
+    }
+  }
+}
+
+

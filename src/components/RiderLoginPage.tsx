@@ -87,7 +87,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
   // Loading state while verifying rider role in Firestore after sign-in
   if (user && riderProfileLoading) {
     return (
-      <div className="min-h-screen bg-[#141416] text-white flex flex-col items-center justify-center p-6">
+      <div className="rider-login-safe bg-[#141416] text-white flex flex-col items-center justify-center">
         <div className="w-12 h-12 rounded-2xl bg-[#991B1B] border border-amber-400/40 flex items-center justify-center mb-4">
           <Bike className="w-6 h-6 text-amber-300" />
         </div>
@@ -101,7 +101,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
   // Case 1: Signed-in user whose rider account has been deactivated by Administration
   if (user && isInactiveRider) {
     return (
-      <div className="min-h-screen bg-[#141416] text-white flex items-center justify-center p-4">
+      <div className="rider-login-safe bg-[#141416] text-white flex items-center justify-center">
         <div className="w-full max-w-md bg-[#1C1C20] border border-red-900/60 rounded-2xl p-6 sm:p-8 shadow-2xl space-y-5">
           <div className="flex items-center gap-3">
             <div className="w-12 h-12 rounded-xl bg-[#991B1B]/25 border border-[#991B1B]/60 flex items-center justify-center shrink-0">
@@ -139,7 +139,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
   // Case 2: Signed-in customer or admin who is NOT an authorized active rider
   if (user && !isRider) {
     return (
-      <div className="min-h-screen bg-[#141416] text-white flex items-center justify-center p-4">
+      <div className="rider-login-safe bg-[#141416] text-white flex items-center justify-center">
         <div className="w-full max-w-md bg-[#1C1C20] border border-amber-500/30 rounded-2xl p-6 sm:p-8 shadow-2xl space-y-5">
           <div className="flex items-center gap-3">
             <div className="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
@@ -185,7 +185,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
   }
 
   return (
-    <div className="min-h-screen bg-[#141416] text-white flex flex-col justify-between p-4 sm:p-6">
+    <div className="rider-login-safe bg-[#141416] text-white flex flex-col justify-between sm:p-6">
       <div className="max-w-md w-full mx-auto pt-4 sm:pt-10">
         {!isRiderOnlyBuild() && (
           <button

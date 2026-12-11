@@ -52,6 +52,15 @@ const config: CapacitorConfig = {
         }),
   },
   plugins: {
+    ...(isRiderTarget
+      ? {
+          SystemBars: {
+            insetsHandling: 'disable',
+            style: 'DARK',
+            hidden: false,
+          },
+        }
+      : {}),
     PushNotifications: {
       presentationOptions: ['badge', 'sound', 'alert'],
     },
