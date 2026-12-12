@@ -1,7 +1,7 @@
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { PushNotifications } from '@capacitor/push-notifications';
-import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { getMessaging, getToken, isSupported, onMessage } from 'firebase/messaging';
 import { apiRequest, isNativeBundledApp } from './api';
 import { app, auth, db } from './firebase';
@@ -106,6 +106,78 @@ async function ensureAndroidNotificationChannel(isAdminChannel = false): Promise
   }
 }
 
+function hashFcmTokenShort(token: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < token.length; i++) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function getCustomerDeviceLabel(platform: 'android' | 'web'): string {
+  if (typeof navigator === 'undefined') {
+    return platform === 'android' ? 'Customer Android App' : 'Customer Web Browser';
+  }
+  const ua = navigator.userAgent || '';
+  if (platform === 'android') {
+    const match = ua.match(/Android\s[\d.]+;\s*([^;)]+)/i);
+    const model = match?.[1]?.trim();
+    return (model ? `Android (${model})` : 'Customer Android App').slice(0, 120);
+  }
+  return (ua.includes('Mobile') ? 'Mobile Web Browser' : 'Desktop Web Browser').slice(0, 120);
+}
+
+export async function saveCustomerFcmTokenToFirestore(params: {
+  token: string;
+  platform: 'android' | 'web';
+  appPackage?: string;
+}): Promise<boolean> {
+  const uid = auth.currentUser?.uid;
+  const cleanToken = String(params.token || '').trim().slice(0, 512);
+  if (!uid || cleanToken.length < 20) return false;
+
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const tokenId = `cust_${safeUid}_${params.platform}_${hashFcmTokenShort(cleanToken)}`.slice(0, 128);
+  const ref = doc(db, 'customer_fcm_tokens', tokenId);
+  const appPackage = String(
+    params.appPackage || (params.platform === 'android' ? 'com.buhkarihouse.delivery' : 'web')
+  )
+    .trim()
+    .slice(0, 120);
+  const deviceLabel = getCustomerDeviceLabel(params.platform);
+
+  try {
+    const snap = await getDoc(ref).catch(() => null);
+    if (snap?.exists()) {
+      await updateDoc(ref, {
+        token: cleanToken,
+        platform: params.platform,
+        deviceLabel,
+        appPackage,
+        isActive: true,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        tokenId,
+        customerId: uid,
+        token: cleanToken,
+        platform: params.platform,
+        deviceLabel,
+        appPackage,
+        isActive: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return true;
+  } catch (err) {
+    console.warn('Customer FCM token save note:', err);
+    return false;
+  }
+}
+
 async function persistPushRegistrationToFirestore(params: {
   platform: 'android' | 'web';
   token?: string;
@@ -127,12 +199,14 @@ async function persistPushRegistrationToFirestore(params: {
       pushPlatform: params.platform,
       updatedAt: serverTimestamp(),
     };
-    if (params.token) {
-      payload.fcmToken = params.token.slice(0, 512);
+    const effectiveToken =
+      params.token || (typeof existing.fcmToken === 'string' ? existing.fcmToken : '');
+    if (effectiveToken) {
+      payload.fcmToken = effectiveToken.slice(0, 512);
     }
     await setDoc(ref, payload);
-  } catch {
-    // Best-effort Firestore persistence — never block native notification activation
+  } catch (err) {
+    console.warn('Customer push settings save note:', err);
   }
 }
 
@@ -151,6 +225,10 @@ export async function checkNativeNotificationPermission(): Promise<
   try {
     const status = await LocalNotifications.checkPermissions();
     if (status.display === 'granted') return 'granted';
+    if (isAndroidFcmBundled()) {
+      const pushStatus = await PushNotifications.checkPermissions().catch(() => null);
+      if (pushStatus?.receive === 'granted') return 'granted';
+    }
     if (status.display === 'denied') return 'denied';
     return 'default';
   } catch {
@@ -276,6 +354,12 @@ export async function registerDeviceForPush(
           platform: 'android',
           appPackage: 'com.buhkarihouse.admin',
         });
+      } else if (role === 'customer' && fcmToken) {
+        await saveCustomerFcmTokenToFirestore({
+          token: fcmToken,
+          platform: 'android',
+          appPackage: 'com.buhkarihouse.delivery',
+        });
       }
 
       await persistPushRegistrationToFirestore({
@@ -304,7 +388,7 @@ export async function registerDeviceForPush(
           message:
             role === 'admin'
               ? 'Admin Android FCM push notifications are active on this device.'
-              : 'Android push notifications are enabled on this device.',
+              : 'Android background push notifications are active on this device (works even when the app is closed).',
         };
       }
 
@@ -314,7 +398,7 @@ export async function registerDeviceForPush(
         message:
           role === 'admin'
             ? 'Admin device notifications are enabled! For closed-app FCM push, bundle google-services.json for com.buhkarihouse.admin.'
-            : 'Android device notifications are enabled! Order updates, messages, and promos will alert your phone.',
+            : 'In-app Android notifications are enabled. For closed-app push notifications, rebuild the Customer APK with google-services.json (com.buhkarihouse.delivery) and deploy Firebase Cloud Functions.',
       };
     } catch (err) {
       return {
@@ -392,6 +476,12 @@ export async function registerDeviceForPush(
         platform: 'web',
         appPackage: 'web',
       });
+    } else if (role === 'customer') {
+      await saveCustomerFcmTokenToFirestore({
+        token,
+        platform: 'web',
+        appPackage: 'web',
+      });
     }
 
     await persistPushRegistrationToFirestore({
@@ -401,11 +491,15 @@ export async function registerDeviceForPush(
     });
 
     if (!isNativeBundledApp()) {
-      await apiRequest('/api/push/token', {
-        method: 'POST',
-        requireAuth: true,
-        body: { token, role, platform: 'web' },
-      });
+      try {
+        await apiRequest('/api/push/token', {
+          method: 'POST',
+          requireAuth: true,
+          body: { token, role, platform: 'web' },
+        });
+      } catch {
+        // Token is already saved in Firestore; ignore transient backend mirror failures
+      }
     }
 
     return {
@@ -440,6 +534,45 @@ export function subscribeToAdminPushTokenRefresh(): () => void {
       token: String(token.value),
       platform: 'android',
       appPackage: 'com.buhkarihouse.admin',
+    });
+  })
+    .then((h) => {
+      if (active) handle = h;
+      else void h.remove();
+    })
+    .catch(() => {});
+
+  return () => {
+    active = false;
+    if (handle) {
+      void handle.remove().catch(() => {});
+    }
+  };
+}
+
+/**
+ * Keeps the customer's Android FCM token refreshed in /customer_fcm_tokens and
+ * /CUSTOMER_NOTIFICATION_SETTINGS whenever Firebase rotates the registration token.
+ */
+export function subscribeToCustomerPushTokenRefresh(): () => void {
+  if (!isNativeAndroidApp() || !isAndroidFcmBundled()) {
+    return () => {};
+  }
+  let active = true;
+  let handle: PluginListenerHandle | null = null;
+
+  void PushNotifications.addListener('registration', (token) => {
+    if (!active || !token?.value) return;
+    const tokenValue = String(token.value);
+    void saveCustomerFcmTokenToFirestore({
+      token: tokenValue,
+      platform: 'android',
+      appPackage: 'com.buhkarihouse.delivery',
+    });
+    void persistPushRegistrationToFirestore({
+      platform: 'android',
+      token: tokenValue,
+      pushEnabled: true,
     });
   })
     .then((h) => {

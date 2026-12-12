@@ -1227,6 +1227,23 @@
         "orderCreatedAtMs", "printCount", "lastPrintedAtMs", "issuedByAdminUid",
         "createdAt", "updatedAt"
       ]
+    },
+    "CustomerFcmToken": {
+      "title": "CustomerFcmToken",
+      "description": "Customer device FCM push registration token stored under /customer_fcm_tokens/{tokenId} for reliable closed-app Android APK and Web/PWA background push notifications.",
+      "type": "object",
+      "properties": {
+        "tokenId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "token": { "type": "string", "minLength": 20, "maxLength": 512 },
+        "platform": { "type": "string", "enum": ["android", "web"] },
+        "deviceLabel": { "type": "string", "maxLength": 120 },
+        "appPackage": { "type": "string", "maxLength": 120 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tokenId", "customerId", "token", "platform", "deviceLabel", "appPackage", "isActive", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -1313,6 +1330,10 @@
     "/receipts/{receiptId}": {
       "schema": { "$ref": "#/entities/OrderReceipt" },
       "description": "Permanent order receipts linked 1-to-1 by orderId for Admin Dashboard preview, printing, PDF download, and Receipt History."
+    },
+    "/customer_fcm_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/CustomerFcmToken" },
+      "description": "Customer FCM device tokens for multi-device background push delivery when the Customer App is closed."
     }
   }
 }

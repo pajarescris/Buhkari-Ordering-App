@@ -32,7 +32,9 @@ self.addEventListener('push', (event) => {
       icon: '/pwa-192x192.png',
       badge: '/pwa-192x192.png',
       tag,
-      renotify: false,
+      renotify: true,
+      requireInteraction: false,
+      vibrate: [200, 100, 200],
       data: {
         actionTarget: data.actionTarget || data.tab || 'notifications',
         relatedOrderId: data.relatedOrderId || data.orderId || '',
@@ -56,7 +58,7 @@ self.addEventListener('notificationclick', (event) => {
   const params = new URLSearchParams();
   if (tab) params.set('tab', tab);
   if (orderId) params.set('orderId', orderId);
-  if (promotionId) params.set('promoId', promotionId);
+  if (promotionId) params.set('promotionId', promotionId);
   if (customerId) params.set('customerId', customerId);
 
   const targetUrl = params.toString() ? `/?${params.toString()}` : '/';

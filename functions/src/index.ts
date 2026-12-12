@@ -7,6 +7,7 @@ import * as logger from 'firebase-functions/logger';
 // Existing BUHKARI HOUSE named Cloud Firestore database (project: dogwood-incline-dxjsq)
 const FIRESTORE_DATABASE_ID = 'ai-studio-3f1c6657-3b11-47d0-884b-dd92d8e8554c';
 const ADMIN_NOTIFICATION_CHANNEL_ID = 'buhkari_admin_notifications';
+const CUSTOMER_NOTIFICATION_CHANNEL_ID = 'buhkari_updates';
 
 const adminApp = getApps().length > 0 ? getApps()[0] : initializeApp();
 const db = getFirestore(adminApp, FIRESTORE_DATABASE_ID);
@@ -498,6 +499,20 @@ export const onOrderUpdatedNotifyAdmins = onDocumentUpdated(
       return;
     }
 
+    // Guarantee customer order-status notification document exists so closed-app customer FCM push
+    // always fires even if the status update came from an offline-bundled Admin/Rider APK.
+    if (statusChanged && customerId) {
+      try {
+        await ensureCustomerOrderNotificationInCloudFunction(orderId, after, nextStatus);
+      } catch (custNotifErr) {
+        logger.warn('Customer order notification sync warning', {
+          orderId,
+          nextStatus,
+          error: String(custNotifErr),
+        });
+      }
+    }
+
     // A. Rider Accepted Order
     if (riderAcceptedNow) {
       await dispatchAdminNotification({
@@ -796,5 +811,317 @@ export const onCustomerMessageNotifyAdmins = onDocumentCreated(
       orderDate: formatIsoTimestamp(msg.timestamp),
       actionTarget: 'conversation',
     });
+  }
+);
+
+function isCustomerRegistrationAlert(entry: {
+  notificationId?: string;
+  title?: string;
+  message?: string;
+}): boolean {
+  const idText = String(entry.notificationId || '').toLowerCase();
+  if (
+    /\b(new_customer|customer_register|customer_registered|customer_registration|customer_signup|user_registered)\b/.test(
+      idText
+    )
+  ) {
+    return true;
+  }
+  const combined = `${entry.title || ''} ${entry.message || ''}`.toLowerCase();
+  return (
+    combined.includes('new customer registered') ||
+    combined.includes('new customer signed up') ||
+    combined.includes('customer registration alert')
+  );
+}
+
+function normalizeCustomerOrderNotifStatus(rawStatus: string): string {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  if (s === 'rider_assigned' || s === 'ready_for_pickup' || s === 'ready') {
+    return 'ready_for_delivery';
+  }
+  if (s === 'picked_up') return 'out_for_delivery';
+  return s;
+}
+
+function buildCustomerOrderNotifCopy(status: string): { title: string; message: string } | null {
+  switch (status) {
+    case 'placed':
+      return {
+        title: 'Order Received!',
+        message: 'Your BUHKARI HOUSE order has been successfully placed. Please wait for confirmation.',
+      };
+    case 'confirmed':
+      return {
+        title: 'Order Confirmed!',
+        message: 'Good news! BUHKARI HOUSE has confirmed your order.',
+      };
+    case 'preparing':
+      return {
+        title: 'Your Food Is Being Prepared!',
+        message: 'Our kitchen is now preparing your delicious order.',
+      };
+    case 'ready_for_delivery':
+      return {
+        title: 'Your Order Is Ready!',
+        message: 'Your order is ready for delivery and waiting for rider pickup.',
+      };
+    case 'out_for_delivery':
+      return {
+        title: 'Your Order Is On Its Way!',
+        message: 'Your BUHKARI HOUSE order is now out for delivery. Please get ready to receive it.',
+      };
+    case 'delivered':
+      return {
+        title: 'Order Successfully Delivered!',
+        message: 'Your order has been delivered. Thank you for choosing BUHKARI HOUSE!',
+      };
+    case 'cancelled':
+      return {
+        title: 'Order Cancelled',
+        message: 'Your order has been cancelled. Please check your order details for more information.',
+      };
+    default:
+      return null;
+  }
+}
+
+async function ensureCustomerOrderNotificationInCloudFunction(
+  orderId: string,
+  order: Record<string, unknown>,
+  rawStatus: string
+): Promise<void> {
+  const customerId = clampString(order.customerId, 128);
+  if (!customerId) return;
+  const canonicalStatus = normalizeCustomerOrderNotifStatus(rawStatus);
+  const copy = buildCustomerOrderNotifCopy(canonicalStatus);
+  if (!copy) return;
+
+  const notifId = sanitizeDocId(`ord_${orderId}_${canonicalStatus}`);
+  const notifRef = db.collection('NOTIFICATIONS').doc(notifId);
+
+  await db.runTransaction(async (tx) => {
+    const existing = await tx.get(notifRef);
+    if (existing.exists) return;
+    const now = FieldValue.serverTimestamp();
+    tx.set(notifRef, {
+      notificationId: notifId,
+      customerId: sanitizeDocId(customerId),
+      orderId: clampString(orderId, 128),
+      title: clampString(copy.title, 140),
+      message: clampString(copy.message, 600),
+      type: 'order',
+      notificationType: 'order',
+      orderStatus: canonicalStatus,
+      relatedOrderId: clampString(orderId, 128),
+      relatedPromotionId: '',
+      actionTarget: 'orders',
+      isRead: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+}
+
+/**
+ * 5. CUSTOMER CLOSED-APP BACKGROUND PUSH NOTIFICATIONS
+ * Fires whenever any document is created in /NOTIFICATIONS/{notificationId}
+ * (order updates, admin replies, promotions, announcements) and dispatches a high-priority
+ * FCM push to all registered devices for that customer so alerts arrive even when the app is closed.
+ */
+export const onCustomerNotificationSendPush = onDocumentCreated(
+  {
+    document: 'NOTIFICATIONS/{notificationId}',
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const notif = event.data?.data() as Record<string, unknown> | undefined;
+    if (!notif) return;
+
+    const notificationId = event.params.notificationId;
+    const customerId = clampString(notif.customerId, 128);
+    if (!customerId) return;
+
+    const title = clampString(notif.title, 140) || 'BUHKARI HOUSE';
+    const message = clampString(notif.message, 600);
+    if (!message) return;
+
+    if (isCustomerRegistrationAlert({ notificationId, title, message })) {
+      logger.info('Skipped disabled customer registration push notification', { notificationId });
+      return;
+    }
+
+    const notificationType = clampString(notif.notificationType || notif.type || 'order', 40).toLowerCase();
+    const actionTarget = clampString(notif.actionTarget || 'notifications', 40).toLowerCase();
+    const relatedOrderId = clampString(notif.relatedOrderId || notif.orderId, 128);
+    const relatedPromotionId = clampString(notif.relatedPromotionId, 128);
+
+    // 1. Respect customer's notification preferences & read any legacy fcmToken fallback
+    let legacyToken = '';
+    try {
+      const settingsSnap = await db.collection('CUSTOMER_NOTIFICATION_SETTINGS').doc(customerId).get();
+      if (settingsSnap.exists) {
+        const prefs = settingsSnap.data() || {};
+        if (notificationType === 'order' && prefs.orderNotifications === false) return;
+        if (notificationType === 'message' && prefs.messageNotifications === false) return;
+        if (notificationType === 'promotion' && prefs.promotionalNotifications === false) return;
+        if (notificationType === 'account' && prefs.generalAnnouncements === false) return;
+        legacyToken = clampString(prefs.fcmToken, 512);
+      }
+    } catch (prefErr) {
+      logger.warn('Customer notification preference lookup warning', {
+        customerId,
+        error: String(prefErr),
+      });
+    }
+
+    // 2. Gather all active multi-device tokens for this customer
+    const tokenEntries: Array<{ docId: string | null; token: string }> = [];
+    const seenTokens = new Set<string>();
+
+    try {
+      const tokensSnap = await db
+        .collection('customer_fcm_tokens')
+        .where('customerId', '==', customerId)
+        .where('isActive', '==', true)
+        .get();
+
+      for (const docSnap of tokensSnap.docs) {
+        const token = clampString(docSnap.data()?.token, 512);
+        if (!token || token.length < 20 || seenTokens.has(token)) continue;
+        seenTokens.add(token);
+        tokenEntries.push({ docId: docSnap.id, token });
+      }
+    } catch (tokenErr) {
+      logger.warn('Customer FCM token query warning', {
+        customerId,
+        error: String(tokenErr),
+      });
+    }
+
+    if (legacyToken && legacyToken.length >= 20 && !seenTokens.has(legacyToken)) {
+      seenTokens.add(legacyToken);
+      tokenEntries.push({ docId: null, token: legacyToken });
+    }
+
+    if (tokenEntries.length === 0) {
+      logger.info('No active customer FCM tokens registered yet', {
+        customerId,
+        notificationId,
+      });
+      return;
+    }
+
+    const payloadData: Record<string, string> = {
+      notificationId,
+      dedupeKey: notificationId,
+      notificationType,
+      actionTarget,
+      tab: actionTarget,
+      title,
+      body: message,
+      orderId: relatedOrderId,
+      relatedOrderId,
+      relatedPromotionId,
+      customerId,
+    };
+
+    const invalidTokenDocIds: string[] = [];
+    let clearLegacyToken = false;
+
+    for (let i = 0; i < tokenEntries.length; i += 500) {
+      const chunk = tokenEntries.slice(i, i + 500);
+      const multicast: MulticastMessage = {
+        tokens: chunk.map((entry) => entry.token),
+        notification: {
+          title,
+          body: message,
+        },
+        data: payloadData,
+        android: {
+          priority: 'high',
+          notification: {
+            channelId: CUSTOMER_NOTIFICATION_CHANNEL_ID,
+            sound: 'default',
+            defaultVibrateTimings: true,
+            notificationPriority: 'PRIORITY_MAX',
+            visibility: 'PUBLIC',
+            tag: notificationId,
+          },
+        },
+        webpush: {
+          headers: {
+            Urgency: 'high',
+          },
+          notification: {
+            title,
+            body: message,
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-192x192.png',
+            tag: notificationId,
+          },
+        },
+      };
+
+      const response = await messaging.sendEachForMulticast(multicast);
+      logger.info('Dispatched customer background FCM push', {
+        customerId,
+        notificationId,
+        notificationType,
+        successCount: response.successCount,
+        failureCount: response.failureCount,
+      });
+
+      response.responses.forEach((res, idx) => {
+        if (!res.success) {
+          const code = res.error?.code || '';
+          if (
+            code === 'messaging/registration-token-not-registered' ||
+            code === 'messaging/invalid-registration-token' ||
+            code === 'messaging/mismatched-credential'
+          ) {
+            const entry = chunk[idx];
+            if (entry.docId) {
+              invalidTokenDocIds.push(entry.docId);
+            } else {
+              clearLegacyToken = true;
+            }
+          } else {
+            logger.warn('FCM send warning for customer device', {
+              customerId,
+              docId: chunk[idx].docId || 'legacy_settings',
+              code,
+              message: res.error?.message,
+            });
+          }
+        }
+      });
+    }
+
+    if (invalidTokenDocIds.length > 0) {
+      const batch = db.batch();
+      for (const docId of invalidTokenDocIds) {
+        batch.delete(db.collection('customer_fcm_tokens').doc(docId));
+      }
+      await batch.commit();
+      logger.info('Cleaned up stale customer FCM tokens', {
+        customerId,
+        count: invalidTokenDocIds.length,
+      });
+    }
+
+    if (clearLegacyToken) {
+      try {
+        await db.collection('CUSTOMER_NOTIFICATION_SETTINGS').doc(customerId).set(
+          {
+            fcmToken: '',
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch {
+        // Non-fatal cleanup
+      }
+    }
   }
 );

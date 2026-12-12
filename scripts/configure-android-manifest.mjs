@@ -395,5 +395,78 @@ public class MainActivity extends BridgeActivity {
   }
 }
 
+// 6. Customer APK: Create the high-importance "buhkari_updates" Android notification channel
+// natively on launch so background/closed-app FCM notifications always display with sound,
+// vibration, and heads-up visibility on Android 8-16+ without altering the Customer APK layout.
+if (appTarget === 'customer') {
+  const customerMainActivityPath = path.join(
+    androidDir,
+    'app',
+    'src',
+    'main',
+    'java',
+    'com',
+    'buhkarihouse',
+    'delivery',
+    'MainActivity.java'
+  );
+
+  if (fs.existsSync(customerMainActivityPath)) {
+    const customerMainActivitySrc = `package com.buhkarihouse.delivery;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        createCustomerNotificationChannel();
+    }
+
+    private void createCustomerNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return;
+        }
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) {
+            return;
+        }
+        NotificationChannel channel = new NotificationChannel(
+            "buhkari_updates",
+            "BUHKARI HOUSE Alerts",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        channel.setDescription("Live delivery order updates, restaurant messages, and promotions.");
+        channel.enableLights(true);
+        channel.enableVibration(true);
+        channel.setVibrationPattern(new long[] { 0, 250, 150, 250 });
+        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        Uri defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        AudioAttributes audioAttributes = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build();
+        channel.setSound(defaultSound, audioAttributes);
+        manager.createNotificationChannel(channel);
+    }
+}
+`;
+    fs.writeFileSync(customerMainActivityPath, customerMainActivitySrc, 'utf8');
+    console.log(
+      'Configured Customer MainActivity.java (com.buhkarihouse.delivery) with native buhkari_updates notification channel.'
+    );
+  } else {
+    console.warn('Customer MainActivity.java not found at expected path:', customerMainActivityPath);
+  }
+}
+
 
 

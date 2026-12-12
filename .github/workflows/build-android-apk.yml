@@ -75,14 +75,22 @@ jobs:
       - name: Prepare optional Firebase google-services.json (${{ matrix.target }})
         env:
           TARGET: ${{ matrix.target }}
+          CUSTOMER_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.CUSTOMER_GOOGLE_SERVICES_JSON_BASE64 }}
+          RIDER_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.RIDER_GOOGLE_SERVICES_JSON_BASE64 }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           node -e '
             const fs = require("fs");
-            const raw = (process.env.GOOGLE_SERVICES_JSON_BASE64 || "").trim();
-            const expectedPkg = process.env.TARGET === "rider" ? "com.buhkarihouse.rider" : "com.buhkarihouse.delivery";
+            const target = process.env.TARGET;
+            const expectedPkg = target === "rider" ? "com.buhkarihouse.rider" : "com.buhkarihouse.delivery";
+            const candidates = [
+              target === "rider"
+                ? (process.env.RIDER_GOOGLE_SERVICES_JSON_BASE64 || "").trim()
+                : (process.env.CUSTOMER_GOOGLE_SERVICES_JSON_BASE64 || "").trim(),
+              (process.env.GOOGLE_SERVICES_JSON_BASE64 || "").trim(),
+            ].filter(Boolean);
             let enabled = "false";
-            if (raw) {
+            for (const raw of candidates) {
               try {
                 let text = raw;
                 if (!raw.startsWith("{")) {
@@ -96,15 +104,15 @@ jobs:
                 if (hasPkg) {
                   fs.writeFileSync("/tmp/buhkari-google-services.json", text + "\n", "utf8");
                   enabled = "true";
-                  console.log("Validated google-services.json for " + expectedPkg + " (FCM enabled).");
-                } else {
-                  console.log("google-services.json does not contain package " + expectedPkg + "; skipping FCM to prevent crash.");
+                  console.log("Validated google-services.json for " + expectedPkg + " (closed-app FCM enabled).");
+                  break;
                 }
               } catch (e) {
-                console.log("Could not parse GOOGLE_SERVICES_JSON_BASE64; continuing with native local notifications.");
+                // Try next secret candidate
               }
-            } else {
-              console.log("No GOOGLE_SERVICES_JSON_BASE64 secret configured; using native local notifications.");
+            }
+            if (enabled === "false") {
+              console.log("No matching google-services.json found for " + expectedPkg + "; closed-app FCM push will be disabled in this APK build.");
             }
             fs.appendFileSync(process.env.GITHUB_ENV, "VITE_ANDROID_FCM_ENABLED=" + enabled + "\n");
           '
@@ -233,12 +241,13 @@ jobs:
             SHA256=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA256:" | sed 's/.*SHA256:\s*//')
           fi
           {
-            echo "### Android APK Google Sign-In Fingerprints (\`${TARGET}\`)"
+            echo "### Android APK Google Sign-In & Push Status (\`${TARGET}\`)"
             echo "- **Package Name:** \`${PKG}\`"
+            echo "- **Closed-App FCM Push Enabled:** \`${VITE_ANDROID_FCM_ENABLED:-false}\`"
             echo "- **SHA-1:** \`${SHA1:-Unavailable (unsigned APK)}\`"
             echo "- **SHA-256:** \`${SHA256:-Unavailable (unsigned APK)}\`"
             echo ""
-            echo "To enable native Google Sign-In inside this APK, add an Android app with package name \`${PKG}\` and the SHA-1 above in [Firebase Project Settings](https://console.firebase.google.com/project/dogwood-incline-dxjsq/settings/general)."
+            echo "To enable closed-app FCM push notifications and native Google Sign-In inside this APK, register Android app \`${PKG}\` (with the SHA-1 above) in [Firebase Project Settings](https://console.firebase.google.com/project/dogwood-incline-dxjsq/settings/general), save its \`google-services.json\` into the \`GOOGLE_SERVICES_JSON_BASE64\` (or \`CUSTOMER_GOOGLE_SERVICES_JSON_BASE64\`) GitHub secret, and deploy Firebase Cloud Functions (\`firebase deploy --only functions\`)."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Android APK artifact

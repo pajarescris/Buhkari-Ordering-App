@@ -689,6 +689,27 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidCustomerFcmToken(data, tokenId) {
+      return data.keys().hasAll([
+          'tokenId', 'customerId', 'token', 'platform',
+          'deviceLabel', 'appPackage', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'tokenId', 'customerId', 'token', 'platform',
+          'deviceLabel', 'appPackage', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        data.tokenId == tokenId &&
+        isValidId(data.tokenId) &&
+        isValidId(data.customerId) &&
+        isStringBetween(data.token, 20, 512) &&
+        data.platform in ['android', 'web'] &&
+        isStringBetween(data.deviceLabel, 0, 120) &&
+        isStringBetween(data.appPackage, 0, 120) &&
+        data.isActive is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidAdminNotification(data, notificationId) {
       return data.keys().hasAll([
           'notificationId', 'dedupeKey', 'category', 'title', 'message',
@@ -1358,7 +1379,8 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'orderNotifications', 'messageNotifications',
-          'promotionalNotifications', 'generalAnnouncements', 'updatedAt'
+          'promotionalNotifications', 'generalAnnouncements',
+          'pushEnabled', 'pushPlatform', 'fcmToken', 'updatedAt'
         ]) &&
         (isOwner(customerId) || isAdmin());
       allow delete: if false;
@@ -1616,7 +1638,40 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 21. Connectivity test probe (read-only non-existent doc check)
+    // 21. Customer FCM Device Tokens (Owner-Only Multi-Device Background Push Registration)
+    match /customer_fcm_tokens/{tokenId} {
+      allow get: if isValidId(tokenId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.customerId == request.auth.uid
+      );
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(tokenId) &&
+        isValidCustomerFcmToken(incoming(), tokenId) &&
+        incoming().customerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedSignedIn() &&
+        isValidId(tokenId) &&
+        isValidCustomerFcmToken(incoming(), tokenId) &&
+        incoming().tokenId == existing().tokenId &&
+        incoming().customerId == existing().customerId &&
+        existing().customerId == request.auth.uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'token', 'platform', 'deviceLabel', 'appPackage', 'isActive', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedSignedIn() && isValidId(tokenId) && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid
+      );
+    }
+
+    // 22. Connectivity test probe (read-only non-existent doc check)
     match /test/connection {
       allow get: if true;
       allow write: if false;

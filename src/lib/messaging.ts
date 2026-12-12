@@ -579,14 +579,29 @@ export async function saveCustomerNotificationSettings(
 ): Promise<void> {
   const cleanId = makeValidDocId(customerId);
   try {
-    await setDoc(doc(db, 'CUSTOMER_NOTIFICATION_SETTINGS', cleanId), {
+    const ref = doc(db, 'CUSTOMER_NOTIFICATION_SETTINGS', cleanId);
+    const existingSnap = await getDoc(ref).catch(() => null);
+    const existing = existingSnap?.exists()
+      ? (existingSnap.data() as Record<string, unknown>)
+      : {};
+    const payload: Record<string, unknown> = {
       customerId: cleanId,
       orderNotifications: Boolean(settings.orderNotifications),
       messageNotifications: Boolean(settings.messageNotifications),
       promotionalNotifications: Boolean(settings.promotionalNotifications),
       generalAnnouncements: Boolean(settings.generalAnnouncements),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (typeof existing.pushEnabled === 'boolean') {
+      payload.pushEnabled = existing.pushEnabled;
+    }
+    if (existing.pushPlatform === 'android' || existing.pushPlatform === 'web') {
+      payload.pushPlatform = existing.pushPlatform;
+    }
+    if (typeof existing.fcmToken === 'string' && existing.fcmToken.trim()) {
+      payload.fcmToken = existing.fcmToken.trim().slice(0, 512);
+    }
+    await setDoc(ref, payload);
   } catch (error) {
     handleFirestoreError(
       error,

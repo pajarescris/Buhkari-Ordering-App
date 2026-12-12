@@ -59,6 +59,7 @@ import {
   markAlertSeen,
   registerDeviceForPush,
   showNativeDeviceNotification,
+  subscribeToCustomerPushTokenRefresh,
   subscribeToForegroundPush,
 } from '../lib/fcm';
 import {
@@ -989,9 +990,12 @@ export function CustomerPortal({
       }
     );
 
-    // If permission was already granted previously (Web or Android), silently refresh push registration
+    // Auto-sync Customer FCM token on Android APK (auto-requests permission on first launch)
+    // and silently refresh on Web when browser notification permission was already granted.
+    const unsubTokenRefresh = subscribeToCustomerPushTokenRefresh();
+    const isNativeCustomerApk = isNativeBundledApp();
     void checkNativeNotificationPermission().then((perm) => {
-      if (perm === 'granted') {
+      if (perm === 'granted' || (isNativeCustomerApk && perm === 'default')) {
         void registerDeviceForPush('customer').then((res) => {
           if (res.status === 'enabled') {
             setPushStatusText(res.message);
@@ -1006,6 +1010,7 @@ export function CustomerPortal({
       unsubAnnouncements();
       unsubSettings();
       unsubPush();
+      unsubTokenRefresh();
     };
   }, [user, showToast]);
 
@@ -1014,7 +1019,7 @@ export function CustomerPortal({
     const params = new URLSearchParams(window.location.search);
     const tab = params.get('tab');
     const orderId = params.get('orderId');
-    const promotionId = params.get('promotionId');
+    const promotionId = params.get('promotionId') || params.get('promoId');
     if (tab === 'orders' || tab === 'messages' || tab === 'notifications' || tab === 'account') {
       setActiveTab(tab);
       if (tab === 'orders' && orderId) setSelectedOrderId(orderId);
