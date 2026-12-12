@@ -667,6 +667,62 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidAdminFcmToken(data, tokenId) {
+      return data.keys().hasAll([
+          'tokenId', 'adminUid', 'adminEmail', 'token', 'platform',
+          'deviceLabel', 'appPackage', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'tokenId', 'adminUid', 'adminEmail', 'token', 'platform',
+          'deviceLabel', 'appPackage', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        data.tokenId == tokenId &&
+        isValidId(data.tokenId) &&
+        isValidId(data.adminUid) &&
+        isStringBetween(data.adminEmail, 3, 160) &&
+        isStringBetween(data.token, 20, 512) &&
+        data.platform in ['android', 'web'] &&
+        isStringBetween(data.deviceLabel, 0, 120) &&
+        isStringBetween(data.appPackage, 0, 120) &&
+        data.isActive is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminNotification(data, notificationId) {
+      return data.keys().hasAll([
+          'notificationId', 'dedupeKey', 'category', 'title', 'message',
+          'customerName', 'customerId', 'orderId', 'orderNumber', 'riderName',
+          'previousStatus', 'newStatus', 'totalAmount', 'actionTarget',
+          'isRead', 'source', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'notificationId', 'dedupeKey', 'category', 'title', 'message',
+          'customerName', 'customerId', 'orderId', 'orderNumber', 'riderName',
+          'previousStatus', 'newStatus', 'totalAmount', 'actionTarget',
+          'isRead', 'source', 'createdAt', 'updatedAt'
+        ]) &&
+        data.notificationId == notificationId &&
+        isValidId(data.notificationId) &&
+        isStringBetween(data.dedupeKey, 3, 160) &&
+        data.category in ['new_order', 'order_status', 'rider_update', 'customer_message'] &&
+        isStringBetween(data.title, 1, 140) &&
+        isStringBetween(data.message, 1, 600) &&
+        isStringBetween(data.customerName, 0, 100) &&
+        isStringBetween(data.customerId, 0, 128) &&
+        isStringBetween(data.orderId, 0, 128) &&
+        isStringBetween(data.orderNumber, 0, 40) &&
+        isStringBetween(data.riderName, 0, 100) &&
+        isStringBetween(data.previousStatus, 0, 60) &&
+        isStringBetween(data.newStatus, 0, 60) &&
+        isNonNegNumber(data.totalAmount, 500000) &&
+        data.actionTarget in ['order', 'conversation'] &&
+        data.isRead is bool &&
+        data.source in ['cloud_function', 'client_sync'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // === Collection Rules ===
 
     // 1. Admins directory
@@ -1380,7 +1436,71 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(collectionId);
     }
 
-    // 17. Connectivity test probe (read-only non-existent doc check)
+    // 17. Authorized Admin FCM Push Tokens (Admin-Only Multi-Device Registration)
+    match /admin_fcm_tokens/{tokenId} {
+      allow get: if isValidId(tokenId) && isAdmin();
+      allow list: if isVerifiedEmailSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.adminUid == request.auth.uid
+      );
+      allow create: if isAdmin() &&
+        isValidId(tokenId) &&
+        isValidAdminFcmToken(incoming(), tokenId) &&
+        incoming().adminUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(tokenId) &&
+        isValidAdminFcmToken(incoming(), tokenId) &&
+        incoming().tokenId == existing().tokenId &&
+        incoming().adminUid == existing().adminUid &&
+        existing().adminUid == request.auth.uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'token', 'platform', 'deviceLabel', 'appPackage', 'isActive', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(tokenId) && (
+        isBootstrappedAdmin() ||
+        existing().adminUid == request.auth.uid
+      );
+    }
+
+    // 18. Admin Notification History (Strict Admin-Only Real-Time Alert Inbox)
+    match /admin_notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() &&
+        isValidId(notificationId) &&
+        isValidAdminNotification(incoming(), notificationId) &&
+        incoming().isRead == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(notificationId) &&
+        isValidAdminNotification(incoming(), notificationId) &&
+        incoming().notificationId == existing().notificationId &&
+        incoming().dedupeKey == existing().dedupeKey &&
+        incoming().category == existing().category &&
+        incoming().title == existing().title &&
+        incoming().message == existing().message &&
+        incoming().customerName == existing().customerName &&
+        incoming().customerId == existing().customerId &&
+        incoming().orderId == existing().orderId &&
+        incoming().orderNumber == existing().orderNumber &&
+        incoming().riderName == existing().riderName &&
+        incoming().previousStatus == existing().previousStatus &&
+        incoming().newStatus == existing().newStatus &&
+        incoming().totalAmount == existing().totalAmount &&
+        incoming().actionTarget == existing().actionTarget &&
+        incoming().source == existing().source &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(notificationId);
+    }
+
+    // 19. Connectivity test probe (read-only non-existent doc check)
     match /test/connection {
       allow get: if true;
       allow write: if false;

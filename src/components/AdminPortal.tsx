@@ -87,6 +87,26 @@ import {
   subscribeToAllRiders,
 } from '../lib/riderService';
 import {
+  buildCustomerMessageAdminAlert,
+  buildNewOrderAdminAlert,
+  buildOrderUpdateAdminAlerts,
+  markAdminNotificationRead,
+  recordAdminNotificationIfMissing,
+  subscribeToAdminFcmTokens,
+  subscribeToAdminNotifications,
+} from '../lib/adminNotifications';
+import {
+  ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
+  checkNativeNotificationPermission,
+  markAlertSeen,
+  registerDeviceForPush,
+  showNativeDeviceNotification,
+  subscribeToAdminPushTokenRefresh,
+  subscribeToForegroundPush,
+} from '../lib/fcm';
+import {
+  type AdminFcmToken,
+  type AdminNotification,
   type AppPortal,
   type Conversation,
   type DeliveryArea,
@@ -230,11 +250,16 @@ export function AdminPortal({
   const [seedingMenu, setSeedingMenu] = useState(false);
   const catalogBackfilledRef = useRef(false);
 
-  // Real-time Customer Conversations & Promotions (Firestore)
+  // Real-time Customer Conversations, Promotions & Admin Push Notifications (Firestore)
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [promotions, setPromotions] = useState<Promotion[]>([]);
+  const [adminNotifications, setAdminNotifications] = useState<AdminNotification[]>([]);
+  const [adminFcmTokens, setAdminFcmTokens] = useState<AdminFcmToken[]>([]);
+  const [externalSelectedCustomerId, setExternalSelectedCustomerId] = useState<string | null>(null);
   const prevUnreadByConvRef = useRef<Record<string, number>>({});
   const convBaselineLoadedRef = useRef(false);
+  const prevOrdersMapRef = useRef<Map<string, Order>>(new Map());
+  const ordersBaselineLoadedRef = useRef(false);
 
   const notify = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
     setFeedback({ text, tone });
@@ -265,7 +290,20 @@ export function AdminPortal({
           for (const c of list) {
             const prevCount = prevUnreadByConvRef.current[c.conversationId] || 0;
             if (c.unreadAdminCount > prevCount && c.lastSenderRole === 'customer') {
-              notify(`New message from ${c.customerName}: "${c.lastMessage.slice(0, 80)}"`, 'success');
+              const draft = buildCustomerMessageAdminAlert(c);
+              if (draft && !markAlertSeen(draft.dedupeKey)) {
+                void recordAdminNotificationIfMissing(draft);
+                notify(`${draft.title}: ${draft.message}`, 'success');
+                void showNativeDeviceNotification({
+                  title: draft.title,
+                  body: draft.message,
+                  dedupeKey: draft.dedupeKey,
+                  actionTarget: 'messages',
+                  customerId: draft.customerId,
+                  notificationId: draft.notificationId,
+                  channelId: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
+                });
+              }
             }
           }
         } else {
@@ -316,11 +354,159 @@ export function AdminPortal({
     [conversations]
   );
 
+  const unreadAdminNotificationsCount = useMemo(
+    () => adminNotifications.filter((n) => !n.isRead).length,
+    [adminNotifications]
+  );
+
+  const handleOpenOrderFromNotification = useCallback((orderId: string) => {
+    if (!orderId) return;
+    setActiveTab('orders');
+    setOrderFilter('all');
+    setDetailOrderId(orderId);
+  }, []);
+
+  const handleOpenConversationFromNotification = useCallback((customerId: string) => {
+    if (!customerId) return;
+    setActiveTab('messages');
+    setExternalSelectedCustomerId(customerId);
+  }, []);
+
+  // Subscribe to Admin Notification History & Registered Admin FCM Device Tokens
+  useEffect(() => {
+    if (!user?.uid) return;
+    const unsubNotifs = subscribeToAdminNotifications((items) => {
+      setAdminNotifications(items);
+    });
+    const unsubTokens = subscribeToAdminFcmTokens((tokens) => {
+      setAdminFcmTokens(tokens);
+    });
+    return () => {
+      unsubNotifs();
+      unsubTokens();
+    };
+  }, [user?.uid]);
+
+  // Auto-sync Admin device FCM token & listen for token refreshes and push notification taps
+  useEffect(() => {
+    if (!user?.uid) return;
+    let cancelled = false;
+
+    void checkNativeNotificationPermission().then((perm) => {
+      if (cancelled) return;
+      if (perm === 'granted' || (adminOnlyApp && perm === 'default')) {
+        void registerDeviceForPush('admin');
+      }
+    });
+
+    const unsubTokenRefresh = subscribeToAdminPushTokenRefresh();
+    const unsubForegroundPush = subscribeToForegroundPush(
+      (payload) => {
+        notify(`${payload.title}: ${payload.body}`, 'success');
+        void showNativeDeviceNotification({
+          title: payload.title,
+          body: payload.body,
+          dedupeKey: payload.dedupeKey,
+          actionTarget: payload.actionTarget,
+          relatedOrderId: payload.relatedOrderId,
+          customerId: payload.customerId,
+          notificationId: payload.notificationId,
+          channelId: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
+        });
+      },
+      (target) => {
+        if (target.notificationId) {
+          void markAdminNotificationRead(target.notificationId);
+        }
+        if (target.customerId || target.tab === 'messages') {
+          if (target.customerId) {
+            handleOpenConversationFromNotification(target.customerId);
+          } else {
+            setActiveTab('messages');
+          }
+          return;
+        }
+        if (target.orderId) {
+          handleOpenOrderFromNotification(target.orderId);
+          return;
+        }
+        if (target.tab === 'orders') {
+          setActiveTab('orders');
+        } else {
+          setActiveTab('notifications');
+        }
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsubTokenRefresh();
+      unsubForegroundPush();
+    };
+  }, [
+    user?.uid,
+    adminOnlyApp,
+    notify,
+    handleOpenOrderFromNotification,
+    handleOpenConversationFromNotification,
+  ]);
+
   // Real-time Firestore subscription to the shared `/orders` collection (authoritative source of truth)
   useEffect(() => {
     setOrdersListenerError(null);
+    ordersBaselineLoadedRef.current = false;
+    prevOrdersMapRef.current = new Map();
+
     const unsubOrders = subscribeToAllAdminOrders(
       (list) => {
+        if (ordersBaselineLoadedRef.current) {
+          const prevMap = prevOrdersMapRef.current;
+          for (const order of list) {
+            const prev = prevMap.get(order.id);
+            if (!prev) {
+              const draft = buildNewOrderAdminAlert(order);
+              if (!markAlertSeen(draft.dedupeKey)) {
+                void recordAdminNotificationIfMissing(draft);
+                notify(`${draft.title}: ${draft.message}`, 'success');
+                void showNativeDeviceNotification({
+                  title: draft.title,
+                  body: draft.message,
+                  dedupeKey: draft.dedupeKey,
+                  actionTarget: 'orders',
+                  relatedOrderId: draft.orderId,
+                  notificationId: draft.notificationId,
+                  channelId: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
+                });
+              }
+            } else {
+              const alerts = buildOrderUpdateAdminAlerts(prev, order);
+              for (const draft of alerts) {
+                if (!markAlertSeen(draft.dedupeKey)) {
+                  void recordAdminNotificationIfMissing(draft);
+                  notify(`${draft.title}: ${draft.message}`, 'success');
+                  void showNativeDeviceNotification({
+                    title: draft.title,
+                    body: draft.message,
+                    dedupeKey: draft.dedupeKey,
+                    actionTarget: 'orders',
+                    relatedOrderId: draft.orderId,
+                    notificationId: draft.notificationId,
+                    channelId: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
+                  });
+                }
+              }
+            }
+          }
+        } else {
+          ordersBaselineLoadedRef.current = true;
+        }
+
+        const nextMap = new Map<string, Order>();
+        for (const o of list) {
+          nextMap.set(o.id, o);
+        }
+        prevOrdersMapRef.current = nextMap;
+
         setFirestoreOrders(list);
         setOrdersListenerError(null);
         setLoadingOrders(false);
@@ -332,7 +518,7 @@ export function AdminPortal({
       }
     );
     return () => unsubOrders();
-  }, [ordersListenerKey, user?.uid]);
+  }, [ordersListenerKey, user?.uid, notify]);
 
   const refreshAdminData = useCallback(async (silent = false) => {
     if (silent && typeof document !== 'undefined' && document.hidden) return;
@@ -1464,6 +1650,11 @@ export function AdminPortal({
                     {totalUnreadCustomerMessages > 99 ? '99+' : totalUnreadCustomerMessages}
                   </span>
                 )}
+                {key === 'notifications' && unreadAdminNotificationsCount > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                    {unreadAdminNotificationsCount > 99 ? '99+' : unreadAdminNotificationsCount}
+                  </span>
+                )}
               </button>
             ))}
           </nav>
@@ -1532,6 +1723,11 @@ export function AdminPortal({
               {key === 'messages' && totalUnreadCustomerMessages > 0 && (
                 <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
                   {totalUnreadCustomerMessages > 99 ? '99+' : totalUnreadCustomerMessages}
+                </span>
+              )}
+              {key === 'notifications' && unreadAdminNotificationsCount > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                  {unreadAdminNotificationsCount > 99 ? '99+' : unreadAdminNotificationsCount}
                 </span>
               )}
             </button>
@@ -3019,6 +3215,12 @@ cd android && ./gradlew assembleDebug`}
               adminUid={user.uid}
               conversations={conversations}
               promotions={promotions}
+              adminNotifications={adminNotifications}
+              adminDeviceCount={adminFcmTokens.length}
+              externalSelectedCustomerId={externalSelectedCustomerId}
+              onClearExternalSelectedCustomer={() => setExternalSelectedCustomerId(null)}
+              onOpenOrder={handleOpenOrderFromNotification}
+              onOpenConversation={handleOpenConversationFromNotification}
               onNotify={notify}
             />
           )}

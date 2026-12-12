@@ -34,9 +34,11 @@ self.addEventListener('push', (event) => {
       tag,
       renotify: false,
       data: {
-        actionTarget: data.actionTarget || 'notifications',
-        relatedOrderId: data.relatedOrderId || '',
+        actionTarget: data.actionTarget || data.tab || 'notifications',
+        relatedOrderId: data.relatedOrderId || data.orderId || '',
         relatedPromotionId: data.relatedPromotionId || '',
+        customerId: data.customerId || '',
+        notificationId: data.notificationId || '',
       },
     })
   );
@@ -45,10 +47,17 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = event.notification.data || {};
+  const tab = data.actionTarget || data.tab || 'notifications';
+  const orderId = data.relatedOrderId || data.orderId || '';
+  const promotionId = data.relatedPromotionId || '';
+  const customerId = data.customerId || '';
+  const notificationId = data.notificationId || '';
+
   const params = new URLSearchParams();
-  if (data.actionTarget) params.set('tab', data.actionTarget);
-  if (data.relatedOrderId) params.set('orderId', data.relatedOrderId);
-  if (data.relatedPromotionId) params.set('promoId', data.relatedPromotionId);
+  if (tab) params.set('tab', tab);
+  if (orderId) params.set('orderId', orderId);
+  if (promotionId) params.set('promoId', promotionId);
+  if (customerId) params.set('customerId', customerId);
 
   const targetUrl = params.toString() ? `/?${params.toString()}` : '/';
 
@@ -56,7 +65,14 @@ self.addEventListener('notificationclick', (event) => {
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
         if ('focus' in client) {
-          client.postMessage({ type: 'BUHKARI_NOTIFICATION_NAVIGATE', data });
+          client.postMessage({
+            type: 'BUHKARI_NOTIFICATION_NAVIGATE',
+            tab,
+            orderId: orderId || undefined,
+            promotionId: promotionId || undefined,
+            customerId: customerId || undefined,
+            notificationId: notificationId || undefined,
+          });
           return client.focus();
         }
       }

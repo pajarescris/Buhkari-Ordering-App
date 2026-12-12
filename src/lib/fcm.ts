@@ -5,8 +5,10 @@ import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { getMessaging, getToken, isSupported, onMessage } from 'firebase/messaging';
 import { apiRequest, isNativeBundledApp } from './api';
 import { app, auth, db } from './firebase';
+import { saveAdminFcmTokenToFirestore } from './adminNotifications';
 
 export const ANDROID_NOTIFICATION_CHANNEL_ID = 'buhkari_updates';
+export const ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID = 'buhkari_admin_notifications';
 
 export interface ForegroundPushPayload {
   title: string;
@@ -16,6 +18,8 @@ export interface ForegroundPushPayload {
   notificationType: 'order' | 'message' | 'promotion' | 'account';
   relatedOrderId?: string;
   relatedPromotionId?: string;
+  customerId?: string;
+  notificationId?: string;
 }
 
 export interface PushSetupResult {
@@ -32,6 +36,9 @@ export interface NativeDeviceNotificationInput {
   actionTarget?: 'orders' | 'messages' | 'promotions' | 'account' | 'menu' | 'notifications';
   relatedOrderId?: string;
   relatedPromotionId?: string;
+  customerId?: string;
+  notificationId?: string;
+  channelId?: string;
 }
 
 // Client-side deduplication cache so foreground & Firestore listeners never double-alert
@@ -50,6 +57,7 @@ export function markAlertSeen(key: string): boolean {
 }
 
 let androidChannelReady = false;
+let adminAndroidChannelReady = false;
 let nativeNotificationSeq = Math.floor(Date.now() % 100000);
 
 function isNativeAndroidApp(): boolean {
@@ -64,19 +72,35 @@ function isAndroidFcmBundled(): boolean {
   return String(import.meta.env.VITE_ANDROID_FCM_ENABLED || '').toLowerCase() === 'true';
 }
 
-async function ensureAndroidNotificationChannel(): Promise<void> {
-  if (!isNativeAndroidApp() || androidChannelReady) return;
+async function ensureAndroidNotificationChannel(isAdminChannel = false): Promise<void> {
+  if (!isNativeAndroidApp()) return;
+  if (isAdminChannel && adminAndroidChannelReady) return;
+  if (!isAdminChannel && androidChannelReady) return;
   try {
-    await LocalNotifications.createChannel({
-      id: ANDROID_NOTIFICATION_CHANNEL_ID,
-      name: 'BUHKARI HOUSE Alerts',
-      description: 'Live delivery order updates, restaurant messages, and promotions',
-      importance: 5,
-      visibility: 1,
-      vibration: true,
-      lights: true,
-    });
-    androidChannelReady = true;
+    if (isAdminChannel) {
+      await LocalNotifications.createChannel({
+        id: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
+        name: 'Buhkari House Admin Notifications',
+        description:
+          'Real-time alerts for new orders, order status updates, rider delivery progress, and customer messages',
+        importance: 5,
+        visibility: 1,
+        vibration: true,
+        lights: true,
+      });
+      adminAndroidChannelReady = true;
+    } else {
+      await LocalNotifications.createChannel({
+        id: ANDROID_NOTIFICATION_CHANNEL_ID,
+        name: 'BUHKARI HOUSE Alerts',
+        description: 'Live delivery order updates, restaurant messages, and promotions',
+        importance: 5,
+        visibility: 1,
+        vibration: true,
+        lights: true,
+      });
+      androidChannelReady = true;
+    }
   } catch {
     // Channel creation is Android 8+ only and safe to ignore on unsupported devices
   }
@@ -145,7 +169,8 @@ export async function showNativeDeviceNotification(
   try {
     const perm = await LocalNotifications.checkPermissions();
     if (perm.display !== 'granted') return;
-    await ensureAndroidNotificationChannel();
+    const targetChannelId = input.channelId || ANDROID_NOTIFICATION_CHANNEL_ID;
+    await ensureAndroidNotificationChannel(targetChannelId === ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID);
 
     nativeNotificationSeq = (nativeNotificationSeq + 1) % 2147480000;
     const id = Math.max(1, nativeNotificationSeq);
@@ -156,12 +181,14 @@ export async function showNativeDeviceNotification(
           id,
           title: (input.title || 'BUHKARI HOUSE').slice(0, 120),
           body: (input.body || '').slice(0, 300),
-          channelId: ANDROID_NOTIFICATION_CHANNEL_ID,
+          channelId: targetChannelId,
           smallIcon: 'ic_launcher',
           extra: {
             tab: input.actionTarget || 'notifications',
             orderId: input.relatedOrderId || '',
             promotionId: input.relatedPromotionId || '',
+            customerId: input.customerId || '',
+            notificationId: input.notificationId || '',
           },
         },
       ],
@@ -223,7 +250,7 @@ export async function registerDeviceForPush(
   // 1. Native Android Capacitor App (LocalNotifications + optional FCM PushNotifications)
   if (isNativeAndroidApp()) {
     try {
-      await ensureAndroidNotificationChannel();
+      await ensureAndroidNotificationChannel(role === 'admin');
 
       const currentPerm = await LocalNotifications.checkPermissions();
       const granted =
@@ -242,6 +269,14 @@ export async function registerDeviceForPush(
 
       // Attempt background FCM token registration (succeeds automatically when google-services.json is bundled)
       const fcmToken = await tryRegisterNativeFcmToken();
+
+      if (role === 'admin' && fcmToken) {
+        await saveAdminFcmTokenToFirestore({
+          token: fcmToken,
+          platform: 'android',
+          appPackage: 'com.buhkarihouse.admin',
+        });
+      }
 
       await persistPushRegistrationToFirestore({
         platform: 'android',
@@ -266,7 +301,10 @@ export async function registerDeviceForPush(
           status: 'enabled',
           token: fcmToken,
           platform: 'android',
-          message: 'Android push notifications are enabled on this device.',
+          message:
+            role === 'admin'
+              ? 'Admin Android FCM push notifications are active on this device.'
+              : 'Android push notifications are enabled on this device.',
         };
       }
 
@@ -274,7 +312,9 @@ export async function registerDeviceForPush(
         status: 'enabled',
         platform: 'android',
         message:
-          'Android device notifications are enabled! Order updates, messages, and promos will alert your phone.',
+          role === 'admin'
+            ? 'Admin device notifications are enabled! For closed-app FCM push, bundle google-services.json for com.buhkarihouse.admin.'
+            : 'Android device notifications are enabled! Order updates, messages, and promos will alert your phone.',
       };
     } catch (err) {
       return {
@@ -346,6 +386,14 @@ export async function registerDeviceForPush(
       };
     }
 
+    if (role === 'admin') {
+      await saveAdminFcmTokenToFirestore({
+        token,
+        platform: 'web',
+        appPackage: 'web',
+      });
+    }
+
     await persistPushRegistrationToFirestore({
       platform: 'web',
       token,
@@ -375,9 +423,48 @@ export async function registerDeviceForPush(
   }
 }
 
+/**
+ * Keeps the admin device's Android FCM token refreshed in /admin_fcm_tokens whenever
+ * Firebase rotates the registration token on Android.
+ */
+export function subscribeToAdminPushTokenRefresh(): () => void {
+  if (!isNativeAndroidApp() || !isAndroidFcmBundled()) {
+    return () => {};
+  }
+  let active = true;
+  let handle: PluginListenerHandle | null = null;
+
+  void PushNotifications.addListener('registration', (token) => {
+    if (!active || !token?.value) return;
+    void saveAdminFcmTokenToFirestore({
+      token: String(token.value),
+      platform: 'android',
+      appPackage: 'com.buhkarihouse.admin',
+    });
+  })
+    .then((h) => {
+      if (active) handle = h;
+      else void h.remove();
+    })
+    .catch(() => {});
+
+  return () => {
+    active = false;
+    if (handle) {
+      void handle.remove().catch(() => {});
+    }
+  };
+}
+
 export function subscribeToForegroundPush(
   onReceive: (payload: ForegroundPushPayload) => void,
-  onNavigate?: (target: { tab: string; orderId?: string; promotionId?: string }) => void
+  onNavigate?: (target: {
+    tab: string;
+    orderId?: string;
+    promotionId?: string;
+    customerId?: string;
+    notificationId?: string;
+  }) => void
 ): () => void {
   let unsubFcm: (() => void) | null = null;
   const nativeHandles: PluginListenerHandle[] = [];
@@ -392,6 +479,8 @@ export function subscribeToForegroundPush(
         tab: extra.tab || 'notifications',
         orderId: extra.orderId || undefined,
         promotionId: extra.promotionId || undefined,
+        customerId: extra.customerId || undefined,
+        notificationId: extra.notificationId || undefined,
       });
     })
       .then((h) => {
@@ -409,7 +498,7 @@ export function subscribeToForegroundPush(
 
         const title = notification.title || data.title || 'BUHKARI HOUSE';
         const body = notification.body || data.body || '';
-        const actionTarget = (data.actionTarget || 'notifications') as ForegroundPushPayload['actionTarget'];
+        const actionTarget = (data.actionTarget || data.tab || 'notifications') as ForegroundPushPayload['actionTarget'];
         const notificationType = (data.notificationType || 'account') as ForegroundPushPayload['notificationType'];
 
         onReceive({
@@ -418,8 +507,10 @@ export function subscribeToForegroundPush(
           dedupeKey,
           actionTarget,
           notificationType,
-          relatedOrderId: data.relatedOrderId || undefined,
+          relatedOrderId: data.relatedOrderId || data.orderId || undefined,
           relatedPromotionId: data.relatedPromotionId || undefined,
+          customerId: data.customerId || undefined,
+          notificationId: data.notificationId || undefined,
         });
       })
         .then((h) => {
@@ -435,6 +526,8 @@ export function subscribeToForegroundPush(
           tab: data.actionTarget || data.tab || 'notifications',
           orderId: data.relatedOrderId || data.orderId || undefined,
           promotionId: data.relatedPromotionId || data.promotionId || undefined,
+          customerId: data.customerId || undefined,
+          notificationId: data.notificationId || undefined,
         });
       })
         .then((h) => {
@@ -448,13 +541,22 @@ export function subscribeToForegroundPush(
   // 2. Web Service Worker click navigation messages
   const handleSwMessage = (event: MessageEvent) => {
     const data = event.data as
-      | { type?: string; tab?: string; orderId?: string; promotionId?: string }
+      | {
+          type?: string;
+          tab?: string;
+          orderId?: string;
+          promotionId?: string;
+          customerId?: string;
+          notificationId?: string;
+        }
       | undefined;
     if (data?.type === 'BUHKARI_NOTIFICATION_NAVIGATE' && data.tab && onNavigate) {
       onNavigate({
         tab: data.tab,
         orderId: data.orderId,
         promotionId: data.promotionId,
+        customerId: data.customerId,
+        notificationId: data.notificationId,
       });
     }
   };
@@ -475,7 +577,7 @@ export function subscribeToForegroundPush(
 
           const title = msg.notification?.title || data.title || 'BUHKARI HOUSE';
           const body = msg.notification?.body || data.body || '';
-          const actionTarget = (data.actionTarget || 'notifications') as ForegroundPushPayload['actionTarget'];
+          const actionTarget = (data.actionTarget || data.tab || 'notifications') as ForegroundPushPayload['actionTarget'];
           const notificationType = (data.notificationType || 'account') as ForegroundPushPayload['notificationType'];
 
           onReceive({
@@ -484,8 +586,10 @@ export function subscribeToForegroundPush(
             dedupeKey,
             actionTarget,
             notificationType,
-            relatedOrderId: data.relatedOrderId || undefined,
+            relatedOrderId: data.relatedOrderId || data.orderId || undefined,
             relatedPromotionId: data.relatedPromotionId || undefined,
+            customerId: data.customerId || undefined,
+            notificationId: data.notificationId || undefined,
           });
         });
       })

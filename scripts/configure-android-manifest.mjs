@@ -13,6 +13,12 @@ if (!fs.existsSync(manifestPath)) {
   process.exit(1);
 }
 
+const appTarget = String(process.env.CAPACITOR_APP_TARGET || 'customer')
+  .trim()
+  .toLowerCase();
+const defaultNotificationChannelId =
+  appTarget === 'admin' ? 'buhkari_admin_notifications' : 'buhkari_updates';
+
 // 1. Patch AndroidManifest.xml with GPS, Notification, and Google Maps / Phone intent queries
 let manifest = fs.readFileSync(manifestPath, 'utf8');
 
@@ -64,11 +70,16 @@ if (!manifest.includes('com.google.firebase.messaging.default_notification_chann
     '</application>',
     `        <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
-            android:value="buhkari_updates" />
+            android:value="${defaultNotificationChannelId}" />
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_icon"
             android:resource="@mipmap/ic_launcher" />
     </application>`
+  );
+} else {
+  manifest = manifest.replace(
+    /(<meta-data\s+android:name="com\.google\.firebase\.messaging\.default_notification_channel_id"\s+android:value=")[^"]*("\s*\/>)/,
+    `$1${defaultNotificationChannelId}$2`
   );
 }
 
@@ -165,9 +176,8 @@ if (fs.existsSync(pushPluginPath)) {
 // so the WebView starts cleanly below the status bar / display cutout and ends cleanly above
 // the bottom Android navigation bar (and soft keyboard) across Android 10–16+, without
 // altering the web browser layout or affecting the Customer APK.
-const appTarget = String(process.env.CAPACITOR_APP_TARGET || 'customer')
-  .trim()
-  .toLowerCase();
+// For the Admin APK, also create the high-importance "Buhkari House Admin Notifications" channel
+// natively on launch so background/closed FCM pushes always play sound and vibrate.
 if (appTarget === 'rider' || appTarget === 'admin') {
   const targetPkgName =
     appTarget === 'admin' ? 'com.buhkarihouse.admin' : 'com.buhkarihouse.rider';
@@ -186,9 +196,53 @@ if (appTarget === 'rider' || appTarget === 'admin') {
   );
 
   if (fs.existsSync(targetMainActivityPath)) {
+    const adminChannelImports =
+      appTarget === 'admin'
+        ? `import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
+import android.net.Uri;
+`
+        : '';
+    const adminChannelCall =
+      appTarget === 'admin' ? '\n        createAdminNotificationChannel();' : '';
+    const adminChannelMethod =
+      appTarget === 'admin'
+        ? `
+    private void createAdminNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return;
+        }
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) {
+            return;
+        }
+        NotificationChannel channel = new NotificationChannel(
+            "buhkari_admin_notifications",
+            "Buhkari House Admin Notifications",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        channel.setDescription("Real-time alerts for new orders, order status updates, rider delivery progress, and customer messages.");
+        channel.enableLights(true);
+        channel.enableVibration(true);
+        channel.setVibrationPattern(new long[] { 0, 250, 150, 250 });
+        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        Uri defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        AudioAttributes audioAttributes = new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build();
+        channel.setSound(defaultSound, audioAttributes);
+        manager.createNotificationChannel(channel);
+    }
+`
+        : '';
+
     const mainActivitySrc = `package ${targetPkgName};
 
-import android.graphics.Color;
+${adminChannelImports}import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -205,7 +259,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
+        super.onCreate(savedInstanceState);${adminChannelCall}
         configureSystemBarsAndInsets();
     }
 
@@ -273,8 +327,7 @@ public class MainActivity extends BridgeActivity {
             controller.setAppearanceLightStatusBars(false);
             controller.setAppearanceLightNavigationBars(false);
         }
-    }
-}
+    }${adminChannelMethod}}
 `;
     fs.writeFileSync(targetMainActivityPath, mainActivitySrc, 'utf8');
     console.log(

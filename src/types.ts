@@ -522,3 +522,46 @@ export interface AdSlide {
   createdAt: TimestampLike;
   updatedAt: TimestampLike;
 }
+
+export type AdminNotificationCategory =
+  | 'new_order'
+  | 'order_status'
+  | 'rider_update'
+  | 'customer_message';
+
+export type AdminNotificationActionTarget = 'order' | 'conversation';
+
+export interface AdminFcmToken {
+  tokenId: string;
+  adminUid: string;
+  adminEmail: string;
+  token: string;
+  platform: 'android' | 'web';
+  deviceLabel: string;
+  appPackage: string;
+  isActive: boolean;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface AdminNotification {
+  notificationId: string;
+  dedupeKey: string;
+  category: AdminNotificationCategory;
+  title: string;
+  message: string;
+  customerName: string;
+  customerId: string;
+  orderId: string;
+  orderNumber: string;
+  riderName: string;
+  previousStatus: string;
+  newStatus: string;
+  totalAmount: number;
+  actionTarget: AdminNotificationActionTarget;
+  isRead: boolean;
+  source: 'cloud_function' | 'client_sync';
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+

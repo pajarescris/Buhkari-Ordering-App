@@ -1127,6 +1127,50 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["collectionId", "orderId", "orderNumber", "riderDocId", "riderId", "riderAuthUid", "riderName", "customerName", "barangay", "expectedAmount", "collectedAmount", "deliveryFee", "collectionStatus", "reconciliationStatus", "reconciliationNote", "collectedAt", "collectedAtMs", "createdAt", "updatedAt"]
+    },
+    "AdminFcmToken": {
+      "title": "AdminFcmToken",
+      "description": "Authorized admin device FCM push registration token stored under /admin_fcm_tokens/{tokenId} for multi-device Admin APK and Web push delivery.",
+      "type": "object",
+      "properties": {
+        "tokenId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminEmail": { "type": "string", "maxLength": 160 },
+        "token": { "type": "string", "minLength": 20, "maxLength": 512 },
+        "platform": { "type": "string", "enum": ["android", "web"] },
+        "deviceLabel": { "type": "string", "maxLength": 120 },
+        "appPackage": { "type": "string", "maxLength": 120 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tokenId", "adminUid", "adminEmail", "token", "platform", "deviceLabel", "appPackage", "isActive", "createdAt", "updatedAt"]
+    },
+    "AdminNotification": {
+      "title": "AdminNotification",
+      "description": "Real-time admin push notification history record covering new customer orders, order status changes, rider delivery updates, and incoming customer messages.",
+      "type": "object",
+      "properties": {
+        "notificationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dedupeKey": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "category": { "type": "string", "enum": ["new_order", "order_status", "rider_update", "customer_message"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "riderName": { "type": "string", "maxLength": 100 },
+        "previousStatus": { "type": "string", "maxLength": 60 },
+        "newStatus": { "type": "string", "maxLength": 60 },
+        "totalAmount": { "type": "number" },
+        "actionTarget": { "type": "string", "enum": ["order", "conversation"] },
+        "isRead": { "type": "boolean" },
+        "source": { "type": "string", "enum": ["cloud_function", "client_sync"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["notificationId", "dedupeKey", "category", "title", "message", "customerName", "customerId", "orderId", "orderNumber", "riderName", "previousStatus", "newStatus", "totalAmount", "actionTarget", "isRead", "source", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -1197,6 +1241,14 @@
     "/rider_cod_collections/{collectionId}": {
       "schema": { "$ref": "#/entities/RiderCodCollection" },
       "description": "Cash on Delivery cash collection and admin reconciliation ledger keyed by orderId."
+    },
+    "/admin_fcm_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/AdminFcmToken" },
+      "description": "Authorized admin FCM device tokens for multi-device Admin APK and Web push notifications."
+    },
+    "/admin_notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AdminNotification" },
+      "description": "Deduplicated admin notification history for new orders, order status updates, rider delivery updates, and customer messages."
     }
   }
 }

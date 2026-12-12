@@ -6,15 +6,18 @@ import {
   Check,
   CheckCheck,
   Edit3,
+  ExternalLink,
   History,
   Image as ImageIcon,
   Megaphone,
   MessageSquare,
+  Package,
   RefreshCw,
   Search,
   Send,
   Sparkles,
   Trash2,
+  Truck,
   Upload,
   Users,
   X,
@@ -25,11 +28,17 @@ import { uploadMenuDishPhoto } from '../lib/catalogSync';
 import {
   BRAND_LOGO_URL,
   formatDateTime,
+  formatPHP,
   getTimestampMs,
   IMAGE_PRESETS,
 } from '../lib/catalog';
 import { db, formatUserFriendlyError, handleFirestoreError, OperationType } from '../lib/firebase';
 import { registerDeviceForPush } from '../lib/fcm';
+import {
+  formatAdminOrderStatusLabel,
+  markAdminNotificationRead,
+  markAllAdminNotificationsRead,
+} from '../lib/adminNotifications';
 import {
   deletePromotion,
   deleteStoreAnnouncement,
@@ -48,6 +57,8 @@ import {
 import {
   FIELD_LIMITS,
   type AdminCustomerRecord,
+  type AdminNotification,
+  type AdminNotificationCategory,
   type Conversation,
   type CustomerMessage,
   type MessageCategory,
@@ -64,6 +75,12 @@ interface AdminCommunicationsHubProps {
   adminUid: string;
   conversations: Conversation[];
   promotions: Promotion[];
+  adminNotifications?: AdminNotification[];
+  adminDeviceCount?: number;
+  externalSelectedCustomerId?: string | null;
+  onClearExternalSelectedCustomer?: () => void;
+  onOpenOrder?: (orderId: string) => void;
+  onOpenConversation?: (customerId: string) => void;
   onNotify: (text: string, tone?: 'success' | 'error') => void;
 }
 
@@ -103,6 +120,12 @@ export function AdminCommunicationsHub({
   adminUid,
   conversations,
   promotions,
+  adminNotifications = [],
+  adminDeviceCount = 0,
+  externalSelectedCustomerId = null,
+  onClearExternalSelectedCustomer,
+  onOpenOrder,
+  onOpenConversation,
   onNotify,
 }: AdminCommunicationsHubProps) {
   const [customers, setCustomers] = useState<AdminCustomerRecord[]>([]);
@@ -110,6 +133,8 @@ export function AdminCommunicationsHub({
 
   const [historyLogs, setHistoryLogs] = useState<PushDispatchLog[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [adminAlertFilter, setAdminAlertFilter] = useState<'all' | AdminNotificationCategory>('all');
+  const [markingAllAdminRead, setMarkingAllAdminRead] = useState(false);
 
   // Messaging state
   const [convFilter, setConvFilter] = useState<'all' | 'unread' | 'open' | 'resolved'>('all');
@@ -227,6 +252,15 @@ export function AdminCommunicationsHub({
     );
     return () => unsub();
   }, [mode, loadHistory]);
+
+  // Honor deep-link navigation to a specific customer's conversation (from push tap or notification history)
+  useEffect(() => {
+    if (mode === 'messages' && externalSelectedCustomerId) {
+      setSelectedCustomerId(externalSelectedCustomerId);
+      setConvFilter('all');
+      onClearExternalSelectedCustomer?.();
+    }
+  }, [mode, externalSelectedCustomerId, onClearExternalSelectedCustomer]);
 
   // Customer map for quick preference/profile lookup
   const customerMap = useMemo(
@@ -1497,7 +1531,60 @@ export function AdminCommunicationsHub({
   const promoOptInCount = nonAdminCustomers.filter(
     (c) => c.preferences.promotionalNotifications
   ).length;
-  const pushReadyDevices = customers.reduce((sum, c) => sum + (c.pushTokenCount || 0), 0);
+  const unreadAdminAlerts = adminNotifications.filter((item) => !item.isRead).length;
+  const filteredAdminNotifications = adminNotifications.filter((item) =>
+    adminAlertFilter === 'all' ? true : item.category === adminAlertFilter
+  );
+
+  const handleMarkSingleAdminNotificationRead = async (notificationId: string) => {
+    try {
+      await markAdminNotificationRead(notificationId);
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    }
+  };
+
+  const handleMarkAllAdminAlertsRead = async () => {
+    if (unreadAdminAlerts === 0) return;
+    setMarkingAllAdminRead(true);
+    try {
+      const updated = await markAllAdminNotificationsRead(adminNotifications);
+      onNotify(`Marked ${updated} admin notification${updated === 1 ? '' : 's'} as read.`);
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setMarkingAllAdminRead(false);
+    }
+  };
+
+  const getCategoryMeta = (category: AdminNotificationCategory) => {
+    switch (category) {
+      case 'new_order':
+        return {
+          label: 'New Order',
+          badgeClass: 'bg-red-50 text-[#991B1B] border border-red-200',
+          icon: <Package className="w-3.5 h-3.5 text-[#991B1B]" />,
+        };
+      case 'order_status':
+        return {
+          label: 'Order Update',
+          badgeClass: 'bg-amber-50 text-amber-800 border border-amber-200',
+          icon: <Bell className="w-3.5 h-3.5 text-amber-700" />,
+        };
+      case 'rider_update':
+        return {
+          label: 'Rider Delivery',
+          badgeClass: 'bg-blue-50 text-blue-800 border border-blue-200',
+          icon: <Truck className="w-3.5 h-3.5 text-blue-700" />,
+        };
+      case 'customer_message':
+        return {
+          label: 'Customer Message',
+          badgeClass: 'bg-emerald-50 text-emerald-800 border border-emerald-200',
+          icon: <MessageSquare className="w-3.5 h-3.5 text-emerald-700" />,
+        };
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -1507,7 +1594,7 @@ export function AdminCommunicationsHub({
             Notification Management & History
           </h1>
           <p className="text-xs sm:text-sm text-zinc-500 mt-0.5">
-            Send store announcements, monitor push notification delivery history, and enable alerts on this admin device.
+            Monitor real-time admin alerts for orders, riders, and customer messages, send store announcements, and register this admin device for push notifications.
           </p>
         </div>
 
@@ -1525,6 +1612,18 @@ export function AdminCommunicationsHub({
       {/* Audience & Push Summary Metrics */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="bg-white border border-zinc-200 rounded-2xl p-4">
+          <p className="text-xs text-zinc-500">Unread Admin Alerts</p>
+          <p className="font-mono-num text-xl font-bold text-[#991B1B] mt-1">
+            {unreadAdminAlerts}
+          </p>
+        </div>
+        <div className="bg-white border border-zinc-200 rounded-2xl p-4">
+          <p className="text-xs text-zinc-500">Admin Push Devices</p>
+          <p className="font-mono-num text-xl font-bold text-emerald-700 mt-1">
+            {adminDeviceCount}
+          </p>
+        </div>
+        <div className="bg-white border border-zinc-200 rounded-2xl p-4">
           <p className="text-xs text-zinc-500">Registered Customers</p>
           <p className="font-mono-num text-xl font-bold text-zinc-900 mt-1">
             {nonAdminCustomers.length}
@@ -1532,23 +1631,214 @@ export function AdminCommunicationsHub({
         </div>
         <div className="bg-white border border-zinc-200 rounded-2xl p-4">
           <p className="text-xs text-zinc-500">Promotions Opt-In</p>
-          <p className="font-mono-num text-xl font-bold text-emerald-700 mt-1">
+          <p className="font-mono-num text-xl font-bold text-zinc-900 mt-1">
             {promoOptInCount}
           </p>
         </div>
-        <div className="bg-white border border-zinc-200 rounded-2xl p-4">
-          <p className="text-xs text-zinc-500">Push-Registered Devices</p>
-          <p className="font-mono-num text-xl font-bold text-[#991B1B] mt-1">
-            {pushReadyDevices}
-          </p>
-        </div>
-        <div className="bg-white border border-zinc-200 rounded-2xl p-4">
-          <p className="text-xs text-zinc-500">Logged Dispatches</p>
-          <p className="font-mono-num text-xl font-bold text-zinc-900 mt-1">
-            {historyLogs.length}
-          </p>
-        </div>
       </div>
+
+      {/* Real-Time Admin Notification History Inbox (Orders, Status Changes, Rider Updates, Customer Messages) */}
+      <section className="bg-white border border-zinc-200 rounded-2xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <BellRing className="w-5 h-5 text-[#991B1B]" />
+            <h2 className="text-base font-bold text-zinc-900">
+              Admin Push Notification History
+            </h2>
+            {unreadAdminAlerts > 0 && (
+              <span className="px-2.5 py-0.5 rounded-full bg-[#991B1B] text-white font-mono-num text-xs font-bold">
+                {unreadAdminAlerts} Unread
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            disabled={unreadAdminAlerts === 0 || markingAllAdminRead}
+            onClick={() => void handleMarkAllAdminAlertsRead()}
+            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto"
+          >
+            <CheckCheck className="w-3.5 h-3.5" />
+            <span>{markingAllAdminRead ? 'Marking...' : 'Mark All as Read'}</span>
+          </button>
+        </div>
+
+        {/* Category Filters */}
+        <div className="flex items-center gap-2 overflow-x-auto pb-1">
+          {(
+            [
+              ['all', `All (${adminNotifications.length})`],
+              [
+                'new_order',
+                `New Orders (${adminNotifications.filter((n) => n.category === 'new_order').length})`,
+              ],
+              [
+                'order_status',
+                `Order Updates (${adminNotifications.filter((n) => n.category === 'order_status').length})`,
+              ],
+              [
+                'rider_update',
+                `Rider Updates (${adminNotifications.filter((n) => n.category === 'rider_update').length})`,
+              ],
+              [
+                'customer_message',
+                `Customer Messages (${adminNotifications.filter((n) => n.category === 'customer_message').length})`,
+              ],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setAdminAlertFilter(key)}
+              className={`min-h-[34px] px-3 py-1 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 border transition-colors ${
+                adminAlertFilter === key
+                  ? 'bg-[#141416] text-white border-[#141416]'
+                  : 'bg-zinc-50 text-zinc-700 border-zinc-200 hover:bg-zinc-100'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {filteredAdminNotifications.length === 0 ? (
+          <div className="py-8 text-center space-y-2 border border-dashed border-zinc-200 rounded-xl bg-zinc-50/60">
+            <Bell className="w-8 h-8 text-zinc-300 mx-auto" />
+            <p className="text-sm font-semibold text-zinc-700">
+              No admin notifications in this view yet
+            </p>
+            <p className="text-xs text-zinc-500 max-w-md mx-auto">
+              New customer orders, order status updates, rider delivery milestones, and incoming customer messages will appear here in real time.
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-zinc-100 max-h-[460px] overflow-y-auto pr-1">
+            {filteredAdminNotifications.map((item) => {
+              const meta = getCategoryMeta(item.category);
+              return (
+                <div
+                  key={item.notificationId}
+                  className={`py-3.5 px-3 rounded-xl transition-colors ${
+                    item.isRead ? 'bg-white' : 'bg-red-50/40'
+                  }`}
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                    <div className="min-w-0 space-y-1.5 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {!item.isRead && (
+                          <span
+                            className="w-2 h-2 rounded-full bg-[#991B1B] shrink-0"
+                            title="Unread"
+                          />
+                        )}
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md ${meta.badgeClass}`}
+                        >
+                          {meta.icon}
+                          <span>{meta.label}</span>
+                        </span>
+                        <p className="text-sm font-bold text-zinc-900">{item.title}</p>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
+                            item.isRead
+                              ? 'bg-zinc-100 text-zinc-500'
+                              : 'bg-[#991B1B]/10 text-[#991B1B]'
+                          }`}
+                        >
+                          {item.isRead ? 'Read' : 'Unread'}
+                        </span>
+                      </div>
+
+                      <p className="text-xs sm:text-sm text-zinc-700 leading-relaxed">
+                        {item.message}
+                      </p>
+
+                      {/* Metadata row */}
+                      <div className="flex items-center gap-x-3 gap-y-1 flex-wrap text-[11px] text-zinc-500">
+                        {item.customerName && (
+                          <span>
+                            Customer: <strong className="text-zinc-700">{item.customerName}</strong>
+                          </span>
+                        )}
+                        {item.orderNumber && (
+                          <span className="font-mono-num">
+                            Order: <strong className="text-zinc-700">#{item.orderNumber}</strong>
+                          </span>
+                        )}
+                        {item.riderName && (
+                          <span>
+                            Rider: <strong className="text-zinc-700">{item.riderName}</strong>
+                          </span>
+                        )}
+                        {item.totalAmount > 0 && item.category === 'new_order' && (
+                          <span className="font-mono-num font-semibold text-[#991B1B]">
+                            {formatPHP(item.totalAmount)}
+                          </span>
+                        )}
+                        {item.previousStatus && item.newStatus && item.category === 'order_status' && (
+                          <span>
+                            {formatAdminOrderStatusLabel(item.previousStatus)} →{' '}
+                            <strong className="text-zinc-700">
+                              {formatAdminOrderStatusLabel(item.newStatus)}
+                            </strong>
+                          </span>
+                        )}
+                        <span>{formatDateTime(item.createdAt)}</span>
+                      </div>
+                    </div>
+
+                    {/* Action buttons */}
+                    <div className="flex items-center gap-2 flex-wrap shrink-0 pt-1 sm:pt-0">
+                      {!item.isRead && (
+                        <button
+                          type="button"
+                          onClick={() => void handleMarkSingleAdminNotificationRead(item.notificationId)}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-50 flex items-center gap-1"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Mark as Read</span>
+                        </button>
+                      )}
+
+                      {item.orderId && onOpenOrder && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!item.isRead) {
+                              void handleMarkSingleAdminNotificationRead(item.notificationId);
+                            }
+                            onOpenOrder(item.orderId);
+                          }}
+                          className="min-h-[34px] px-3 py-1 rounded-lg bg-[#141416] text-white text-xs font-semibold hover:bg-zinc-800 flex items-center gap-1.5"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Open Related Order</span>
+                        </button>
+                      )}
+
+                      {item.customerId && item.actionTarget === 'conversation' && onOpenConversation && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!item.isRead) {
+                              void handleMarkSingleAdminNotificationRead(item.notificationId);
+                            }
+                            onOpenConversation(item.customerId);
+                          }}
+                          className="min-h-[34px] px-3 py-1 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] flex items-center gap-1.5"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>Open Customer Conversation</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Store / Account Announcement Composer */}
