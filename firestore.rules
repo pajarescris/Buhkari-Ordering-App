@@ -723,6 +723,71 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidReceiptCounter(data, counterId) {
+      return data.keys().hasAll(['counterId', 'lastSequence', 'updatedAt']) &&
+        data.keys().hasOnly(['counterId', 'lastSequence', 'updatedAt']) &&
+        data.counterId == counterId &&
+        counterId == 'orders' &&
+        data.lastSequence is int &&
+        data.lastSequence >= 1 &&
+        data.lastSequence <= 999999999 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrderReceipt(data, receiptId) {
+      return data.keys().hasAll([
+          'receiptId', 'orderId', 'receiptNumber', 'sequenceNumber', 'orderNumber',
+          'customerId', 'customerName', 'customerPhone', 'customerEmail',
+          'deliveryAddressSummary', 'deliveryLocationText', 'paymentMethod',
+          'paymentStatus', 'orderStatus', 'subtotal', 'addOnCharges',
+          'deliveryFee', 'discountAmount', 'otherCharges', 'totalAmount',
+          'orderCreatedAtMs', 'printCount', 'lastPrintedAtMs', 'issuedByAdminUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'receiptId', 'orderId', 'receiptNumber', 'sequenceNumber', 'orderNumber',
+          'customerId', 'customerName', 'customerPhone', 'customerEmail',
+          'deliveryAddressSummary', 'deliveryLocationText', 'paymentMethod',
+          'paymentStatus', 'orderStatus', 'subtotal', 'addOnCharges',
+          'deliveryFee', 'discountAmount', 'otherCharges', 'totalAmount',
+          'orderCreatedAtMs', 'printCount', 'lastPrintedAtMs', 'issuedByAdminUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.receiptId == receiptId &&
+        data.orderId == receiptId &&
+        isValidId(data.receiptId) &&
+        isStringBetween(data.receiptNumber, 13, 24) &&
+        data.receiptNumber.matches('^BH-RCP-[0-9]{6,}$') &&
+        data.sequenceNumber is int &&
+        data.sequenceNumber >= 1 &&
+        data.sequenceNumber <= 999999999 &&
+        isStringBetween(data.orderNumber, 1, 40) &&
+        isStringBetween(data.customerId, 0, 128) &&
+        isStringBetween(data.customerName, 1, 100) &&
+        isStringBetween(data.customerPhone, 0, 30) &&
+        isStringBetween(data.customerEmail, 0, 160) &&
+        isStringBetween(data.deliveryAddressSummary, 0, 320) &&
+        isStringBetween(data.deliveryLocationText, 0, 320) &&
+        data.paymentMethod in ['COD'] &&
+        data.paymentStatus in ['pending_collection', 'collected'] &&
+        data.orderStatus in [
+          'placed', 'confirmed', 'preparing', 'ready_for_delivery',
+          'rider_assigned', 'out_for_delivery', 'delivered', 'cancelled'
+        ] &&
+        isNonNegNumber(data.subtotal, 500000) &&
+        isNonNegNumber(data.addOnCharges, 500000) &&
+        isNonNegNumber(data.deliveryFee, 10000) &&
+        isNonNegNumber(data.discountAmount, 500000) &&
+        isNonNegNumber(data.otherCharges, 500000) &&
+        isNonNegNumber(data.totalAmount, 500000) &&
+        isNonNegNumber(data.orderCreatedAtMs, 9999999999999) &&
+        isNonNegInt(data.printCount, 100000) &&
+        isNonNegNumber(data.lastPrintedAtMs, 9999999999999) &&
+        isStringBetween(data.issuedByAdminUid, 0, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // === Collection Rules ===
 
     // 1. Admins directory
@@ -1500,7 +1565,58 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(notificationId);
     }
 
-    // 19. Connectivity test probe (read-only non-existent doc check)
+    // 19. Atomic Receipt Number Counter (Admin-Only Monotonic Increment, No Reset/Delete)
+    match /receipt_counters/{counterId} {
+      allow get: if isValidId(counterId) && isAdmin();
+      allow list: if false;
+      allow create: if isAdmin() &&
+        isValidId(counterId) &&
+        isValidReceiptCounter(incoming(), counterId) &&
+        incoming().lastSequence == 1 &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(counterId) &&
+        isValidReceiptCounter(incoming(), counterId) &&
+        incoming().counterId == existing().counterId &&
+        incoming().lastSequence == existing().lastSequence + 1 &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['lastSequence', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 20. Permanent Order Receipts (Admin-Only, Linked 1-to-1 to Real Firebase Orders, Immutable Number & Totals)
+    match /receipts/{receiptId} {
+      allow get: if isValidId(receiptId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() &&
+        isValidId(receiptId) &&
+        isValidOrderReceipt(incoming(), receiptId) &&
+        incoming().issuedByAdminUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(receiptId) &&
+        isValidOrderReceipt(incoming(), receiptId) &&
+        incoming().receiptId == existing().receiptId &&
+        incoming().orderId == existing().orderId &&
+        incoming().receiptNumber == existing().receiptNumber &&
+        incoming().sequenceNumber == existing().sequenceNumber &&
+        incoming().orderNumber == existing().orderNumber &&
+        incoming().subtotal == existing().subtotal &&
+        incoming().addOnCharges == existing().addOnCharges &&
+        incoming().deliveryFee == existing().deliveryFee &&
+        incoming().discountAmount == existing().discountAmount &&
+        incoming().otherCharges == existing().otherCharges &&
+        incoming().totalAmount == existing().totalAmount &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'paymentStatus', 'orderStatus', 'printCount', 'lastPrintedAtMs', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 21. Connectivity test probe (read-only non-existent doc check)
     match /test/connection {
       allow get: if true;
       allow write: if false;

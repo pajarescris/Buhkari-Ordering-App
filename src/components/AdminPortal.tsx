@@ -14,6 +14,7 @@ import {
   MapPin,
   Package,
   Plus,
+  Receipt,
   RefreshCw,
   Smartphone,
   Store,
@@ -116,19 +117,29 @@ import {
   type MenuCategoryItem,
   type MenuItem,
   type Order,
+  type OrderReceipt,
   type OrderStatus,
   type ProductCustomizationGroup,
   type Promotion,
   type Rider,
   type RiderCodCollection,
 } from '../types';
+import {
+  ensureOrderReceipt,
+  fetchOrderByIdForReceipt,
+  subscribeToOrderReceipts,
+} from '../lib/receipts';
+import { downloadReceiptPdf } from '../lib/receiptPdf';
 import { FoodImage } from './FoodImage';
 import { AdminCommunicationsHub } from './AdminCommunicationsHub';
 import { AdminAdsManager } from './AdminAdsManager';
 import { AdminRiderManagementPanel } from './AdminRiderManagementPanel';
+import { OrderReceiptModal } from './OrderReceiptModal';
+import { AdminReceiptHistory } from './AdminReceiptHistory';
 
 type AdminTab =
   | 'orders'
+  | 'receipts'
   | 'ads'
   | 'messages'
   | 'promotions'
@@ -255,6 +266,13 @@ export function AdminPortal({
   const [promotions, setPromotions] = useState<Promotion[]>([]);
   const [adminNotifications, setAdminNotifications] = useState<AdminNotification[]>([]);
   const [adminFcmTokens, setAdminFcmTokens] = useState<AdminFcmToken[]>([]);
+  const [receipts, setReceipts] = useState<OrderReceipt[]>([]);
+  const [busyReceiptOrderId, setBusyReceiptOrderId] = useState<string | null>(null);
+  const [activeReceiptModal, setActiveReceiptModal] = useState<{
+    order: Order;
+    receipt: OrderReceipt;
+    autoPrint?: boolean;
+  } | null>(null);
   const [externalSelectedCustomerId, setExternalSelectedCustomerId] = useState<string | null>(null);
   const prevUnreadByConvRef = useRef<Record<string, number>>({});
   const convBaselineLoadedRef = useRef(false);
@@ -372,7 +390,7 @@ export function AdminPortal({
     setExternalSelectedCustomerId(customerId);
   }, []);
 
-  // Subscribe to Admin Notification History & Registered Admin FCM Device Tokens
+  // Subscribe to Admin Notification History, FCM Tokens & Permanent Customer Receipts
   useEffect(() => {
     if (!user?.uid) return;
     const unsubNotifs = subscribeToAdminNotifications((items) => {
@@ -381,11 +399,120 @@ export function AdminPortal({
     const unsubTokens = subscribeToAdminFcmTokens((tokens) => {
       setAdminFcmTokens(tokens);
     });
+    const unsubReceipts = subscribeToOrderReceipts((items) => {
+      setReceipts(items);
+    });
     return () => {
       unsubNotifs();
       unsubTokens();
+      unsubReceipts();
     };
   }, [user?.uid]);
+
+  const receiptsByOrderId = useMemo(() => {
+    const map = new Map<string, OrderReceipt>();
+    for (const r of receipts) {
+      map.set(r.orderId, r);
+    }
+    return map;
+  }, [receipts]);
+
+  const firestoreOrderIds = useMemo(
+    () => new Set(firestoreOrders.map((o) => o.id)),
+    [firestoreOrders]
+  );
+
+  const handleOpenOrderReceipt = useCallback(
+    async (order: Order, autoPrint = false) => {
+      if (!order?.id) return;
+      setBusyReceiptOrderId(order.id);
+      try {
+        if (!firestoreOrderIds.has(order.id)) {
+          await backfillOrdersToFirestoreIfMissing([order]);
+        }
+        const receipt = await ensureOrderReceipt(order);
+        setActiveReceiptModal({ order, receipt, autoPrint });
+      } catch (err) {
+        notify(formatUserFriendlyError(err), 'error');
+      } finally {
+        setBusyReceiptOrderId(null);
+      }
+    },
+    [firestoreOrderIds, notify]
+  );
+
+  const resolveOrderForReceipt = useCallback(
+    async (receipt: OrderReceipt): Promise<Order | null> => {
+      const localMatch = orders.find((o) => o.id === receipt.orderId);
+      if (localMatch) return localMatch;
+      return fetchOrderByIdForReceipt(receipt.orderId);
+    },
+    [orders]
+  );
+
+  const handlePreviewHistoricalReceipt = useCallback(
+    async (receipt: OrderReceipt) => {
+      setBusyReceiptOrderId(receipt.orderId);
+      try {
+        const order = await resolveOrderForReceipt(receipt);
+        if (!order) {
+          notify(`Order record for ${receipt.receiptNumber} could not be found.`, 'error');
+          return;
+        }
+        const syncedReceipt = await ensureOrderReceipt(order);
+        setActiveReceiptModal({ order, receipt: syncedReceipt, autoPrint: false });
+      } catch (err) {
+        notify(formatUserFriendlyError(err), 'error');
+      } finally {
+        setBusyReceiptOrderId(null);
+      }
+    },
+    [resolveOrderForReceipt, notify]
+  );
+
+  const handleReprintHistoricalReceipt = useCallback(
+    async (receipt: OrderReceipt) => {
+      setBusyReceiptOrderId(receipt.orderId);
+      try {
+        const order = await resolveOrderForReceipt(receipt);
+        if (!order) {
+          notify(`Order record for ${receipt.receiptNumber} could not be found.`, 'error');
+          return;
+        }
+        const syncedReceipt = await ensureOrderReceipt(order);
+        setActiveReceiptModal({ order, receipt: syncedReceipt, autoPrint: true });
+      } catch (err) {
+        notify(formatUserFriendlyError(err), 'error');
+      } finally {
+        setBusyReceiptOrderId(null);
+      }
+    },
+    [resolveOrderForReceipt, notify]
+  );
+
+  const handleDownloadHistoricalReceiptPdf = useCallback(
+    async (receipt: OrderReceipt) => {
+      setBusyReceiptOrderId(receipt.orderId);
+      try {
+        const order = await resolveOrderForReceipt(receipt);
+        if (!order) {
+          notify(`Order record for ${receipt.receiptNumber} could not be found.`, 'error');
+          return;
+        }
+        const syncedReceipt = await ensureOrderReceipt(order);
+        const filename = await downloadReceiptPdf(order, syncedReceipt, {
+          paperSize: 'a4',
+          blackAndWhite: false,
+        });
+        notify(`Receipt PDF saved (${filename}).`, 'success');
+      } catch (err) {
+        notify(formatUserFriendlyError(err), 'error');
+      } finally {
+        setBusyReceiptOrderId(null);
+      }
+    },
+    [resolveOrderForReceipt, notify]
+  );
 
   // Auto-sync Admin device FCM token & listen for token refreshes and push notification taps
   useEffect(() => {
@@ -1623,6 +1750,7 @@ export function AdminPortal({
             {(
               [
                 ['orders', 'Orders'],
+                ['receipts', 'Receipts'],
                 ['ads', 'Ads'],
                 ['messages', 'Messages'],
                 ['promotions', 'Promotions'],
@@ -1698,6 +1826,7 @@ export function AdminPortal({
           {(
             [
               ['orders', 'Orders'],
+              ['receipts', 'Receipts'],
               ['ads', 'Ads'],
               ['messages', 'Messages'],
               ['promotions', 'Promotions'],
@@ -1948,6 +2077,8 @@ export function AdminPortal({
                 <div className="space-y-4">
                   {filteredOrders.map((order) => {
                     const isBusy = busyId === order.id;
+                    const isReceiptBusy = busyReceiptOrderId === order.id;
+                    const issuedReceipt = receiptsByOrderId.get(order.id);
                     const statusMeta = ORDER_STATUS_META[order.status] || ORDER_STATUS_META.placed;
                     const customerPhone =
                       order.customerPhone || order.deliveryAddress.mobileNumber || 'No phone';
@@ -1965,6 +2096,14 @@ export function AdminPortal({
                               <span className="font-mono-num text-[11px] text-zinc-400">
                                 ({order.orderId || order.id})
                               </span>
+                              {issuedReceipt && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono-num text-[11px] font-semibold text-zinc-700">
+                                    {issuedReceipt.receiptNumber}
+                                  </span>
+                                </>
+                              )}
                               <span aria-hidden="true">·</span>
                               <span>{formatDateTime(order.createdAt)}</span>
                               <span aria-hidden="true">·</span>
@@ -2241,6 +2380,19 @@ export function AdminPortal({
                             )}
                             <button
                               type="button"
+                              disabled={isReceiptBusy}
+                              onClick={() => void handleOpenOrderReceipt(order, false)}
+                              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-300 text-xs font-bold text-amber-950 hover:bg-amber-100 disabled:opacity-60 flex items-center gap-1.5"
+                            >
+                              {isReceiptBusy ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Receipt className="w-3.5 h-3.5 text-[#991B1B]" />
+                              )}
+                              <span>VIEW / PRINT RECEIPT</span>
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => setDetailOrderId(order.id)}
                               className="min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5"
                             >
@@ -2269,6 +2421,19 @@ export function AdminPortal({
               )}
             </section>
           </div>
+        )}
+
+        {/* ================= RECEIPT HISTORY ================= */}
+        {activeTab === 'receipts' && (
+          <AdminReceiptHistory
+            receipts={receipts}
+            orders={orders}
+            busyOrderId={busyReceiptOrderId}
+            onPreviewReceipt={handlePreviewHistoricalReceipt}
+            onReprintReceipt={handleReprintHistoricalReceipt}
+            onDownloadReceiptPdf={handleDownloadHistoricalReceiptPdf}
+            onGenerateReceiptForOrder={(order) => handleOpenOrderReceipt(order, false)}
+          />
         )}
 
         {/* ================= HOMEPAGE ADS SLIDESHOW MANAGER ================= */}
@@ -3415,7 +3580,20 @@ cd android && ./gradlew assembleDebug`}
               </div>
             )}
 
-            <div className="flex justify-end pt-2 border-t border-zinc-100">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-100">
+              <button
+                type="button"
+                disabled={busyReceiptOrderId === detailOrder.id}
+                onClick={() => void handleOpenOrderReceipt(detailOrder, false)}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-amber-50 border border-amber-300 text-xs font-bold text-amber-950 hover:bg-amber-100 disabled:opacity-60 flex items-center gap-1.5"
+              >
+                {busyReceiptOrderId === detailOrder.id ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Receipt className="w-3.5 h-3.5 text-[#991B1B]" />
+                )}
+                <span>VIEW / PRINT RECEIPT</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setDetailOrderId(null)}
@@ -3500,6 +3678,22 @@ cd android && ./gradlew assembleDebug`}
           </form>
         </div>
       )}
+      {/* Customer Receipt Preview, Print & PDF Download Modal */}
+      {activeReceiptModal && (() => {
+        const liveOrder =
+          orders.find((o) => o.id === activeReceiptModal.order.id) || activeReceiptModal.order;
+        const liveReceipt =
+          receiptsByOrderId.get(activeReceiptModal.order.id) || activeReceiptModal.receipt;
+        return (
+          <OrderReceiptModal
+            order={liveOrder}
+            receipt={liveReceipt}
+            autoPrintOnOpen={Boolean(activeReceiptModal.autoPrint)}
+            onClose={() => setActiveReceiptModal(null)}
+            onNotify={notify}
+          />
+        );
+      })()}
     </div>
   );
 }

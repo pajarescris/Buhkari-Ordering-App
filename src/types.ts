@@ -565,3 +565,36 @@ export interface AdminNotification {
   updatedAt: TimestampLike;
 }
 
+export type ReceiptPaperSize = 'a4' | '80mm' | '58mm';
+
+export interface OrderReceipt {
+  /** Canonical doc ID matching order.id so every order has strictly one permanent receipt */
+  receiptId: string;
+  orderId: string;
+  receiptNumber: string;
+  sequenceNumber: number;
+  orderNumber: string;
+  customerId: string;
+  customerName: string;
+  customerPhone: string;
+  customerEmail: string;
+  deliveryAddressSummary: string;
+  deliveryLocationText: string;
+  paymentMethod: 'COD';
+  paymentStatus: PaymentStatus;
+  orderStatus: OrderStatus;
+  subtotal: number;
+  addOnCharges: number;
+  deliveryFee: number;
+  discountAmount: number;
+  otherCharges: number;
+  totalAmount: number;
+  orderCreatedAtMs: number;
+  printCount: number;
+  lastPrintedAtMs: number;
+  issuedByAdminUid: string;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+

@@ -90,3 +90,91 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* === BUHKARI HOUSE Admin Receipt Printing (A4 / 80mm / 58mm) === */
+#buhkari-receipt-print-portal {
+  display: none;
+}
+
+.receipt-bw,
+.receipt-bw * {
+  color: #000000 !important;
+  border-color: #000000 !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+}
+
+.receipt-bw {
+  background-color: #ffffff !important;
+}
+
+.receipt-bw .receipt-bw-muted {
+  color: #111111 !important;
+}
+
+.receipt-bw .receipt-bw-highlight {
+  background-color: #ffffff !important;
+  border-top: 2px solid #000000 !important;
+  border-bottom: 2px solid #000000 !important;
+}
+
+.receipt-bw img {
+  filter: grayscale(100%) contrast(150%) !important;
+}
+
+@media print {
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  body.buhkari-printing-receipt > *:not(#buhkari-receipt-print-portal) {
+    display: none !important;
+  }
+
+  body.buhkari-printing-receipt #buhkari-receipt-print-portal {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  .receipt-paper-a4 {
+    width: 100% !important;
+    max-width: 190mm !important;
+    margin: 0 auto !important;
+    padding: 6mm !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+
+  .receipt-paper-80mm {
+    width: 72mm !important;
+    max-width: 72mm !important;
+    margin: 0 auto !important;
+    padding: 2mm !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+
+  .receipt-paper-58mm {
+    width: 48mm !important;
+    max-width: 48mm !important;
+    margin: 0 auto !important;
+    padding: 1.5mm !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+
+  .receipt-no-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
+

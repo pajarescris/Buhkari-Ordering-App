@@ -1171,6 +1171,62 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["notificationId", "dedupeKey", "category", "title", "message", "customerName", "customerId", "orderId", "orderNumber", "riderName", "previousStatus", "newStatus", "totalAmount", "actionTarget", "isRead", "source", "createdAt", "updatedAt"]
+    },
+    "ReceiptCounter": {
+      "title": "ReceiptCounter",
+      "description": "Monotonically incrementing atomic counter for unique permanent BUHKARI HOUSE receipt numbers (BH-RCP-000001, BH-RCP-000002, ...).",
+      "type": "object",
+      "properties": {
+        "counterId": { "type": "string", "enum": ["orders"] },
+        "lastSequence": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["counterId", "lastSequence", "updatedAt"]
+    },
+    "OrderReceipt": {
+      "title": "OrderReceipt",
+      "description": "Permanent admin receipt metadata linked 1-to-1 with an existing Firebase order by orderId, guaranteeing one unique receipt number per order and persistent Receipt History.",
+      "type": "object",
+      "properties": {
+        "receiptId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "receiptNumber": { "type": "string", "minLength": 13, "maxLength": 24, "pattern": "^BH-RCP-[0-9]{6,}$" },
+        "sequenceNumber": { "type": "number" },
+        "orderNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerPhone": { "type": "string", "maxLength": 30 },
+        "customerEmail": { "type": "string", "maxLength": 160 },
+        "deliveryAddressSummary": { "type": "string", "maxLength": 320 },
+        "deliveryLocationText": { "type": "string", "maxLength": 320 },
+        "paymentMethod": { "type": "string", "enum": ["COD"] },
+        "paymentStatus": { "type": "string", "enum": ["pending_collection", "collected"] },
+        "orderStatus": {
+          "type": "string",
+          "enum": ["placed", "confirmed", "preparing", "ready_for_delivery", "rider_assigned", "out_for_delivery", "delivered", "cancelled"]
+        },
+        "subtotal": { "type": "number" },
+        "addOnCharges": { "type": "number" },
+        "deliveryFee": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "otherCharges": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "orderCreatedAtMs": { "type": "number" },
+        "printCount": { "type": "number" },
+        "lastPrintedAtMs": { "type": "number" },
+        "issuedByAdminUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "receiptId", "orderId", "receiptNumber", "sequenceNumber", "orderNumber",
+        "customerId", "customerName", "customerPhone", "customerEmail",
+        "deliveryAddressSummary", "deliveryLocationText", "paymentMethod",
+        "paymentStatus", "orderStatus", "subtotal", "addOnCharges",
+        "deliveryFee", "discountAmount", "otherCharges", "totalAmount",
+        "orderCreatedAtMs", "printCount", "lastPrintedAtMs", "issuedByAdminUid",
+        "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1249,6 +1305,14 @@
     "/admin_notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/AdminNotification" },
       "description": "Deduplicated admin notification history for new orders, order status updates, rider delivery updates, and customer messages."
+    },
+    "/receipt_counters/{counterId}": {
+      "schema": { "$ref": "#/entities/ReceiptCounter" },
+      "description": "Atomic sequence counter for unique permanent BUHKARI HOUSE receipt numbers."
+    },
+    "/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/OrderReceipt" },
+      "description": "Permanent order receipts linked 1-to-1 by orderId for Admin Dashboard preview, printing, PDF download, and Receipt History."
     }
   }
 }

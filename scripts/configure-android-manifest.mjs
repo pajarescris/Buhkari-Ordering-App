@@ -201,13 +201,21 @@ if (appTarget === 'rider' || appTarget === 'admin') {
         ? `import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.RingtoneManager;
 import android.net.Uri;
+import android.print.PrintAttributes;
+import android.print.PrintDocumentAdapter;
+import android.print.PrintManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebView;
 `
         : '';
     const adminChannelCall =
-      appTarget === 'admin' ? '\n        createAdminNotificationChannel();' : '';
+      appTarget === 'admin'
+        ? '\n        createAdminNotificationChannel();\n        attachAdminPrintBridge();'
+        : '';
     const adminChannelMethod =
       appTarget === 'admin'
         ? `
@@ -236,6 +244,34 @@ import android.net.Uri;
             .build();
         channel.setSound(defaultSound, audioAttributes);
         manager.createNotificationChannel(channel);
+    }
+
+    private void attachAdminPrintBridge() {
+        if (getBridge() == null || getBridge().getWebView() == null) {
+            return;
+        }
+        getBridge().getWebView().addJavascriptInterface(new AdminPrintBridge(), "BuhkariAndroidPrint");
+    }
+
+    private class AdminPrintBridge {
+        @JavascriptInterface
+        public void printReceipt(final String jobName) {
+            runOnUiThread(() -> {
+                if (getBridge() == null || getBridge().getWebView() == null) {
+                    return;
+                }
+                WebView webView = getBridge().getWebView();
+                PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+                if (printManager == null) {
+                    return;
+                }
+                String safeJobName = (jobName != null && !jobName.trim().isEmpty())
+                    ? jobName.trim()
+                    : "BUHKARI-HOUSE-Receipt";
+                PrintDocumentAdapter adapter = webView.createPrintDocumentAdapter(safeJobName);
+                printManager.print(safeJobName, adapter, new PrintAttributes.Builder().build());
+            });
+        }
     }
 `
         : '';

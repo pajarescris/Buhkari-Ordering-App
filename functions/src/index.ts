@@ -293,7 +293,108 @@ async function dispatchAdminNotification(input: DispatchAdminAlertInput): Promis
 }
 
 /**
- * 1. NEW CUSTOMER ORDER NOTIFICATIONS
+ * Automatically allocates one permanent unique receipt number (BH-RCP-000001, ...)
+ * for every newly created customer order using an atomic Firestore transaction.
+ */
+async function ensureOrderReceiptInCloudFunction(
+  orderId: string,
+  order: Record<string, unknown>
+): Promise<void> {
+  const receiptRef = db.collection('receipts').doc(orderId);
+  const counterRef = db.collection('receipt_counters').doc('orders');
+
+  const items = Array.isArray(order.items) ? (order.items as Array<Record<string, unknown>>) : [];
+  let rawAddOnCharges = 0;
+  for (const item of items) {
+    const qty = Math.max(1, Number(item.quantity || 1));
+    const unitPrice = Number(item.customizedUnitPrice ?? item.unitPrice ?? 0);
+    const basePrice = Number(item.basePrice ?? unitPrice);
+    const addOnUnit =
+      typeof item.addOnTotal === 'number' && item.addOnTotal >= 0
+        ? item.addOnTotal
+        : Math.max(0, unitPrice - basePrice);
+    rawAddOnCharges += addOnUnit * qty;
+  }
+
+  const subtotal = Number(Math.max(0, Number(order.subtotal || 0)).toFixed(2));
+  const addOnCharges = Number(Math.min(subtotal, Math.max(0, rawAddOnCharges)).toFixed(2));
+  const deliveryFee = Number(Math.max(0, Number(order.deliveryFee || 0)).toFixed(2));
+  const totalAmount = Number(Math.max(0, Number(order.totalAmount || 0)).toFixed(2));
+  const delta = Number((totalAmount - (subtotal + deliveryFee)).toFixed(2));
+  const discountAmount = delta < -0.005 ? Number(Math.abs(delta).toFixed(2)) : 0;
+  const otherCharges = delta > 0.005 ? Number(delta.toFixed(2)) : 0;
+
+  const deliveryAddr = (order.deliveryAddress || {}) as Record<string, unknown>;
+  const addrParts = [
+    clampString(deliveryAddr.houseNumber, 60),
+    clampString(deliveryAddr.streetAddress, 160),
+    clampString(deliveryAddr.barangay, 80),
+    clampString(deliveryAddr.city, 80),
+    clampString(deliveryAddr.province, 80),
+  ].filter(Boolean);
+  const deliveryAddressSummary = clampString(addrParts.join(', '), 320);
+
+  const mapAddress = clampString(order.mapAddress || deliveryAddr.mapAddress, 220);
+  const lat = typeof order.latitude === 'number' ? order.latitude : null;
+  const lng = typeof order.longitude === 'number' ? order.longitude : null;
+  const deliveryLocationText =
+    mapAddress && lat !== null && lng !== null
+      ? clampString(`${mapAddress} (${lat.toFixed(5)}, ${lng.toFixed(5)})`, 320)
+      : mapAddress || (lat !== null && lng !== null ? `GPS: ${lat.toFixed(5)}, ${lng.toFixed(5)}` : '');
+
+  await db.runTransaction(async (tx) => {
+    const existing = await tx.get(receiptRef);
+    if (existing.exists) return;
+
+    const counterSnap = await tx.get(counterRef);
+    const prevSeq = counterSnap.exists ? Number(counterSnap.data()?.lastSequence || 0) : 0;
+    const nextSeq = Math.max(1, Math.floor(prevSeq) + 1);
+    const receiptNumber = `BH-RCP-${String(nextSeq).padStart(6, '0')}`;
+    const now = FieldValue.serverTimestamp();
+
+    tx.set(
+      counterRef,
+      {
+        counterId: 'orders',
+        lastSequence: nextSeq,
+        updatedAt: now,
+      },
+      { merge: true }
+    );
+
+    tx.set(receiptRef, {
+      receiptId: orderId,
+      orderId,
+      receiptNumber,
+      sequenceNumber: nextSeq,
+      orderNumber: getOrderNumber(order, orderId),
+      customerId: clampString(order.customerId, 128),
+      customerName: getOrderCustomerName(order),
+      customerPhone: clampString(order.customerPhone || deliveryAddr.mobileNumber, 30),
+      customerEmail: clampString(order.customerEmail, 160),
+      deliveryAddressSummary,
+      deliveryLocationText,
+      paymentMethod: 'COD',
+      paymentStatus: clampString(order.paymentStatus, 30) === 'collected' ? 'collected' : 'pending_collection',
+      orderStatus: getOrderStatus(order) || 'placed',
+      subtotal,
+      addOnCharges,
+      deliveryFee,
+      discountAmount,
+      otherCharges,
+      totalAmount,
+      orderCreatedAtMs: Date.now(),
+      printCount: 0,
+      lastPrintedAtMs: 0,
+      issuedByAdminUid: 'system_auto',
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+}
+
+/**
+ * 1. NEW CUSTOMER ORDER NOTIFICATIONS + AUTOMATIC RECEIPT NUMBERING
  * Fires immediately when a customer creates a new document in /orders/{orderId}.
  */
 export const onNewOrderNotifyAdmins = onDocumentCreated(
@@ -306,6 +407,15 @@ export const onNewOrderNotifyAdmins = onDocumentCreated(
     if (!order) return;
 
     const orderId = event.params.orderId;
+    try {
+      await ensureOrderReceiptInCloudFunction(orderId, order);
+    } catch (receiptErr) {
+      logger.warn('Auto receipt issuance warning (admin UI can still issue atomically)', {
+        orderId,
+        error: String(receiptErr),
+      });
+    }
+
     const customerName = getOrderCustomerName(order);
     const customerId = clampString(order.customerId, 128);
     const orderNumber = getOrderNumber(order, orderId);
