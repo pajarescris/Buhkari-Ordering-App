@@ -40,6 +40,33 @@ export const DEFAULT_NOTIFICATION_SETTINGS: Omit<CustomerNotificationSettings, '
   generalAnnouncements: true,
 };
 
+/**
+ * Returns true if a notification or push log represents a disabled "New Customer Registered"
+ * event so it is never created, pushed, counted in badges, or shown in any notification center.
+ */
+export function isCustomerRegistrationNotification(entry: {
+  notificationId?: string | null;
+  dedupeKey?: string | null;
+  title?: string | null;
+  message?: string | null;
+  body?: string | null;
+}): boolean {
+  const key = `${entry.notificationId || ''} ${entry.dedupeKey || ''}`.toLowerCase();
+  if (
+    /\b(new_customer|customer_register|customer_registered|customer_registration|customer_signup|user_registered)\b/.test(
+      key
+    )
+  ) {
+    return true;
+  }
+  const text = `${entry.title || ''} ${entry.message || ''} ${entry.body || ''}`.toLowerCase();
+  return (
+    text.includes('new customer registered') ||
+    text.includes('new customer signed up') ||
+    text.includes('customer registration alert')
+  );
+}
+
 export function isSafeImageUrl(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return true;

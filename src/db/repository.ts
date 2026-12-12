@@ -2098,18 +2098,29 @@ export async function listPushDispatchLogs(maxRows = 60) {
       .orderBy(desc(pushDispatchLogs.createdAt))
       .limit(Math.min(Math.max(1, maxRows), 200));
 
-    return rows.map((r) => ({
-      dedupeKey: r.dedupeKey,
-      notificationType: r.notificationType,
-      recipientUserId: r.recipientUserId,
-      title: r.title,
-      body: r.body,
-      targetCount: r.targetCount,
-      sentCount: r.sentCount,
-      failedCount: r.failedCount,
-      deliveryStatus: r.deliveryStatus,
-      createdAt: r.createdAt.toISOString(),
-    }));
+    return rows
+      .filter((r) => {
+        const text = `${r.dedupeKey} ${r.title} ${r.body}`.toLowerCase();
+        return (
+          !text.includes('new customer registered') &&
+          !text.includes('new customer signed up') &&
+          !/\b(new_customer|customer_registered|customer_registration|customer_signup)\b/.test(
+            r.dedupeKey.toLowerCase()
+          )
+        );
+      })
+      .map((r) => ({
+        dedupeKey: r.dedupeKey,
+        notificationType: r.notificationType,
+        recipientUserId: r.recipientUserId,
+        title: r.title,
+        body: r.body,
+        targetCount: r.targetCount,
+        sentCount: r.sentCount,
+        failedCount: r.failedCount,
+        deliveryStatus: r.deliveryStatus,
+        createdAt: r.createdAt.toISOString(),
+      }));
   } catch (error) {
     wrapDbError('listPushDispatchLogs', error);
   }
@@ -2146,6 +2157,24 @@ export async function dispatchPushNotification(params: {
 
   const title = clampStr(params.title, 140);
   const body = clampStr(params.body, 400);
+
+  // Never dispatch or log push notifications for new customer registrations
+  const combinedLower = `${cleanKey} ${title} ${body}`.toLowerCase();
+  if (
+    combinedLower.includes('new customer registered') ||
+    combinedLower.includes('new customer signed up') ||
+    /\b(new_customer|customer_registered|customer_registration|customer_signup)\b/.test(
+      cleanKey.toLowerCase()
+    )
+  ) {
+    return {
+      deduplicated: false,
+      targetCount: 0,
+      sentCount: 0,
+      failedCount: 0,
+      deliveryStatus: 'disabled',
+    };
+  }
 
   // Strict duplicate prevention via unique dedupe_key in PostgreSQL
   const [existingLog] = await sqlDb

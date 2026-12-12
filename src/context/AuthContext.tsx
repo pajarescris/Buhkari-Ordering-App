@@ -7,6 +7,7 @@ import {
   createUserWithEmailAndPassword,
   deleteUser,
   EmailAuthProvider,
+  getAdditionalUserInfo,
   GoogleAuthProvider,
   linkWithCredential,
   onAuthStateChanged,
@@ -81,11 +82,20 @@ interface AuthContextValue {
   ) => Promise<void>;
   signOut: () => Promise<void>;
   updateProfileContact: (displayName: string, mobileNumber: string) => Promise<void>;
+  acknowledgeWelcomeMessage: () => Promise<void>;
   refreshSession: () => Promise<void>;
   clearAuthError: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
+
+function isRecentlyCreatedFirebaseUser(firebaseUser: User | null): boolean {
+  const creationTime = firebaseUser?.metadata?.creationTime;
+  if (!creationTime) return false;
+  const createdMs = Date.parse(creationTime);
+  if (!Number.isFinite(createdMs)) return false;
+  return Math.abs(Date.now() - createdMs) <= 2 * 60 * 1000;
+}
 
 async function syncCustomerProfileToFirestore(params: {
   uid: string;
@@ -93,7 +103,8 @@ async function syncCustomerProfileToFirestore(params: {
   email: string;
   mobileNumber: string;
   photoURL?: string;
-}) {
+  isNewRegistration?: boolean;
+}): Promise<{ welcome_message_shown: boolean }> {
   try {
     const userRef = doc(db, 'users', params.uid);
     const snap = await getDoc(userRef);
@@ -103,6 +114,9 @@ async function syncCustomerProfileToFirestore(params: {
     const cleanPhoto = (params.photoURL || '').trim().slice(0, 500);
 
     if (!snap.exists()) {
+      // Newly registered accounts default to welcome_message_shown = false so the welcome
+      // message appears once; legacy accounts backfilled on login default to true.
+      const welcomeShown = params.isNewRegistration ? false : true;
       await setDoc(userRef, {
         uid: params.uid,
         displayName: cleanName,
@@ -110,12 +124,18 @@ async function syncCustomerProfileToFirestore(params: {
         mobileNumber: cleanMobile,
         role: 'customer',
         accountStatus: 'active',
+        welcome_message_shown: welcomeShown,
         ...(cleanPhoto ? { photoURL: cleanPhoto } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      return { welcome_message_shown: welcomeShown };
     } else {
       const existingData = snap.data() as Record<string, unknown>;
+      const existingWelcomeShown =
+        typeof existingData.welcome_message_shown === 'boolean'
+          ? existingData.welcome_message_shown
+          : true;
       const patch: Record<string, unknown> = {
         displayName: cleanName,
         mobileNumber: cleanMobile,
@@ -128,10 +148,12 @@ async function syncCustomerProfileToFirestore(params: {
         patch.photoURL = cleanPhoto;
       }
       await updateDoc(userRef, patch);
+      return { welcome_message_shown: existingWelcomeShown };
     }
   } catch (err) {
     // Firestore sync is secondary to Firebase Auth & Cloud SQL — log clearly without breaking login
     console.warn('Firestore customer profile sync note:', err);
+    return { welcome_message_shown: params.isNewRegistration ? false : true };
   }
 }
 
@@ -181,6 +203,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         displayName: String(raw.displayName || firebaseUser.displayName || 'Customer'),
         email: String(raw.email || emailLower),
         mobileNumber: String(raw.mobileNumber || firebaseUser.phoneNumber || ''),
+        welcome_message_shown:
+          typeof raw.welcome_message_shown === 'boolean' ? raw.welcome_message_shown : true,
         createdAt: (raw.createdAt as UserProfile['createdAt']) ?? null,
         updatedAt: (raw.updatedAt as UserProfile['updatedAt']) ?? null,
       };
@@ -189,18 +213,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         0,
         FIELD_LIMITS.displayName
       );
-      await syncCustomerProfileToFirestore({
+      const isNewReg = isRecentlyCreatedFirebaseUser(firebaseUser);
+      const fsSync = await syncCustomerProfileToFirestore({
         uid: firebaseUser.uid,
         displayName: cleanName,
         email: emailLower,
         mobileNumber: firebaseUser.phoneNumber || '',
         photoURL: firebaseUser.photoURL || '',
+        isNewRegistration: isNewReg,
       });
       loadedProfile = {
         uid: firebaseUser.uid,
         displayName: cleanName,
         email: emailLower,
         mobileNumber: firebaseUser.phoneNumber || '',
+        welcome_message_shown: fsSync.welcome_message_shown,
         createdAt: null,
         updatedAt: null,
       };
@@ -270,13 +297,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         } else {
           const session = await loadSessionFromServer();
           if (session?.profile) {
-            void syncCustomerProfileToFirestore({
+            const fsSync = await syncCustomerProfileToFirestore({
               uid: firebaseUser.uid,
               displayName: session.profile.displayName || firebaseUser.displayName || 'Customer',
               email: firebaseUser.email || session.profile.email || '',
               mobileNumber: session.profile.mobileNumber || firebaseUser.phoneNumber || '',
               photoURL: firebaseUser.photoURL || '',
+              isNewRegistration: isRecentlyCreatedFirebaseUser(firebaseUser),
             });
+            setProfile((prev) =>
+              prev && prev.uid === firebaseUser.uid
+                ? { ...prev, welcome_message_shown: fsSync.welcome_message_shown }
+                : prev
+            );
           }
         }
       } catch (err) {
@@ -341,10 +374,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           throw new Error('Google did not return a sign-in token. Please try again.');
         }
         const credential = GoogleAuthProvider.credential(idToken);
-        await signInWithCredential(auth, credential);
+        const nativeCred = await signInWithCredential(auth, credential);
+        if (getAdditionalUserInfo(nativeCred)?.isNewUser) {
+          const fsSync = await syncCustomerProfileToFirestore({
+            uid: nativeCred.user.uid,
+            displayName: nativeCred.user.displayName || 'Customer',
+            email: nativeCred.user.email || '',
+            mobileNumber: nativeCred.user.phoneNumber || '',
+            photoURL: nativeCred.user.photoURL || '',
+            isNewRegistration: true,
+          });
+          setProfile((prev) =>
+            prev && prev.uid === nativeCred.user.uid
+              ? { ...prev, welcome_message_shown: fsSync.welcome_message_shown }
+              : prev
+          );
+        }
         return;
       }
-      await signInWithPopup(auth, googleProvider);
+      const popupCred = await signInWithPopup(auth, googleProvider);
+      if (getAdditionalUserInfo(popupCred)?.isNewUser) {
+        const fsSync = await syncCustomerProfileToFirestore({
+          uid: popupCred.user.uid,
+          displayName: popupCred.user.displayName || 'Customer',
+          email: popupCred.user.email || '',
+          mobileNumber: popupCred.user.phoneNumber || '',
+          photoURL: popupCred.user.photoURL || '',
+          isNewRegistration: true,
+        });
+        setProfile((prev) =>
+          prev && prev.uid === popupCred.user.uid
+            ? { ...prev, welcome_message_shown: fsSync.welcome_message_shown }
+            : prev
+        );
+      }
     } catch (err) {
       const errCode =
         typeof err === 'object' && err !== null && 'code' in err
@@ -449,6 +512,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           displayName: cleanName,
           email: cleanEmail,
           mobileNumber: canonicalMobile,
+          isNewRegistration: true,
         });
         session = {
           profile: {
@@ -456,6 +520,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             displayName: cleanName,
             email: cleanEmail,
             mobileNumber: canonicalMobile,
+            welcome_message_shown: false,
             createdAt: null,
             updatedAt: null,
           },
@@ -489,13 +554,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
-        // 4. Persist Customer Profile in Firestore (/users/{uid})
-        await syncCustomerProfileToFirestore({
+        // 4. Persist Customer Profile in Firestore (/users/{uid}) with welcome_message_shown: false
+        const fsSync = await syncCustomerProfileToFirestore({
           uid: cred.user.uid,
           displayName: cleanName,
           email: cleanEmail,
           mobileNumber: canonicalMobile,
+          isNewRegistration: true,
         });
+        session = {
+          ...session,
+          profile: {
+            ...session.profile,
+            welcome_message_shown: fsSync.welcome_message_shown,
+          },
+        };
       }
 
       setUser(cred.user);
@@ -694,6 +767,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         displayName: cleanName,
         email: currentUser.email || profile?.email || '',
         mobileNumber: cleanMobile,
+        welcome_message_shown: profile?.welcome_message_shown,
         createdAt: profile?.createdAt ?? null,
         updatedAt: Date.now(),
       };
@@ -703,6 +777,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         requireAuth: true,
         body: { displayName, mobileNumber },
       });
+      updated = {
+        ...updated,
+        welcome_message_shown: profile?.welcome_message_shown,
+      };
     }
     setProfile(updated);
 
@@ -724,9 +802,67 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const acknowledgeWelcomeMessage = useCallback(async () => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return;
+
+    setProfile((prev) =>
+      prev && prev.uid === currentUser.uid ? { ...prev, welcome_message_shown: true } : prev
+    );
+
+    const userRef = doc(db, 'users', currentUser.uid);
+    try {
+      const snap = await getDoc(userRef);
+      if (snap.exists()) {
+        await updateDoc(userRef, {
+          welcome_message_shown: true,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const cleanName = (profile?.displayName || currentUser.displayName || 'Customer')
+          .trim()
+          .slice(0, FIELD_LIMITS.displayName);
+        const cleanEmail = (currentUser.email || profile?.email || '')
+          .trim()
+          .toLowerCase()
+          .slice(0, FIELD_LIMITS.email);
+        const cleanMobile = (profile?.mobileNumber || currentUser.phoneNumber || '')
+          .trim()
+          .slice(0, FIELD_LIMITS.mobileNumber);
+        await setDoc(userRef, {
+          uid: currentUser.uid,
+          displayName: cleanName || 'Customer',
+          email: cleanEmail,
+          mobileNumber: cleanMobile,
+          role: 'customer',
+          accountStatus: 'active',
+          welcome_message_shown: true,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      console.warn('Could not persist welcome_message_shown status:', err);
+    }
+  }, [profile?.displayName, profile?.email, profile?.mobileNumber]);
+
   const refreshSession = useCallback(async () => {
     if (!auth.currentUser) return;
-    await loadSessionFromServer();
+    const session = await loadSessionFromServer();
+    if (!isNativeBundledApp() && session?.profile) {
+      const fsSync = await syncCustomerProfileToFirestore({
+        uid: auth.currentUser.uid,
+        displayName: session.profile.displayName || auth.currentUser.displayName || 'Customer',
+        email: auth.currentUser.email || session.profile.email || '',
+        mobileNumber: session.profile.mobileNumber || auth.currentUser.phoneNumber || '',
+        photoURL: auth.currentUser.photoURL || '',
+      });
+      setProfile((prev) =>
+        prev && prev.uid === auth.currentUser?.uid
+          ? { ...prev, welcome_message_shown: fsSync.welcome_message_shown }
+          : prev
+      );
+    }
   }, [loadSessionFromServer]);
 
   const riderProfile = firestoreRiderProfile ?? sqlRiderProfile;
@@ -770,6 +906,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         linkEmailPasswordToLegacyAccount,
         signOut,
         updateProfileContact,
+        acknowledgeWelcomeMessage,
         refreshSession,
         clearAuthError,
       }}

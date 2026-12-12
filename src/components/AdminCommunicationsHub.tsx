@@ -35,6 +35,7 @@ import {
   deleteStoreAnnouncement,
   dispatchPromotionCampaign,
   getMessagesCollectionRef,
+  isCustomerRegistrationNotification,
   isSafeImageUrl,
   loadSharedAdminCustomerDirectory,
   markConversationReadByAdmin,
@@ -190,7 +191,9 @@ export function AdminCommunicationsHub({
       const list = await apiRequest<PushDispatchLog[]>('/api/admin/notification-history', {
         requireAuth: true,
       });
-      if (Array.isArray(list)) setHistoryLogs(list);
+      if (Array.isArray(list)) {
+        setHistoryLogs(list.filter((entry) => !isCustomerRegistrationNotification(entry)));
+      }
     } catch (err) {
       console.warn('Notification history load note:', err);
     } finally {

@@ -137,6 +137,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'displayName', 'email', 'mobileNumber',
           'role', 'accountStatus', 'photoURL', 'defaultAddressId',
+          'welcome_message_shown',
           'createdAt', 'updatedAt'
         ]) &&
         data.uid == userId &&
@@ -148,6 +149,7 @@ service cloud.firestore {
         (!('accountStatus' in data) || data.accountStatus in ['active', 'suspended']) &&
         (!('photoURL' in data) || isStringBetween(data.photoURL, 0, 500)) &&
         (!('defaultAddressId' in data) || isStringBetween(data.defaultAddressId, 0, 128)) &&
+        (!('welcome_message_shown' in data) || data.welcome_message_shown is bool) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -706,8 +708,15 @@ service cloud.firestore {
             (hasCustomerEmailSignedIn() && incoming().email.lower() == request.auth.token.email.lower())
           ) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
-            'displayName', 'mobileNumber', 'email', 'photoURL', 'defaultAddressId', 'updatedAt'
-          ])
+            'displayName', 'mobileNumber', 'email', 'photoURL', 'defaultAddressId',
+            'welcome_message_shown', 'updatedAt'
+          ]) &&
+          (
+            !('welcome_message_shown' in incoming()) ||
+            !('welcome_message_shown' in existing()) ||
+            existing().welcome_message_shown == false ||
+            incoming().welcome_message_shown == true
+          )
         )
       );
       allow delete: if false;

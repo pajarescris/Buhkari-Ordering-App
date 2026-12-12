@@ -66,6 +66,7 @@ import {
   DEFAULT_NOTIFICATION_SETTINGS,
   ensureOrderNotification,
   isAnnouncementVisibleToCustomer,
+  isCustomerRegistrationNotification,
   isPromotionVisibleToCustomer,
   isSafeImageUrl,
   markNotificationRead,
@@ -140,6 +141,7 @@ import { ProductCustomizationModal } from './ProductCustomizationModal';
 import { CustomerMessagesView } from './CustomerMessagesView';
 import { CustomerNotificationsView } from './CustomerNotificationsView';
 import { CustomerAuthModal, type CustomerAuthMode } from './CustomerAuthModal';
+import { CustomerWelcomeModal } from './CustomerWelcomeModal';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export type CustomerTab = 'menu' | 'cart' | 'orders' | 'messages' | 'notifications' | 'account';
@@ -207,6 +209,7 @@ export function CustomerPortal({
     signInWithGoogle,
     signOut,
     updateProfileContact,
+    acknowledgeWelcomeMessage,
     requestEmailChange,
     linkEmailPasswordToLegacyAccount,
   } = useAuth();
@@ -835,6 +838,7 @@ export function CustomerPortal({
       (snap) => {
         const list = snap.docs
           .map((d) => d.data() as AppNotification)
+          .filter((item) => !isCustomerRegistrationNotification(item))
           .sort(
             (a, b) =>
               (getTimestampMs(b.createdAt) || Date.now()) -
@@ -846,6 +850,7 @@ export function CustomerPortal({
           for (const change of snap.docChanges()) {
             if (change.type === 'added') {
               const incoming = change.doc.data() as AppNotification;
+              if (isCustomerRegistrationNotification(incoming)) continue;
               if (incoming.relatedPromotionId) {
                 markAlertSeen(`promo_live_${incoming.relatedPromotionId}`);
               }
@@ -965,6 +970,7 @@ export function CustomerPortal({
     // Subscribe to real FCM foreground push & Service Worker deep-link navigation
     const unsubPush = subscribeToForegroundPush(
       (payload) => {
+        if (isCustomerRegistrationNotification(payload)) return;
         showToast(payload.title, payload.body, 'success');
       },
       ({ tab, orderId, promotionId }) => {
@@ -4748,16 +4754,29 @@ export function CustomerPortal({
         open={showAuthModal}
         initialMode={authModalMode}
         onClose={() => setShowAuthModal(false)}
-        onAuthenticated={(method) => {
-          if (method === 'signup') {
-            showToast(
-              'Welcome to BUHKARI HOUSE!',
-              'Your customer account has been created and you are now signed in.',
-              'success'
-            );
+        contextMessage={authModalContext}
+      />
+
+      {/* One-Time Post-Registration Customer Welcome Modal (synced via Firestore welcome_message_shown) */}
+      <CustomerWelcomeModal
+        open={Boolean(
+          user &&
+            profile &&
+            profile.welcome_message_shown === false &&
+            !isAdmin &&
+            !isRider &&
+            !showAuthModal
+        )}
+        customerName={profile?.displayName || user?.displayName}
+        onStartOrdering={async () => {
+          await acknowledgeWelcomeMessage();
+          setSelectedCategory('All');
+          setSearchQuery('');
+          setActiveTab('menu');
+          if (typeof window !== 'undefined') {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
           }
         }}
-        contextMessage={authModalContext}
       />
 
       {/* Product Details & Food Customization Modal */}

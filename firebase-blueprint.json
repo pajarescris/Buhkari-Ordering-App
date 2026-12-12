@@ -42,6 +42,10 @@
           "type": "string",
           "maxLength": 128
         },
+        "welcome_message_shown": {
+          "type": "boolean",
+          "description": "Tracks whether the one-time post-registration welcome message has been displayed and acknowledged by the customer across website and Android APK."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

@@ -139,6 +139,7 @@ export interface UserProfile {
   accountStatus?: 'active' | 'suspended';
   photoURL?: string;
   defaultAddressId?: string;
+  welcome_message_shown?: boolean;
   createdAt: TimestampLike;
   updatedAt: TimestampLike;
 }

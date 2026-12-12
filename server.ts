@@ -1033,6 +1033,26 @@ async function startServer() {
         return res.status(400).json({ error: 'Notification dedupeKey, title, and body are required.' });
       }
 
+      // New customer registration notifications are completely disabled across all portals
+      const lowerKind = kind.toLowerCase();
+      const lowerText = `${dedupeKey} ${title} ${body}`.toLowerCase();
+      if (
+        lowerKind === 'new_customer' ||
+        lowerKind === 'customer_registered' ||
+        lowerKind === 'customer_registration' ||
+        lowerKind === 'customer_signup' ||
+        lowerText.includes('new customer registered') ||
+        lowerText.includes('new customer signed up')
+      ) {
+        return res.json({
+          deduplicated: false,
+          targetCount: 0,
+          sentCount: 0,
+          failedCount: 0,
+          deliveryStatus: 'disabled',
+        });
+      }
+
       if (kind === 'admin_new_message') {
         const result = await dispatchPushNotification({
           dedupeKey,
