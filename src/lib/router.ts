@@ -29,10 +29,32 @@ export function isRiderOnlyBuild(): boolean {
   return defaultPortal === 'rider';
 }
 
+export function isAdminOnlyBuild(): boolean {
+  const defaultPortal = String(
+    (typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.VITE_DEFAULT_PORTAL
+      : '') || ''
+  )
+    .trim()
+    .toLowerCase();
+  return defaultPortal === 'admin';
+}
+
 export function parseLocation(pathname: string, search: string): ParsedRoute {
   const cleanPath = (pathname || '/').replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(search || '');
   const orderIdParam = params.get('orderId');
+
+  // Dedicated BUHKARI Admin APK stays locked exclusively inside the Admin Panel
+  if (isAdminOnlyBuild()) {
+    return {
+      pathname: '/admin',
+      search: search || '',
+      section: 'admin',
+      riderRoute: null,
+      orderIdParam,
+    };
+  }
 
   if (cleanPath === '/rider' || cleanPath.startsWith('/rider/')) {
     const sub = cleanPath === '/rider' ? 'dashboard' : cleanPath.slice('/rider/'.length).split('/')[0];

@@ -5,12 +5,13 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { CustomerPortal } from './components/CustomerPortal';
 import { AdminPortal } from './components/AdminPortal';
+import { AdminLoginPage } from './components/AdminLoginPage';
 import { RiderPortal } from './components/RiderPortal';
 import { OfflineStatusBanner } from './components/PWAInstallButton';
 import { BRAND_LOGO_URL } from './lib/catalog';
 import { apiRequest, isNativeBundledApp, isTransientNetworkError } from './lib/api';
 import { GOOGLE_MAPS_API_KEY } from './lib/maps';
-import { useAppRoute } from './lib/router';
+import { isAdminOnlyBuild, useAppRoute } from './lib/router';
 import {
   getDefaultCategoryItems,
   subscribeToLiveAdSlides,
@@ -198,6 +199,8 @@ function BuhkariHouseShell() {
 
     document.title = isRiderSection
       ? 'BUHKARI Rider Portal'
+      : route.section === 'admin'
+      ? 'BUHKARI Admin Panel'
       : 'BUHKARI HOUSE Delivery';
 
     let manifestLink = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
@@ -214,13 +217,17 @@ function BuhkariHouseShell() {
       'meta[name="apple-mobile-web-app-title"]'
     );
     if (appleTitle) {
-      appleTitle.setAttribute('content', isRiderSection ? 'BH Rider' : 'BUHKARI');
+      appleTitle.setAttribute(
+        'content',
+        isRiderSection ? 'BH Rider' : route.section === 'admin' ? 'BH Admin' : 'BUHKARI'
+      );
     }
   }, [route.section]);
 
-  // Protect /admin route: non-admins (including riders and customers) are redirected immediately
+  // Protect /admin route: non-admins on web are redirected to Customer storefront;
+  // dedicated Admin APK builds stay on the Admin login gate instead.
   useEffect(() => {
-    if (authLoading) return;
+    if (authLoading || isAdminOnlyBuild()) return;
     if (route.section === 'admin' && !isAdmin) {
       navigate('/', { replace: true });
     }
@@ -295,6 +302,8 @@ function BuhkariHouseShell() {
           onRefreshCatalog={refreshCatalog}
           onSwitchPortal={handleSwitchPortal}
         />
+      ) : isAdminOnlyBuild() ? (
+        <AdminLoginPage />
       ) : (
         <CustomerPortal
           menuItems={menuItems}

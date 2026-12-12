@@ -10,6 +10,7 @@ import {
   Edit3,
   Eye,
   Loader2,
+  LogOut,
   MapPin,
   Package,
   Plus,
@@ -37,6 +38,7 @@ import {
   SIGNATURE_MENU_SEEDS,
 } from '../lib/catalog';
 import { apiRequest, isNativeBundledApp } from '../lib/api';
+import { isAdminOnlyBuild } from '../lib/router';
 import {
   BAILEN_BARANGAYS,
   BAILEN_BARANGAY_ITEMS,
@@ -147,7 +149,8 @@ export function AdminPortal({
     return merged;
   }, [categories]);
   const deliveryAreas = Array.isArray(rawDeliveryAreas) ? rawDeliveryAreas : [];
-  const { user, isRider } = useAuth();
+  const { user, isRider, signOut } = useAuth();
+  const adminOnlyApp = isAdminOnlyBuild();
   const [activeTab, setActiveTab] = useState<AdminTab>('orders');
   const [firestoreOrders, setFirestoreOrders] = useState<Order[]>([]);
   const [sqlOrders, setSqlOrders] = useState<Order[]>([]);
@@ -1466,23 +1469,36 @@ export function AdminPortal({
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
-            {isRider && (
+            {adminOnlyApp ? (
               <button
                 type="button"
-                onClick={() => onSwitchPortal('rider')}
-                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-zinc-800 text-zinc-100 text-xs font-semibold hover:bg-zinc-700 whitespace-nowrap shrink-0"
+                onClick={() => void signOut()}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-zinc-800 text-zinc-100 text-xs font-semibold hover:bg-zinc-700 flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                Rider Portal
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sign Out</span>
               </button>
+            ) : (
+              <>
+                {isRider && (
+                  <button
+                    type="button"
+                    onClick={() => onSwitchPortal('rider')}
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-zinc-800 text-zinc-100 text-xs font-semibold hover:bg-zinc-700 whitespace-nowrap shrink-0"
+                  >
+                    Rider Portal
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onSwitchPortal('customer')}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#B91C1C] flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Store className="w-3.5 h-3.5" />
+                  <span>Customer App</span>
+                </button>
+              </>
             )}
-            <button
-              type="button"
-              onClick={() => onSwitchPortal('customer')}
-              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#B91C1C] flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <Store className="w-3.5 h-3.5" />
-              <span>Customer App</span>
-            </button>
           </div>
         </div>
 

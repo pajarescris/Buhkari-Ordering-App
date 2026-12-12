@@ -5,6 +5,7 @@ const env =
 
 const target = (env.CAPACITOR_APP_TARGET || 'customer').trim().toLowerCase();
 const isRiderTarget = target === 'rider';
+const isAdminTarget = target === 'admin';
 
 // Default to bundling `dist/` inside the APK (`https://localhost`) so the app
 // opens 100% natively inside the Android WebView and NEVER redirects to Chrome
@@ -21,15 +22,27 @@ if (rawServerUrl && !isAiStudioPreviewHost) {
   try {
     const parsed = new URL(rawServerUrl);
     allowedHost = parsed.hostname;
-    resolvedServerUrl = isRiderTarget ? `${rawServerUrl}/rider` : rawServerUrl;
+    resolvedServerUrl = isRiderTarget
+      ? `${rawServerUrl}/rider`
+      : isAdminTarget
+      ? `${rawServerUrl}/admin`
+      : rawServerUrl;
   } catch {
     resolvedServerUrl = undefined;
   }
 }
 
 const config: CapacitorConfig = {
-  appId: isRiderTarget ? 'com.buhkarihouse.rider' : 'com.buhkarihouse.delivery',
-  appName: isRiderTarget ? 'BUHKARI Rider' : 'BUHKARI HOUSE',
+  appId: isRiderTarget
+    ? 'com.buhkarihouse.rider'
+    : isAdminTarget
+    ? 'com.buhkarihouse.admin'
+    : 'com.buhkarihouse.delivery',
+  appName: isRiderTarget
+    ? 'BUHKARI Rider'
+    : isAdminTarget
+    ? 'BUHKARI Admin'
+    : 'BUHKARI HOUSE',
   webDir: 'dist',
   android: {
     allowMixedContent: false,
@@ -52,7 +65,7 @@ const config: CapacitorConfig = {
         }),
   },
   plugins: {
-    ...(isRiderTarget
+    ...(isRiderTarget || isAdminTarget
       ? {
           SystemBars: {
             insetsHandling: 'disable',

@@ -161,15 +161,19 @@ if (fs.existsSync(pushPluginPath)) {
   }
 }
 
-// 5. Rider Portal APK ONLY: Configure Android WindowInsets and System Bars natively so
-// the WebView starts cleanly below the status bar / display cutout and ends cleanly above
+// 5. Dedicated Rider & Admin APKs ONLY: Configure Android WindowInsets and System Bars natively
+// so the WebView starts cleanly below the status bar / display cutout and ends cleanly above
 // the bottom Android navigation bar (and soft keyboard) across Android 10–16+, without
-// altering the web browser layout or affecting the Customer/Admin APK.
+// altering the web browser layout or affecting the Customer APK.
 const appTarget = String(process.env.CAPACITOR_APP_TARGET || 'customer')
   .trim()
   .toLowerCase();
-if (appTarget === 'rider') {
-  const riderMainActivityPath = path.join(
+if (appTarget === 'rider' || appTarget === 'admin') {
+  const targetPkgName =
+    appTarget === 'admin' ? 'com.buhkarihouse.admin' : 'com.buhkarihouse.rider';
+  const targetPkgLeaf = appTarget === 'admin' ? 'admin' : 'rider';
+  const targetLabel = appTarget === 'admin' ? 'Admin' : 'Rider';
+  const targetMainActivityPath = path.join(
     androidDir,
     'app',
     'src',
@@ -177,12 +181,12 @@ if (appTarget === 'rider') {
     'java',
     'com',
     'buhkarihouse',
-    'rider',
+    targetPkgLeaf,
     'MainActivity.java'
   );
 
-  if (fs.existsSync(riderMainActivityPath)) {
-    const riderMainActivitySrc = `package com.buhkarihouse.rider;
+  if (fs.existsSync(targetMainActivityPath)) {
+    const mainActivitySrc = `package ${targetPkgName};
 
 import android.graphics.Color;
 import android.os.Build;
@@ -197,18 +201,18 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
-    private static final int RIDER_SYSTEM_BAR_COLOR = Color.parseColor("#141416");
+    private static final int SYSTEM_BAR_COLOR = Color.parseColor("#141416");
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        configureRiderSystemBarsAndInsets();
+        configureSystemBarsAndInsets();
     }
 
     @Override
     public void onResume() {
         super.onResume();
-        applyRiderSystemBarAppearance();
+        applySystemBarAppearance();
         View contentView = findViewById(android.R.id.content);
         if (contentView != null) {
             ViewCompat.requestApplyInsets(contentView);
@@ -216,7 +220,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     @SuppressWarnings("deprecation")
-    private void configureRiderSystemBarsAndInsets() {
+    private void configureSystemBarsAndInsets() {
         Window window = getWindow();
         if (window == null) {
             return;
@@ -228,16 +232,16 @@ public class MainActivity extends BridgeActivity {
         WindowCompat.setDecorFitsSystemWindows(window, false);
 
         if (Build.VERSION.SDK_INT < 35) {
-            window.setStatusBarColor(RIDER_SYSTEM_BAR_COLOR);
-            window.setNavigationBarColor(RIDER_SYSTEM_BAR_COLOR);
+            window.setStatusBarColor(SYSTEM_BAR_COLOR);
+            window.setNavigationBarColor(SYSTEM_BAR_COLOR);
         }
 
-        window.getDecorView().setBackgroundColor(RIDER_SYSTEM_BAR_COLOR);
-        applyRiderSystemBarAppearance();
+        window.getDecorView().setBackgroundColor(SYSTEM_BAR_COLOR);
+        applySystemBarAppearance();
 
         View contentView = findViewById(android.R.id.content);
         if (contentView != null) {
-            contentView.setBackgroundColor(RIDER_SYSTEM_BAR_COLOR);
+            contentView.setBackgroundColor(SYSTEM_BAR_COLOR);
             ViewCompat.setOnApplyWindowInsetsListener(contentView, (view, windowInsets) -> {
                 Insets systemBars = windowInsets.getInsets(
                     WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
@@ -256,7 +260,7 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private void applyRiderSystemBarAppearance() {
+    private void applySystemBarAppearance() {
         Window window = getWindow();
         if (window == null) {
             return;
@@ -265,20 +269,22 @@ public class MainActivity extends BridgeActivity {
         WindowInsetsControllerCompat controller =
             WindowCompat.getInsetsController(window, decorView);
         if (controller != null) {
-            // Preserve visible light/white system icons on the dark #141416 Rider theme
+            // Preserve visible light/white system icons on the dark #141416 header theme
             controller.setAppearanceLightStatusBars(false);
             controller.setAppearanceLightNavigationBars(false);
         }
     }
 }
 `;
-    fs.writeFileSync(riderMainActivityPath, riderMainActivitySrc, 'utf8');
-    console.log('Configured Rider MainActivity.java with native Android WindowInsets and status/navigation bar handling.');
+    fs.writeFileSync(targetMainActivityPath, mainActivitySrc, 'utf8');
+    console.log(
+      `Configured ${targetLabel} MainActivity.java (${targetPkgName}) with native Android WindowInsets and status/navigation bar handling.`
+    );
   } else {
-    console.warn('Rider MainActivity.java not found at expected path:', riderMainActivityPath);
+    console.warn(`${targetLabel} MainActivity.java not found at expected path:`, targetMainActivityPath);
   }
 
-  // Match cold-launch Android theme status/navigation bars to the #141416 dark Rider header
+  // Match cold-launch Android theme status/navigation bars to the #141416 dark header
   const stylesPath = path.join(resDir, 'values', 'styles.xml');
   if (fs.existsSync(stylesPath)) {
     let stylesXml = fs.readFileSync(stylesPath, 'utf8');
@@ -293,9 +299,12 @@ public class MainActivity extends BridgeActivity {
         <item name="android:windowBackground">#141416</item>`
       );
       fs.writeFileSync(stylesPath, stylesXml, 'utf8');
-      console.log('Updated Rider Android styles.xml with dark #141416 status and navigation bar theme.');
+      console.log(
+        `Updated ${targetLabel} Android styles.xml with dark #141416 status and navigation bar theme.`
+      );
     }
   }
 }
+
 
 
