@@ -1,0 +1,52 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'pajareschristopher@gmail.com' ||
+        request.auth.token.admin == true
+      );
+    }
+
+    function isValidProofImage() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('^image/(jpeg|jpg|png|webp)$');
+    }
+
+    // Cash-in payment receipt screenshots:
+    // - Only the authenticated seller can upload to their own folder
+    // - Strictly image/* <= 5MB
+    // - Only the owning seller or Admin can view/read
+    // - Never allow overwriting or deleting submitted proofs
+    match /cashin_proofs/{sellerUid}/{fileName} {
+      allow read: if isSignedIn() && (request.auth.uid == sellerUid || isAdmin());
+      allow create: if isSignedIn() &&
+        request.auth.uid == sellerUid &&
+        fileName.matches('^[a-zA-Z0-9._-]{4,120}$') &&
+        isValidProofImage();
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Admin-configured official GCash QR code:
+    // - Authenticated users can view
+    // - Only verified Admin can upload/replace
+    match /gcash_qr/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() &&
+        fileName.matches('^[a-zA-Z0-9._-]{4,120}$') &&
+        isValidProofImage();
+    }
+
+    // Default deny all other storage paths
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

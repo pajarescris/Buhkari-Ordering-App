@@ -195,6 +195,7 @@ export const ProductCustomizationModal: React.FC<ProductCustomizationModalProps>
   };
 
   const handleSubmit = () => {
+    if (!menuItem.isAvailable) return;
     const flatSelections = flattenSelectionState(selections);
     const validation = validateAndPriceCustomizedItem({
       menuItem,
@@ -265,8 +266,8 @@ export const ProductCustomizationModal: React.FC<ProductCustomizationModalProps>
             />
             {!menuItem.isAvailable && (
               <div className="absolute inset-0 bg-black/55 flex items-center justify-center">
-                <span className="px-4 py-1.5 rounded-lg bg-[#991B1B] text-white text-xs font-bold uppercase tracking-wider">
-                  Currently Sold Out
+                <span className="px-4 py-1.5 rounded-lg bg-[#991B1B] text-white text-xs font-extrabold uppercase tracking-widest shadow-md border border-white/20">
+                  SOLD OUT
                 </span>
               </div>
             )}
@@ -535,15 +536,23 @@ export const ProductCustomizationModal: React.FC<ProductCustomizationModalProps>
             type="button"
             disabled={!menuItem.isAvailable}
             onClick={handleSubmit}
-            className="w-full min-h-[52px] px-5 py-3 rounded-2xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:bg-zinc-300 disabled:text-zinc-500 text-white text-sm font-bold flex items-center justify-between gap-3 transition-colors"
+            className="w-full min-h-[52px] px-5 py-3 rounded-2xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:bg-zinc-200 disabled:text-zinc-500 disabled:cursor-not-allowed text-white text-sm font-bold flex items-center justify-between gap-3 transition-colors"
           >
-            <span className="inline-flex items-center gap-2">
-              <ShoppingBag className="w-4 h-4" />
-              <span>{editingCartItem ? 'Update Cart Item' : 'Add to Cart'}</span>
-            </span>
-            <span className="font-mono-num text-base font-extrabold text-amber-300">
-              {formatPHP(pricingSummary.lineTotal)}
-            </span>
+            {!menuItem.isAvailable ? (
+              <span className="w-full text-center font-extrabold uppercase tracking-wider">
+                SOLD OUT · Unavailable for Order
+              </span>
+            ) : (
+              <>
+                <span className="inline-flex items-center gap-2">
+                  <ShoppingBag className="w-4 h-4" />
+                  <span>{editingCartItem ? 'Update Cart Item' : 'Add to Cart'}</span>
+                </span>
+                <span className="font-mono-num text-base font-extrabold text-amber-300">
+                  {formatPHP(pricingSummary.lineTotal)}
+                </span>
+              </>
+            )}
           </button>
         </div>
       </div>

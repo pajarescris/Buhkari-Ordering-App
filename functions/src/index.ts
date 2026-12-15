@@ -1,11 +1,19 @@
 import { initializeApp, getApps } from 'firebase-admin/app';
-import { FieldValue, getFirestore } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp, getFirestore } from 'firebase-admin/firestore';
 import { getMessaging, type MulticastMessage } from 'firebase-admin/messaging';
-import { onDocumentCreated, onDocumentUpdated } from 'firebase-functions/v2/firestore';
+import {
+  onDocumentCreated,
+  onDocumentDeleted,
+  onDocumentUpdated,
+  onDocumentWritten,
+} from 'firebase-functions/v2/firestore';
+import { HttpsError, onCall } from 'firebase-functions/v2/https';
+import { onSchedule } from 'firebase-functions/v2/scheduler';
 import * as logger from 'firebase-functions/logger';
 
 // Existing BUHKARI HOUSE named Cloud Firestore database (project: dogwood-incline-dxjsq)
 const FIRESTORE_DATABASE_ID = 'ai-studio-3f1c6657-3b11-47d0-884b-dd92d8e8554c';
+const BOOTSTRAPPED_ADMIN_EMAIL = 'pajareschristopher@gmail.com';
 const ADMIN_NOTIFICATION_CHANNEL_ID = 'buhkari_admin_notifications';
 const CUSTOMER_NOTIFICATION_CHANNEL_ID = 'buhkari_updates';
 
@@ -678,6 +686,33 @@ export const onOrderUpdatedNotifyAdmins = onDocumentUpdated(
       }
 
       if (nextStatus === 'delivered') {
+        // Increment real completed-order counts on partner store products for Popular Food ranking
+        const orderStoreId = clampString(after.storeId, 128);
+        const orderItems = Array.isArray(after.items) ? after.items : [];
+        if (orderStoreId && orderStoreId !== 'buhkari_house' && orderItems.length > 0) {
+          const qtyByProductId = new Map<string, number>();
+          for (const rawItem of orderItems) {
+            if (!rawItem || typeof rawItem !== 'object') continue;
+            const itemObj = rawItem as Record<string, unknown>;
+            const prodId = clampString(itemObj.menuItemId || itemObj.productId, 128);
+            const qty = Math.max(1, Math.min(50, Math.floor(Number(itemObj.quantity) || 1)));
+            if (prodId) {
+              qtyByProductId.set(prodId, (qtyByProductId.get(prodId) || 0) + qty);
+            }
+          }
+          await Promise.allSettled(
+            Array.from(qtyByProductId.entries()).map(([prodId, qty]) =>
+              db
+                .collection('products')
+                .doc(prodId)
+                .update({
+                  orderCount: FieldValue.increment(qty),
+                  updatedAt: FieldValue.serverTimestamp(),
+                })
+            )
+          );
+        }
+
         const key = `adm_status_${orderId}_delivered`;
         await dispatchAdminNotification({
           notificationId: key,
@@ -1125,3 +1160,3650 @@ export const onCustomerNotificationSendPush = onDocumentCreated(
     }
   }
 );
+
+/**
+ * 6. MARKETPLACE MESSAGING & SELLER CLOSED-APP BACKGROUND PUSH NOTIFICATIONS
+ * Fires whenever a document is created in /notifications/{notificationId}
+ * (customer-to-seller messages, seller replies to customers, new store orders,
+ * cancellations, store approval/status, admin announcements) and delivers a
+ * high-priority FCM push with conversation deep-link metadata.
+ */
+export const onSellerNotificationSendPush = onDocumentCreated(
+  {
+    document: 'notifications/{notificationId}',
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const notif = event.data?.data() as Record<string, unknown> | undefined;
+    if (!notif) return;
+
+    const notificationId = event.params.notificationId;
+    const recipientUid = clampString(notif.recipientUid, 128);
+    if (!recipientUid) return;
+
+    const notifType = clampString(notif.type || 'new_order', 40);
+    const storeId = clampString(notif.storeId, 128);
+    const storeName = clampString(notif.storeName, 100);
+    const relatedOrderId = clampString(notif.relatedOrderId, 128);
+    const conversationId = clampString(notif.conversationId, 128);
+    const senderName = clampString(notif.senderName, 100);
+    const isSellerReplyToCustomer = notifType === 'seller_message';
+    const isCustomerMsgToSeller = notifType === 'customer_message';
+
+    const title =
+      clampString(notif.title, 140) ||
+      (isSellerReplyToCustomer
+        ? `Reply from ${storeName || 'Partner Store'}`
+        : isCustomerMsgToSeller
+        ? `New message from ${senderName || 'Customer'}`
+        : 'BUHKARI HOUSE Seller Alert');
+    const message = clampString(notif.message, 600);
+    if (!message) return;
+
+    // Respect customer message notification preference & check legacy token fallback
+    let legacyToken = '';
+    try {
+      const settingsSnap = await db
+        .collection('CUSTOMER_NOTIFICATION_SETTINGS')
+        .doc(recipientUid)
+        .get();
+      if (settingsSnap.exists) {
+        const prefs = settingsSnap.data() || {};
+        if (isSellerReplyToCustomer && prefs.messageNotifications === false) {
+          logger.info('Skipped seller reply push due to customer preference', {
+            recipientUid,
+            notificationId,
+          });
+          return;
+        }
+        legacyToken = clampString(prefs.fcmToken, 512);
+      }
+    } catch (prefErr) {
+      logger.warn('Recipient notification preference lookup warning', {
+        recipientUid,
+        error: String(prefErr),
+      });
+    }
+
+    const tokenEntries: Array<{ docId: string | null; token: string }> = [];
+    const seenTokens = new Set<string>();
+
+    try {
+      const tokensSnap = await db
+        .collection('customer_fcm_tokens')
+        .where('customerId', '==', recipientUid)
+        .where('isActive', '==', true)
+        .get();
+
+      for (const docSnap of tokensSnap.docs) {
+        const token = clampString(docSnap.data()?.token, 512);
+        if (!token || token.length < 20 || seenTokens.has(token)) continue;
+        seenTokens.add(token);
+        tokenEntries.push({ docId: docSnap.id, token });
+      }
+    } catch (err) {
+      logger.warn('Recipient FCM token lookup warning', { recipientUid, error: String(err) });
+      return;
+    }
+
+    if (legacyToken && legacyToken.length >= 20 && !seenTokens.has(legacyToken)) {
+      seenTokens.add(legacyToken);
+      tokenEntries.push({ docId: null, token: legacyToken });
+    }
+
+    if (tokenEntries.length === 0) return;
+
+    const isWalletNotif = [
+      'wallet_earnings',
+      'withdrawal_submitted',
+      'withdrawal_approved',
+      'withdrawal_rejected',
+      'withdrawal_paid',
+      'wallet_suspended',
+      'cashin_submitted',
+      'cashin_approved',
+      'cashin_rejected',
+      'wallet_transfer_completed',
+      'insufficient_topup',
+    ].includes(notifType);
+    const isFeaturedNotif = [
+      'featured_activated',
+      'featured_expiring_24h',
+      'featured_expiring_1h',
+      'featured_expired',
+      'featured_renewed',
+    ].includes(notifType);
+    const portal = isSellerReplyToCustomer ? 'customer' : 'seller';
+    const actionTarget = isSellerReplyToCustomer
+      ? 'messages'
+      : isCustomerMsgToSeller
+      ? 'seller_messages'
+      : isFeaturedNotif
+      ? 'featured_menu'
+      : isWalletNotif
+      ? 'wallet'
+      : 'seller';
+    const tab =
+      isSellerReplyToCustomer || isCustomerMsgToSeller
+        ? 'messages'
+        : isFeaturedNotif
+        ? 'featured'
+        : isWalletNotif
+        ? 'wallet'
+        : 'inbox';
+
+    const invalidTokenDocIds: string[] = [];
+
+    for (let i = 0; i < tokenEntries.length; i += 500) {
+      const chunk = tokenEntries.slice(i, i + 500);
+      const multicast: MulticastMessage = {
+        tokens: chunk.map((e) => e.token),
+        notification: { title, body: message },
+        data: {
+          notificationId,
+          dedupeKey: notificationId,
+          notificationType: notifType,
+          actionTarget,
+          tab,
+          portal,
+          conversationId,
+          storeId,
+          storeName,
+          senderName,
+          orderId: relatedOrderId,
+          title,
+          body: message,
+        },
+        android: {
+          priority: 'high',
+          notification: {
+            channelId: CUSTOMER_NOTIFICATION_CHANNEL_ID,
+            sound: 'default',
+            defaultVibrateTimings: true,
+            notificationPriority: 'PRIORITY_MAX',
+            visibility: 'PUBLIC',
+            tag: conversationId || notificationId,
+          },
+        },
+        webpush: {
+          headers: { Urgency: 'high' },
+          notification: {
+            title,
+            body: message,
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-192x192.png',
+            tag: conversationId || notificationId,
+          },
+        },
+      };
+
+      const response = await messaging.sendEachForMulticast(multicast);
+      logger.info('Dispatched marketplace messaging/seller FCM push', {
+        recipientUid,
+        notificationId,
+        notifType,
+        conversationId,
+        successCount: response.successCount,
+        failureCount: response.failureCount,
+      });
+
+      response.responses.forEach((res, idx) => {
+        if (!res.success) {
+          const code = res.error?.code || '';
+          if (
+            code === 'messaging/registration-token-not-registered' ||
+            code === 'messaging/invalid-registration-token' ||
+            code === 'messaging/mismatched-credential'
+          ) {
+            const entry = chunk[idx];
+            if (entry.docId) invalidTokenDocIds.push(entry.docId);
+          }
+        }
+      });
+    }
+
+    if (invalidTokenDocIds.length > 0) {
+      const batch = db.batch();
+      for (const docId of invalidTokenDocIds) {
+        batch.delete(db.collection('customer_fcm_tokens').doc(docId));
+      }
+      await batch.commit();
+    }
+  }
+);
+
+/**
+ * 7. NEW STORE REGISTRATION APPLICATION ALERT FOR ADMINS
+ * Fires when a Bailen food store submits a store registration in /storeApplications/{applicationId}.
+ */
+export const onStoreApplicationNotifyAdmins = onDocumentCreated(
+  {
+    document: 'storeApplications/{applicationId}',
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const appData = event.data?.data() as Record<string, unknown> | undefined;
+    if (!appData) return;
+
+    const applicationId = event.params.applicationId;
+    const storeName = clampString(appData.storeName, 100) || 'New Store';
+    const ownerName = clampString(appData.ownerName, 100) || 'Store Owner';
+    const barangay = clampString(appData.barangay, 80) || 'Bailen';
+    const ownerUid = clampString(appData.ownerUid, 128);
+
+    const key = `adm_store_app_${applicationId}`;
+    await dispatchAdminNotification({
+      notificationId: key,
+      dedupeKey: key,
+      category: 'order_status',
+      title: 'NEW STORE APPLICATION',
+      message: `${storeName} (by ${ownerName}, Brgy. ${barangay}) applied to join the Bailen Marketplace.`,
+      customerName: ownerName,
+      customerId: ownerUid,
+      orderId: '',
+      orderNumber: '',
+      riderName: '',
+      previousStatus: '',
+      newStatus: 'PENDING',
+      totalAmount: 0,
+      orderDate: formatIsoTimestamp(appData.createdAt),
+      actionTarget: 'orders',
+    });
+  }
+);
+
+// ============================================================================
+// 8. BUHKARI HOUSE — SELLER WALLET & WITHDRAWAL MANAGEMENT CLOUD FUNCTIONS
+// ============================================================================
+
+const DEFAULT_WALLET_SETTINGS = {
+  commissionRatePercent: 10,
+  minWithdrawalAmount: 100,
+  maxWithdrawalAmount: 50000,
+  requireKycForWithdrawal: false,
+};
+
+function roundMoney(value: number): number {
+  return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+}
+
+function makeSafeId(prefix: string, suffix: string): string {
+  const clean = `${prefix}_${suffix}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return clean.slice(0, 128);
+}
+
+async function assertVerifiedAdminCallable(authContext?: {
+  uid: string;
+  token?: Record<string, unknown>;
+}): Promise<string> {
+  if (!authContext || !authContext.uid) {
+    throw new HttpsError('unauthenticated', 'Authentication is required.');
+  }
+  const email = String(authContext.token?.email || '').trim().toLowerCase();
+  const emailVerified = authContext.token?.email_verified === true;
+  if (emailVerified && email === BOOTSTRAPPED_ADMIN_EMAIL) {
+    return authContext.uid;
+  }
+  if (emailVerified) {
+    const adminSnap = await db.collection('admins').doc(authContext.uid).get();
+    if (adminSnap.exists) {
+      return authContext.uid;
+    }
+  }
+  throw new HttpsError('permission-denied', 'Verified BUHKARI HOUSE Admin privileges required.');
+}
+
+async function getPlatformWalletSettings(): Promise<{
+  commissionRatePercent: number;
+  minWithdrawalAmount: number;
+  maxWithdrawalAmount: number;
+  requireKycForWithdrawal: boolean;
+}> {
+  try {
+    const snap = await db.collection('walletSettings').doc('default').get();
+    if (!snap.exists) return DEFAULT_WALLET_SETTINGS;
+    const d = snap.data() || {};
+    const commissionRatePercent = Math.max(
+      0,
+      Math.min(50, Number(d.commissionRatePercent ?? DEFAULT_WALLET_SETTINGS.commissionRatePercent))
+    );
+    const minWithdrawalAmount = Math.max(
+      1,
+      Number(d.minWithdrawalAmount ?? DEFAULT_WALLET_SETTINGS.minWithdrawalAmount)
+    );
+    const maxWithdrawalAmount = Math.max(
+      minWithdrawalAmount,
+      Number(d.maxWithdrawalAmount ?? DEFAULT_WALLET_SETTINGS.maxWithdrawalAmount)
+    );
+    return {
+      commissionRatePercent,
+      minWithdrawalAmount,
+      maxWithdrawalAmount,
+      requireKycForWithdrawal: Boolean(d.requireKycForWithdrawal),
+    };
+  } catch (err) {
+    logger.warn('Fallback to default walletSettings', { error: String(err) });
+    return DEFAULT_WALLET_SETTINGS;
+  }
+}
+
+async function emitSellerWalletNotification(params: {
+  notificationId: string;
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  type:
+    | 'wallet_earnings'
+    | 'withdrawal_submitted'
+    | 'withdrawal_approved'
+    | 'withdrawal_rejected'
+    | 'withdrawal_paid'
+    | 'wallet_suspended';
+  title: string;
+  message: string;
+  relatedOrderId?: string;
+  orderNumber?: string;
+}): Promise<void> {
+  const cleanId = makeSafeId('wnotif', params.notificationId);
+  await db.collection('notifications').doc(cleanId).set(
+    {
+      notificationId: cleanId,
+      recipientUid: params.sellerUid,
+      storeId: clampString(params.storeId, 128),
+      storeName: clampString(params.storeName, 100),
+      type: params.type,
+      title: clampString(params.title, 140),
+      message: clampString(params.message, 600),
+      relatedOrderId: clampString(params.relatedOrderId || '', 128),
+      orderNumber: clampString(params.orderNumber || '', 40),
+      actionTarget: 'wallet',
+      isRead: false,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+}
+
+/**
+ * 8A. AUTOMATIC SELLER WALLET CREATION & STATUS SYNC
+ * Creates a unique zero-balance wallet for every APPROVED active seller and
+ * disables withdrawals whenever a store is suspended, deactivated, or rejected.
+ */
+export const onStoreApprovedSyncWallet = onDocumentUpdated(
+  {
+    document: 'stores/{storeId}',
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const before = event.data?.before.data() as Record<string, unknown> | undefined;
+    const after = event.data?.after.data() as Record<string, unknown> | undefined;
+    if (!before || !after) return;
+
+    const storeId = event.params.storeId;
+    const ownerUid = clampString(after.ownerUid, 128);
+    if (!ownerUid) return;
+
+    const prevStatus = clampString(before.approvalStatus, 30);
+    const nextStatus = clampString(after.approvalStatus, 30);
+    const prevActive = before.isActive === true;
+    const nextActive = after.isActive === true;
+    const storeName = clampString(after.name, 100) || 'Partner Store';
+    const sellerName = clampString(after.ownerName, 100) || 'Partner Seller';
+    const sellerEmail = clampString(after.ownerEmail, 160);
+
+    const walletRef = db.collection('sellerWallets').doc(ownerUid);
+
+    if (nextStatus === 'APPROVED' && nextActive) {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(walletRef);
+        if (!snap.exists) {
+          tx.set(walletRef, {
+            sellerUid: ownerUid,
+            storeId,
+            storeName,
+            sellerName,
+            sellerEmail,
+            availableBalance: 0,
+            topUpBalance: 0,
+            pendingBalance: 0,
+            totalEarnings: 0,
+            totalWithdrawals: 0,
+            totalCommissionPaid: 0,
+            totalTopUps: 0,
+            totalPromoSpent: 0,
+            walletStatus: 'active',
+            suspensionReason: '',
+            lastTransactionId: '',
+            createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        } else if (prevStatus !== 'APPROVED' || !prevActive) {
+          tx.update(walletRef, {
+            storeId,
+            storeName,
+            sellerName,
+            sellerEmail,
+            walletStatus: 'active',
+            suspensionReason: '',
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      });
+      return;
+    }
+
+    // Store suspended / inactive / rejected -> disable withdrawals if wallet exists
+    if (prevStatus === 'APPROVED' || prevActive) {
+      const nextWalletStatus = nextStatus === 'SUSPENDED' ? 'suspended' : 'inactive';
+      const reason =
+        clampString(after.rejectionReason, 240) ||
+        `Store status changed to ${nextStatus || 'INACTIVE'}.`;
+      const walletSnap = await walletRef.get();
+      if (walletSnap.exists) {
+        await walletRef.update({
+          walletStatus: nextWalletStatus,
+          suspensionReason: reason,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        await emitSellerWalletNotification({
+          notificationId: `wsusp_${storeId}_${Date.now().toString(36)}`,
+          sellerUid: ownerUid,
+          storeId,
+          storeName,
+          type: 'wallet_suspended',
+          title: 'Seller Wallet Temporarily Suspended',
+          message: `Withdrawals for "${storeName}" are paused because your store status is ${nextStatus}. ${reason}`,
+        });
+      }
+    }
+  }
+);
+
+/**
+ * Resolves a seller's effective commission percentage (0% if disabled, custom rate if configured, else default).
+ */
+async function getEffectiveSellerCommissionRate(
+  sellerUid: string,
+  defaultRatePercent: number
+): Promise<number> {
+  const safeDefault = Math.max(0, Math.min(50, roundMoney(defaultRatePercent)));
+  if (!sellerUid) return safeDefault;
+  try {
+    const snap = await db.collection('sellerCommissionSettings').doc(sellerUid).get();
+    if (!snap.exists) return safeDefault;
+    const data = snap.data() || {};
+    if (data.commissionEnabled === false) return 0;
+    if (data.useDefaultRate === false) {
+      const custom = roundMoney(Number(data.customCommissionRatePercent ?? safeDefault));
+      return Math.max(0, Math.min(50, Number.isFinite(custom) ? custom : safeDefault));
+    }
+    return safeDefault;
+  } catch {
+    return safeDefault;
+  }
+}
+
+/**
+ * Credits seller wallet(s) automatically once a rider confirms COD Collected (or Admin reconciles).
+ * Applies per-seller commission rates strictly to food subtotal (excluding delivery fees & tips),
+ * records immutable `commissionTransactions` entries, and prevents duplicate credits/deductions.
+ */
+export const onRiderCollectionVerifiedCreditWallet = onDocumentWritten(
+  {
+    document: 'rider_cod_collections/{collectionId}',
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const after = event.data?.after.data() as Record<string, unknown> | undefined;
+    if (!after) return;
+
+    const collectionStatus = clampString(after.collectionStatus, 40);
+    const nextReconcile = clampString(after.reconciliationStatus, 40);
+    if (collectionStatus !== 'collected' && nextReconcile !== 'verified') return;
+    if (after.walletSettled === true) return;
+
+    const collectionId = event.params.collectionId;
+    const orderId = clampString(after.orderId, 128) || collectionId;
+    const orderSnap = await db.collection('orders').doc(orderId).get();
+    if (!orderSnap.exists) return;
+
+    const order = orderSnap.data() || {};
+    if (order.status !== 'delivered' || order.paymentStatus !== 'collected') return;
+
+    const orderNumber = getOrderNumber(order, orderId);
+    const deliveryFeeExcluded = Math.max(
+      0,
+      roundMoney(Number(order.deliveryFee ?? after.deliveryFee ?? 0))
+    );
+    const authorizedSource =
+      nextReconcile === 'verified' ? 'rider_remittance_reconciliation' : 'rider_cod_collection';
+    const actorUid =
+      clampString(after.verifiedByAdminUid, 128) ||
+      clampString(after.riderAuthUid, 128) ||
+      'system_cod_settlement';
+    const settings = await getPlatformWalletSettings();
+
+    // Build per-seller gross food subtotals ONLY (strictly excludes delivery fees & non-seller charges)
+    const sellerGrossMap = new Map<
+      string,
+      { sellerUid: string; storeId: string; storeName: string; grossSubtotal: number }
+    >();
+
+    const items = Array.isArray(order.items) ? (order.items as Record<string, unknown>[]) : [];
+    let mappedItemsTotal = 0;
+
+    for (const item of items) {
+      const itemStoreId = clampString(item.storeId || order.storeId, 128);
+      const itemOwnerUid = clampString(item.ownerUid || item.storeOwnerUid || order.storeOwnerUid, 128);
+      const itemStoreName = clampString(item.storeName || order.storeName, 100) || 'Partner Store';
+      if (!itemStoreId || itemStoreId === 'buhkari_house' || !itemOwnerUid) continue;
+      const rawLine = Number(
+        item.lineTotal ?? Number(item.unitPrice || 0) * Number(item.quantity || 1)
+      );
+      if (!Number.isFinite(rawLine) || rawLine <= 0) continue;
+      const lineTotal = roundMoney(rawLine);
+      mappedItemsTotal = roundMoney(mappedItemsTotal + lineTotal);
+      const existingEntry = sellerGrossMap.get(itemOwnerUid);
+      if (existingEntry) {
+        existingEntry.grossSubtotal = roundMoney(existingEntry.grossSubtotal + lineTotal);
+      } else {
+        sellerGrossMap.set(itemOwnerUid, {
+          sellerUid: itemOwnerUid,
+          storeId: itemStoreId,
+          storeName: itemStoreName,
+          grossSubtotal: lineTotal,
+        });
+      }
+    }
+
+    // Fallback to order-level vendor fields if items lacked per-item store metadata
+    if (sellerGrossMap.size === 0) {
+      const storeId = clampString(order.storeId || after.storeId, 128);
+      const sellerUid = clampString(order.storeOwnerUid || after.sellerUid, 128);
+      const storeName = clampString(order.storeName || after.storeName, 100) || 'Partner Store';
+      const rawFallback = Number(
+        order.subtotal ||
+          after.foodSubtotal ||
+          Math.max(0, Number(after.collectedAmount || 0) - Number(after.deliveryFee || 0))
+      );
+      const fallbackFoodSubtotal = Number.isFinite(rawFallback) ? roundMoney(rawFallback) : 0;
+      if (storeId && storeId !== 'buhkari_house' && sellerUid && fallbackFoodSubtotal > 0) {
+        sellerGrossMap.set(sellerUid, {
+          sellerUid,
+          storeId,
+          storeName,
+          grossSubtotal: fallbackFoodSubtotal,
+        });
+      }
+    }
+
+    if (sellerGrossMap.size === 0) {
+      // Flagship BUHKARI HOUSE order — no partner seller wallet to credit
+      await db.collection('rider_cod_collections').doc(collectionId).update({
+        walletSettled: true,
+        walletSettledAtMs: Date.now(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return;
+    }
+
+    const allocations: Array<{
+      sellerUid: string;
+      storeId: string;
+      storeName: string;
+      grossSubtotal: number;
+      commissionRatePercent: number;
+      commissionAmount: number;
+      netEarnings: number;
+    }> = [];
+    let totalCommission = 0;
+    let totalNet = 0;
+    const nowMs = Date.now();
+
+    for (const entry of sellerGrossMap.values()) {
+      if (!Number.isFinite(entry.grossSubtotal) || entry.grossSubtotal <= 0) continue;
+
+      const effectiveRate = await getEffectiveSellerCommissionRate(
+        entry.sellerUid,
+        settings.commissionRatePercent
+      );
+      const commissionAmount = roundMoney((entry.grossSubtotal * effectiveRate) / 100);
+      const netEarnings = roundMoney(Math.max(0, entry.grossSubtotal - commissionAmount));
+      const earnTxId = makeSafeId('earn', `${orderId}_${entry.sellerUid}`);
+      const commTxId = makeSafeId('comm', `${orderId}_${entry.sellerUid}`);
+
+      const walletRef = db.collection('sellerWallets').doc(entry.sellerUid);
+      const earnTxRef = db.collection('walletTransactions').doc(earnTxId);
+      const commTxRef = db.collection('walletTransactions').doc(commTxId);
+      const commLedgerRef = db.collection('commissionTransactions').doc(commTxId);
+      const storeRef = db.collection('stores').doc(entry.storeId);
+
+      let creditedNow = false;
+      await db.runTransaction(async (tx) => {
+        const existingEarn = await tx.get(earnTxRef);
+        if (existingEarn.exists) return; // Strict idempotency guard: never deduct/credit twice
+
+        const [walletSnap, storeSnap] = await Promise.all([tx.get(walletRef), tx.get(storeRef)]);
+        const storeData = (storeSnap.data() || {}) as Record<string, unknown>;
+        const prevBalance = walletSnap.exists ? roundMoney(Number(walletSnap.data()?.availableBalance || 0)) : 0;
+        const prevPending = walletSnap.exists ? roundMoney(Number(walletSnap.data()?.pendingBalance || 0)) : 0;
+        const prevTotalEarnings = walletSnap.exists ? roundMoney(Number(walletSnap.data()?.totalEarnings || 0)) : 0;
+        const prevTotalWithdrawals = walletSnap.exists ? roundMoney(Number(walletSnap.data()?.totalWithdrawals || 0)) : 0;
+        const prevCommissionPaid = walletSnap.exists ? roundMoney(Number(walletSnap.data()?.totalCommissionPaid || 0)) : 0;
+        const newBalance = roundMoney(prevBalance + netEarnings);
+        const resolvedStoreName = clampString(storeData.name || entry.storeName, 100) || entry.storeName;
+        const resolvedSellerName =
+          clampString(storeData.ownerName || walletSnap.data()?.sellerName, 100) || 'Partner Seller';
+
+        if (!walletSnap.exists) {
+          tx.set(walletRef, {
+            sellerUid: entry.sellerUid,
+            storeId: entry.storeId,
+            storeName: resolvedStoreName,
+            sellerName: resolvedSellerName,
+            sellerEmail: clampString(storeData.ownerEmail, 160),
+            availableBalance: newBalance,
+            pendingBalance: 0,
+            totalEarnings: netEarnings,
+            totalWithdrawals: 0,
+            totalCommissionPaid: commissionAmount,
+            walletStatus: storeData.approvalStatus === 'APPROVED' && storeData.isActive === true ? 'active' : 'inactive',
+            suspensionReason: '',
+            lastTransactionId: earnTxId,
+            createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        } else {
+          tx.update(walletRef, {
+            availableBalance: newBalance,
+            pendingBalance: prevPending,
+            totalEarnings: roundMoney(prevTotalEarnings + netEarnings),
+            totalWithdrawals: prevTotalWithdrawals,
+            totalCommissionPaid: roundMoney(prevCommissionPaid + commissionAmount),
+            lastTransactionId: earnTxId,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        const commNote = effectiveRate > 0 ? `${effectiveRate}% commission deducted` : '0% commission';
+        tx.set(earnTxRef, {
+          transactionId: earnTxId,
+          sellerUid: entry.sellerUid,
+          storeId: entry.storeId,
+          storeName: resolvedStoreName,
+          orderId,
+          orderNumber,
+          withdrawalRequestId: '',
+          type: 'order_earnings',
+          amount: netEarnings,
+          grossAmount: entry.grossSubtotal,
+          commissionDeduction: commissionAmount,
+          previousBalance: prevBalance,
+          newBalance,
+          status: 'completed',
+          authorizedSource,
+          authorizedByUid: actorUid,
+          description:
+            authorizedSource === 'rider_cod_collection'
+              ? `COD payment collected by rider for Order #${orderNumber} (${commNote}).`
+              : `Verified remittance earnings for Order #${orderNumber} (${commNote}).`,
+          payoutReference: '',
+          createdAt: FieldValue.serverTimestamp(),
+          createdAtMs: nowMs,
+        });
+
+        if (commissionAmount > 0) {
+          tx.set(commTxRef, {
+            transactionId: commTxId,
+            sellerUid: entry.sellerUid,
+            storeId: entry.storeId,
+            storeName: resolvedStoreName,
+            orderId,
+            orderNumber,
+            withdrawalRequestId: '',
+            type: 'commission_deduction',
+            amount: -commissionAmount,
+            grossAmount: entry.grossSubtotal,
+            commissionDeduction: commissionAmount,
+            previousBalance: roundMoney(prevBalance + entry.grossSubtotal),
+            newBalance,
+            status: 'completed',
+            authorizedSource,
+            authorizedByUid: actorUid,
+            description: `BUHKARI HOUSE ${effectiveRate}% platform commission on Order #${orderNumber}.`,
+            payoutReference: '',
+            createdAt: FieldValue.serverTimestamp(),
+            createdAtMs: nowMs,
+          });
+
+          tx.set(commLedgerRef, {
+            commissionId: commTxId,
+            orderId,
+            orderNumber,
+            sellerUid: entry.sellerUid,
+            storeId: entry.storeId,
+            storeName: resolvedStoreName,
+            sellerName: resolvedSellerName,
+            entryType: 'deduction',
+            grossFoodSubtotal: entry.grossSubtotal,
+            deliveryFeeExcluded,
+            commissionRatePercent: effectiveRate,
+            commissionAmount,
+            sellerNetEarnings: netEarnings,
+            status: 'paid',
+            walletTransactionId: commTxId,
+            authorizedSource,
+            authorizedByUid: actorUid,
+            reason: `Automatic ${effectiveRate}% platform commission on food subtotal for Order #${orderNumber} (delivery fee excluded).`,
+            createdAt: FieldValue.serverTimestamp(),
+            createdAtMs: nowMs,
+          });
+        }
+        creditedNow = true;
+      });
+
+      if (creditedNow) {
+        await emitSellerWalletNotification({
+          notificationId: `earn_${orderId}_${entry.sellerUid}`,
+          sellerUid: entry.sellerUid,
+          storeId: entry.storeId,
+          storeName: entry.storeName,
+          type: 'wallet_earnings',
+          title: `COD Credited: ₱${formatPhpAmount(netEarnings)}`,
+          message:
+            commissionAmount > 0
+              ? `COD payment confirmed for Order #${orderNumber}. Net earnings ₱${formatPhpAmount(netEarnings)} (after ₱${formatPhpAmount(commissionAmount)} commission at ${effectiveRate}%) moved from Pending COD to your Available Balance.`
+              : `COD payment confirmed for Order #${orderNumber}. Net earnings ₱${formatPhpAmount(netEarnings)} (0% commission) moved from Pending COD to your Available Balance.`,
+          relatedOrderId: orderId,
+          orderNumber,
+        });
+      }
+
+      totalCommission = roundMoney(totalCommission + commissionAmount);
+      totalNet = roundMoney(totalNet + netEarnings);
+      allocations.push({
+        sellerUid: entry.sellerUid,
+        storeId: entry.storeId,
+        storeName: entry.storeName,
+        grossSubtotal: entry.grossSubtotal,
+        commissionRatePercent: effectiveRate,
+        commissionAmount,
+        netEarnings,
+      });
+    }
+
+    await db.collection('rider_cod_collections').doc(collectionId).update({
+      walletSettled: true,
+      walletSettledAtMs: nowMs,
+      commissionRatePercent:
+        allocations.length === 1 ? allocations[0].commissionRatePercent : settings.commissionRatePercent,
+      commissionAmount: totalCommission,
+      netSellerAmount: totalNet,
+      sellerAllocations: allocations.slice(0, 10),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  }
+);
+
+/**
+ * 8C. CALLABLE: SELLER SUBMIT WITHDRAWAL REQUEST
+ */
+export const submitSellerWithdrawal = onCall(async (request) => {
+  if (!request.auth?.uid) {
+    throw new HttpsError('unauthenticated', 'Please sign in to submit a withdrawal request.');
+  }
+  const sellerUid = request.auth.uid;
+  const payload = (request.data || {}) as Record<string, unknown>;
+  const requestedAmount = roundMoney(Number(payload.requestedAmount || 0));
+  const method = payload.withdrawalMethod === 'bank_transfer' ? 'bank_transfer' : 'gcash';
+
+  if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+    throw new HttpsError('invalid-argument', 'Withdrawal amount must be greater than ₱0.');
+  }
+
+  const settings = await getPlatformWalletSettings();
+  if (requestedAmount < settings.minWithdrawalAmount) {
+    throw new HttpsError(
+      'failed-precondition',
+      `Minimum withdrawal amount is ₱${formatPhpAmount(settings.minWithdrawalAmount)}.`
+    );
+  }
+  if (requestedAmount > settings.maxWithdrawalAmount) {
+    throw new HttpsError(
+      'failed-precondition',
+      `Maximum withdrawal amount per request is ₱${formatPhpAmount(settings.maxWithdrawalAmount)}.`
+    );
+  }
+
+  const [walletSnap, payoutSnap] = await Promise.all([
+    db.collection('sellerWallets').doc(sellerUid).get(),
+    db.collection('sellerPayoutAccounts').doc(sellerUid).get(),
+  ]);
+
+  if (!walletSnap.exists) {
+    throw new HttpsError('failed-precondition', 'Active seller wallet not found.');
+  }
+  const wallet = walletSnap.data() || {};
+  if (wallet.walletStatus !== 'active') {
+    throw new HttpsError(
+      'permission-denied',
+      'Your seller wallet is currently suspended or inactive. Contact Admin for assistance.'
+    );
+  }
+
+  const storeId = clampString(wallet.storeId, 128);
+  const storeSnap = await db.collection('stores').doc(storeId).get();
+  if (
+    !storeSnap.exists ||
+    storeSnap.data()?.approvalStatus !== 'APPROVED' ||
+    storeSnap.data()?.isActive !== true
+  ) {
+    throw new HttpsError(
+      'permission-denied',
+      'Only approved and active stores can submit withdrawal requests.'
+    );
+  }
+
+  const availableBalance = roundMoney(Number(wallet.availableBalance || 0));
+  if (requestedAmount > availableBalance) {
+    throw new HttpsError('failed-precondition', 'Requested amount exceeds available wallet balance.');
+  }
+
+  if (!payoutSnap.exists) {
+    throw new HttpsError(
+      'failed-precondition',
+      'Please save your GCash or Bank payout account details before withdrawing.'
+    );
+  }
+  const payout = payoutSnap.data() || {};
+  const kycStatus = clampString(payout.kycStatus, 30) || 'not_submitted';
+  if (settings.requireKycForWithdrawal && kycStatus !== 'verified') {
+    throw new HttpsError(
+      'failed-precondition',
+      'KYC verification must be approved by Admin before requesting a withdrawal.'
+    );
+  }
+
+  const accountNumber =
+    method === 'gcash'
+      ? clampString(payout.gcashNumber, 40)
+      : clampString(payout.bankAccountNumber, 40);
+  const accountHolderName =
+    method === 'gcash'
+      ? clampString(payout.gcashAccountName, 100)
+      : clampString(payout.bankAccountName, 100);
+  const bankName = method === 'gcash' ? 'GCash' : clampString(payout.bankName, 80);
+
+  if (accountNumber.length < 4 || accountHolderName.length < 2) {
+    throw new HttpsError(
+      'failed-precondition',
+      `Incomplete ${method === 'gcash' ? 'GCash' : 'Bank'} payout details.`
+    );
+  }
+
+  const requestId = makeSafeId('wdr', `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+  const nowMs = Date.now();
+
+  await db.collection('withdrawalRequests').doc(requestId).set({
+    requestId,
+    sellerUid,
+    sellerName: clampString(wallet.sellerName, 100) || 'Partner Seller',
+    sellerEmail: clampString(wallet.sellerEmail, 160),
+    storeId,
+    storeName: clampString(wallet.storeName, 100) || 'Partner Store',
+    requestedAmount,
+    withdrawalMethod: method,
+    accountNumber,
+    accountHolderName,
+    bankName,
+    kycStatusSnapshot: kycStatus,
+    status: 'pending',
+    payoutReference: '',
+    rejectionReason: '',
+    adminNote: '',
+    processedByAdminUid: '',
+    paidByAdminUid: '',
+    requestedAtMs: nowMs,
+    createdAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+
+  await emitSellerWalletNotification({
+    notificationId: `sub_${requestId}`,
+    sellerUid,
+    storeId,
+    storeName: clampString(wallet.storeName, 100) || 'Partner Store',
+    type: 'withdrawal_submitted',
+    title: `Withdrawal Submitted: ₱${formatPhpAmount(requestedAmount)}`,
+    message: `Your withdrawal request (${requestId}) for ₱${formatPhpAmount(requestedAmount)} via ${bankName} (${accountNumber}) is pending Admin review.`,
+  });
+
+  return { ok: true, requestId };
+});
+
+/**
+ * 8D. CALLABLE: ADMIN APPROVE / MARK PAID / REJECT WITHDRAWAL (ATOMIC)
+ */
+export const adminProcessWithdrawal = onCall(async (request) => {
+  const adminUid = await assertVerifiedAdminCallable(
+    request.auth as { uid: string; token?: Record<string, unknown> } | undefined
+  );
+  const data = (request.data || {}) as Record<string, unknown>;
+  const requestId = clampString(data.requestId, 128);
+  const action = clampString(data.action, 20);
+  const payoutReference = clampString(data.payoutReference, 120);
+  const rejectionReason = clampString(data.rejectionReason, 300);
+  const adminNote = clampString(data.adminNote, 300);
+
+  if (!requestId) {
+    throw new HttpsError('invalid-argument', 'Withdrawal requestId is required.');
+  }
+  if (!['approve', 'mark_paid', 'reject'].includes(action)) {
+    throw new HttpsError('invalid-argument', 'Invalid withdrawal action.');
+  }
+  if (action === 'mark_paid' && payoutReference.length < 3) {
+    throw new HttpsError('invalid-argument', 'Payout reference number is required to mark Paid.');
+  }
+  if (action === 'reject' && rejectionReason.length < 4) {
+    throw new HttpsError('invalid-argument', 'A clear rejection reason is required.');
+  }
+
+  const reqRef = db.collection('withdrawalRequests').doc(requestId);
+  const nowMs = Date.now();
+  let notifPayload: Parameters<typeof emitSellerWalletNotification>[0] | null = null;
+
+  await db.runTransaction(async (tx) => {
+    const reqSnap = await tx.get(reqRef);
+    if (!reqSnap.exists) {
+      throw new HttpsError('not-found', 'Withdrawal request not found.');
+    }
+    const req = reqSnap.data() || {};
+    const status = clampString(req.status, 20);
+    const sellerUid = clampString(req.sellerUid, 128);
+    const storeId = clampString(req.storeId, 128);
+    const storeName = clampString(req.storeName, 100);
+    const amount = roundMoney(Number(req.requestedAmount || 0));
+
+    const walletRef = db.collection('sellerWallets').doc(sellerUid);
+    const walletSnap = await tx.get(walletRef);
+    if (!walletSnap.exists) {
+      throw new HttpsError('failed-precondition', 'Seller wallet does not exist.');
+    }
+    const wallet = walletSnap.data() || {};
+    const prevAvailable = roundMoney(Number(wallet.availableBalance || 0));
+    const prevPending = roundMoney(Number(wallet.pendingBalance || 0));
+    const prevTotalWithdrawals = roundMoney(Number(wallet.totalWithdrawals || 0));
+
+    if (action === 'approve') {
+      if (status !== 'pending') {
+        throw new HttpsError('failed-precondition', 'Only pending withdrawals can be approved.');
+      }
+      if (prevAvailable < amount) {
+        throw new HttpsError(
+          'failed-precondition',
+          'Insufficient available wallet balance to reserve this withdrawal.'
+        );
+      }
+      const nextAvailable = roundMoney(prevAvailable - amount);
+      const nextPending = roundMoney(prevPending + amount);
+      const txId = makeSafeId('wres', requestId);
+      const logId = makeSafeId('log_wapp', requestId);
+
+      tx.update(walletRef, {
+        availableBalance: nextAvailable,
+        pendingBalance: nextPending,
+        lastTransactionId: txId,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      tx.update(reqRef, {
+        status: 'processing',
+        adminNote,
+        processedByAdminUid: adminUid,
+        approvedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      tx.set(db.collection('walletTransactions').doc(txId), {
+        transactionId: txId,
+        sellerUid,
+        storeId,
+        storeName,
+        orderId: '',
+        orderNumber: '',
+        withdrawalRequestId: requestId,
+        type: 'withdrawal_reservation',
+        amount: -amount,
+        grossAmount: amount,
+        commissionDeduction: 0,
+        previousBalance: prevAvailable,
+        newBalance: nextAvailable,
+        status: 'reserved',
+        authorizedSource: 'admin_withdrawal_approval',
+        authorizedByUid: adminUid,
+        description: `Funds reserved for approved withdrawal ${requestId} (awaiting payout release).`,
+        payoutReference: '',
+        createdAt: FieldValue.serverTimestamp(),
+        createdAtMs: nowMs,
+      });
+      tx.set(db.collection('walletAuditLogs').doc(logId), {
+        logId,
+        action: 'withdrawal_approved',
+        adminUid,
+        sellerUid,
+        storeId,
+        relatedId: requestId,
+        amount,
+        previousBalance: prevAvailable,
+        newBalance: nextAvailable,
+        reason: adminNote || 'Withdrawal approved and reserved for payout processing.',
+        createdAt: FieldValue.serverTimestamp(),
+        createdAtMs: nowMs,
+      });
+      notifPayload = {
+        notificationId: `wapp_${requestId}`,
+        sellerUid,
+        storeId,
+        storeName,
+        type: 'withdrawal_approved',
+        title: `Withdrawal Approved: ₱${formatPhpAmount(amount)}`,
+        message: `Admin approved your withdrawal request (${requestId}). ₱${formatPhpAmount(amount)} is now reserved and processing for payout.`,
+      };
+    } else if (action === 'mark_paid') {
+      if (status !== 'processing') {
+        throw new HttpsError(
+          'failed-precondition',
+          'Withdrawals must be Approved (Processing) before marking Paid.'
+        );
+      }
+      if (prevPending < amount) {
+        throw new HttpsError('failed-precondition', 'Reserved pending balance is insufficient.');
+      }
+      const nextPending = roundMoney(prevPending - amount);
+      const nextTotalWithdrawals = roundMoney(prevTotalWithdrawals + amount);
+      const txId = makeSafeId('wpay', requestId);
+      const logId = makeSafeId('log_wpay', requestId);
+
+      tx.update(walletRef, {
+        pendingBalance: nextPending,
+        totalWithdrawals: nextTotalWithdrawals,
+        lastTransactionId: txId,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      tx.update(reqRef, {
+        status: 'paid',
+        payoutReference,
+        adminNote: adminNote || clampString(req.adminNote, 300),
+        paidByAdminUid: adminUid,
+        paidAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      tx.set(db.collection('walletTransactions').doc(txId), {
+        transactionId: txId,
+        sellerUid,
+        storeId,
+        storeName,
+        orderId: '',
+        orderNumber: '',
+        withdrawalRequestId: requestId,
+        type: 'withdrawal_payment',
+        amount: -amount,
+        grossAmount: amount,
+        commissionDeduction: 0,
+        previousBalance: prevAvailable,
+        newBalance: prevAvailable,
+        status: 'completed',
+        authorizedSource: 'admin_withdrawal_payment',
+        authorizedByUid: adminUid,
+        description: `Withdrawal ${requestId} paid out. Ref: ${payoutReference}.`,
+        payoutReference,
+        createdAt: FieldValue.serverTimestamp(),
+        createdAtMs: nowMs,
+      });
+      tx.set(db.collection('walletAuditLogs').doc(logId), {
+        logId,
+        action: 'withdrawal_paid',
+        adminUid,
+        sellerUid,
+        storeId,
+        relatedId: requestId,
+        amount,
+        previousBalance: prevPending,
+        newBalance: nextPending,
+        reason: `Paid with payout reference ${payoutReference}.`,
+        createdAt: FieldValue.serverTimestamp(),
+        createdAtMs: nowMs,
+      });
+      notifPayload = {
+        notificationId: `wpay_${requestId}`,
+        sellerUid,
+        storeId,
+        storeName,
+        type: 'withdrawal_paid',
+        title: `Withdrawal Paid: ₱${formatPhpAmount(amount)}`,
+        message: `Your withdrawal (${requestId}) of ₱${formatPhpAmount(amount)} has been sent! Payout Reference: ${payoutReference}.`,
+      };
+    } else if (action === 'reject') {
+      if (status !== 'pending' && status !== 'processing') {
+        throw new HttpsError('failed-precondition', 'Only pending or processing withdrawals can be rejected.');
+      }
+      const wasReserved = status === 'processing';
+      const nextAvailable = wasReserved ? roundMoney(prevAvailable + amount) : prevAvailable;
+      const nextPending = wasReserved ? roundMoney(Math.max(0, prevPending - amount)) : prevPending;
+      const txId = makeSafeId('wref', requestId);
+      const logId = makeSafeId('log_wrej', requestId);
+
+      if (wasReserved) {
+        tx.update(walletRef, {
+          availableBalance: nextAvailable,
+          pendingBalance: nextPending,
+          lastTransactionId: txId,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        tx.set(db.collection('walletTransactions').doc(txId), {
+          transactionId: txId,
+          sellerUid,
+          storeId,
+          storeName,
+          orderId: '',
+          orderNumber: '',
+          withdrawalRequestId: requestId,
+          type: 'withdrawal_refund',
+          amount,
+          grossAmount: amount,
+          commissionDeduction: 0,
+          previousBalance: prevAvailable,
+          newBalance: nextAvailable,
+          status: 'refunded',
+          authorizedSource: 'admin_withdrawal_rejection',
+          authorizedByUid: adminUid,
+          description: `Reserved funds refunded for rejected withdrawal ${requestId}: ${rejectionReason}`,
+          payoutReference: '',
+          createdAt: FieldValue.serverTimestamp(),
+          createdAtMs: nowMs,
+        });
+      }
+
+      tx.update(reqRef, {
+        status: 'rejected',
+        rejectionReason,
+        processedByAdminUid: adminUid,
+        rejectedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      tx.set(db.collection('walletAuditLogs').doc(logId), {
+        logId,
+        action: 'withdrawal_rejected',
+        adminUid,
+        sellerUid,
+        storeId,
+        relatedId: requestId,
+        amount,
+        previousBalance: prevAvailable,
+        newBalance: nextAvailable,
+        reason: rejectionReason,
+        createdAt: FieldValue.serverTimestamp(),
+        createdAtMs: nowMs,
+      });
+      notifPayload = {
+        notificationId: `wrej_${requestId}`,
+        sellerUid,
+        storeId,
+        storeName,
+        type: 'withdrawal_rejected',
+        title: `Withdrawal Rejected: ₱${formatPhpAmount(amount)}`,
+        message: `Your withdrawal request (${requestId}) was rejected. Reason: ${rejectionReason}${wasReserved ? ' Reserved funds have been returned to your available balance.' : ''}`,
+      };
+    }
+  });
+
+  if (notifPayload) {
+    await emitSellerWalletNotification(notifPayload);
+  }
+  return { ok: true, requestId, action };
+});
+
+/**
+ * 8E. CALLABLE: ADMIN MANUAL WALLET ADJUSTMENT (LOGGED & NON-NEGATIVE)
+ */
+export const adminAdjustSellerWallet = onCall(async (request) => {
+  const adminUid = await assertVerifiedAdminCallable(
+    request.auth as { uid: string; token?: Record<string, unknown> } | undefined
+  );
+  const data = (request.data || {}) as Record<string, unknown>;
+  const sellerUid = clampString(data.sellerUid, 128);
+  const amount = roundMoney(Number(data.amount || 0));
+  const reason = clampString(data.reason, 300);
+
+  if (!sellerUid) throw new HttpsError('invalid-argument', 'sellerUid is required.');
+  if (!Number.isFinite(amount) || amount === 0) {
+    throw new HttpsError('invalid-argument', 'Adjustment amount must be non-zero.');
+  }
+  if (reason.length < 4) {
+    throw new HttpsError('invalid-argument', 'Please provide a clear audit reason (min 4 chars).');
+  }
+
+  const walletRef = db.collection('sellerWallets').doc(sellerUid);
+  const nowMs = Date.now();
+  const txId = makeSafeId('adj', `${sellerUid}_${nowMs.toString(36)}`);
+  const logId = makeSafeId('log_adj', `${sellerUid}_${nowMs.toString(36)}`);
+
+  let storeId = '';
+  let storeName = '';
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(walletRef);
+    if (!snap.exists) {
+      throw new HttpsError('not-found', 'Seller wallet not found.');
+    }
+    const wallet = snap.data() || {};
+    const prevAvailable = roundMoney(Number(wallet.availableBalance || 0));
+    const nextAvailable = roundMoney(prevAvailable + amount);
+    if (nextAvailable < 0) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Adjustment rejected: wallet available balance cannot become negative.'
+      );
+    }
+    storeId = clampString(wallet.storeId, 128);
+    storeName = clampString(wallet.storeName, 100);
+    const prevTotalEarnings = roundMoney(Number(wallet.totalEarnings || 0));
+
+    tx.update(walletRef, {
+      availableBalance: nextAvailable,
+      totalEarnings: amount > 0 ? roundMoney(prevTotalEarnings + amount) : prevTotalEarnings,
+      lastTransactionId: txId,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    tx.set(db.collection('walletTransactions').doc(txId), {
+      transactionId: txId,
+      sellerUid,
+      storeId,
+      storeName,
+      orderId: '',
+      orderNumber: '',
+      withdrawalRequestId: '',
+      type: 'admin_adjustment',
+      amount,
+      grossAmount: Math.abs(amount),
+      commissionDeduction: 0,
+      previousBalance: prevAvailable,
+      newBalance: nextAvailable,
+      status: 'completed',
+      authorizedSource: 'admin_manual_adjustment',
+      authorizedByUid: adminUid,
+      description: `Admin adjustment (${amount > 0 ? 'Credit' : 'Debit'}): ${reason}`,
+      payoutReference: '',
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+    tx.set(db.collection('walletAuditLogs').doc(logId), {
+      logId,
+      action: 'manual_adjustment',
+      adminUid,
+      sellerUid,
+      storeId,
+      relatedId: txId,
+      amount,
+      previousBalance: prevAvailable,
+      newBalance: nextAvailable,
+      reason,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+  });
+
+  if (amount > 0) {
+    await emitSellerWalletNotification({
+      notificationId: `adj_${txId}`,
+      sellerUid,
+      storeId,
+      storeName,
+      type: 'wallet_earnings',
+      title: `Wallet Credited: ₱${formatPhpAmount(amount)}`,
+      message: `BUHKARI HOUSE Admin applied a wallet credit of ₱${formatPhpAmount(amount)}. Note: ${reason}`,
+    });
+  }
+
+  return { ok: true, transactionId: txId };
+});
+
+/**
+ * 8F. TRIGGER: AUTOMATIC IDEMPOTENT COMMISSION REVERSAL ON ORDER CANCELLATION / REFUND
+ */
+export const onOrderCancelledReverseCommission = onDocumentUpdated(
+  {
+    document: 'orders/{orderId}',
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const before = event.data?.before.data() as Record<string, unknown> | undefined;
+    const after = event.data?.after.data() as Record<string, unknown> | undefined;
+    if (!after) return;
+
+    const prevStatus = clampString(before?.status, 40);
+    const nextStatus = clampString(after.status, 40);
+    if (nextStatus !== 'cancelled' || prevStatus === 'cancelled') return;
+
+    const orderId = event.params.orderId;
+    const orderNumber = getOrderNumber(after, orderId);
+    const deliveryFeeExcluded = Math.max(0, roundMoney(Number(after.deliveryFee || 0)));
+    const cancelReason =
+      clampString(after.cancelReason, 240) ||
+      `Automatic commission reversal for cancelled Order #${orderNumber}.`;
+
+    const sellerSet = new Map<string, { storeId: string; storeName: string }>();
+    const items = Array.isArray(after.items) ? (after.items as Record<string, unknown>[]) : [];
+    for (const item of items) {
+      const storeId = clampString(item.storeId || after.storeId, 128);
+      const sellerUid = clampString(item.ownerUid || item.storeOwnerUid || after.storeOwnerUid, 128);
+      const storeName = clampString(item.storeName || after.storeName, 100) || 'Partner Store';
+      if (storeId && storeId !== 'buhkari_house' && sellerUid) {
+        sellerSet.set(sellerUid, { storeId, storeName });
+      }
+    }
+    if (sellerSet.size === 0) {
+      const storeId = clampString(after.storeId, 128);
+      const sellerUid = clampString(after.storeOwnerUid, 128);
+      const storeName = clampString(after.storeName, 100) || 'Partner Store';
+      if (storeId && storeId !== 'buhkari_house' && sellerUid) {
+        sellerSet.set(sellerUid, { storeId, storeName });
+      }
+    }
+
+    const nowMs = Date.now();
+    for (const [sellerUid, meta] of sellerSet.entries()) {
+      const commId = makeSafeId('comm', `${orderId}_${sellerUid}`);
+      const revId = makeSafeId('commrev', `${orderId}_${sellerUid}`);
+      const origCommRef = db.collection('commissionTransactions').doc(commId);
+      const origWalletCommRef = db.collection('walletTransactions').doc(commId);
+      const revCommRef = db.collection('commissionTransactions').doc(revId);
+      const revWalletTxRef = db.collection('walletTransactions').doc(revId);
+      const walletRef = db.collection('sellerWallets').doc(sellerUid);
+
+      let refunded = 0;
+      await db.runTransaction(async (tx) => {
+        const [revCommSnap, revWalletSnap, origCommSnap, origWalletSnap, walletSnap] =
+          await Promise.all([
+            tx.get(revCommRef),
+            tx.get(revWalletTxRef),
+            tx.get(origCommRef),
+            tx.get(origWalletCommRef),
+            tx.get(walletRef),
+          ]);
+
+        if (revCommSnap.exists || revWalletSnap.exists) return; // Strict idempotency
+        if (!walletSnap.exists) return;
+
+        let commAmount = 0;
+        let grossFoodSubtotal = 0;
+        let ratePercent = 0;
+        let sellerNet = 0;
+        let resolvedStoreName = meta.storeName;
+        let resolvedSellerName = clampString(walletSnap.data()?.sellerName, 100) || 'Partner Seller';
+
+        if (origCommSnap.exists) {
+          const d = origCommSnap.data() || {};
+          commAmount = Math.abs(roundMoney(Number(d.commissionAmount || 0)));
+          grossFoodSubtotal = Math.max(0, roundMoney(Number(d.grossFoodSubtotal || 0)));
+          ratePercent = Math.max(0, Math.min(50, roundMoney(Number(d.commissionRatePercent || 0))));
+          sellerNet = Math.max(0, roundMoney(Number(d.sellerNetEarnings || 0)));
+          resolvedStoreName = clampString(d.storeName || meta.storeName, 100) || meta.storeName;
+          resolvedSellerName = clampString(d.sellerName || resolvedSellerName, 100) || resolvedSellerName;
+        } else if (origWalletSnap.exists) {
+          const d = origWalletSnap.data() || {};
+          commAmount = Math.abs(roundMoney(Number(d.commissionDeduction || Math.abs(Number(d.amount || 0)))));
+          grossFoodSubtotal = Math.max(0, roundMoney(Number(d.grossAmount || 0)));
+          ratePercent =
+            grossFoodSubtotal > 0
+              ? Math.max(0, Math.min(50, roundMoney((commAmount / grossFoodSubtotal) * 100)))
+              : 0;
+          sellerNet = roundMoney(Math.max(0, grossFoodSubtotal - commAmount));
+        } else {
+          return; // No commission was ever deducted for this order
+        }
+
+        if (commAmount <= 0) return;
+
+        const wData = walletSnap.data() || {};
+        const prevAvail = roundMoney(Number(wData.availableBalance || 0));
+        const nextAvail = roundMoney(prevAvail + commAmount);
+        const prevCommPaid = roundMoney(Number(wData.totalCommissionPaid || 0));
+        const nextCommPaid = roundMoney(Math.max(0, prevCommPaid - commAmount));
+
+        tx.update(walletRef, {
+          availableBalance: nextAvail,
+          totalCommissionPaid: nextCommPaid,
+          lastTransactionId: revId,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        tx.set(revWalletTxRef, {
+          transactionId: revId,
+          sellerUid,
+          storeId: meta.storeId,
+          storeName: resolvedStoreName,
+          orderId,
+          orderNumber,
+          withdrawalRequestId: '',
+          type: 'commission_refund',
+          amount: commAmount,
+          grossAmount: grossFoodSubtotal,
+          commissionDeduction: 0,
+          previousBalance: prevAvail,
+          newBalance: nextAvail,
+          status: 'reversed',
+          authorizedSource: 'cloud_function',
+          authorizedByUid: 'system_commission_reversal',
+          description: `Commission refunded (₱${formatPhpAmount(commAmount)}) for cancelled Order #${orderNumber}.`,
+          payoutReference: '',
+          createdAt: FieldValue.serverTimestamp(),
+          createdAtMs: nowMs,
+        });
+
+        tx.set(revCommRef, {
+          commissionId: revId,
+          orderId,
+          orderNumber,
+          sellerUid,
+          storeId: meta.storeId,
+          storeName: resolvedStoreName,
+          sellerName: resolvedSellerName,
+          entryType: 'reversal',
+          grossFoodSubtotal,
+          deliveryFeeExcluded,
+          commissionRatePercent: ratePercent,
+          commissionAmount: -commAmount,
+          sellerNetEarnings: sellerNet,
+          status: 'reversed',
+          walletTransactionId: revId,
+          authorizedSource: 'cloud_function',
+          authorizedByUid: 'system_commission_reversal',
+          reason: cancelReason,
+          createdAt: FieldValue.serverTimestamp(),
+          createdAtMs: nowMs,
+        });
+
+        refunded = commAmount;
+      });
+
+      if (refunded > 0) {
+        await emitSellerWalletNotification({
+          notificationId: `crev_${orderId}_${sellerUid}`,
+          sellerUid,
+          storeId: meta.storeId,
+          storeName: meta.storeName,
+          type: 'wallet_earnings',
+          title: `Commission Refunded: ₱${formatPhpAmount(refunded)}`,
+          message: `₱${formatPhpAmount(refunded)} platform commission was refunded to your wallet for cancelled Order #${orderNumber}.`,
+          relatedOrderId: orderId,
+          orderNumber,
+        });
+      }
+    }
+  }
+);
+
+/**
+ * 8G. CALLABLE: ADMIN UPDATE SELLER COMMISSION SETTING (SERVER-VALIDATED)
+ */
+export const adminUpdateSellerCommissionSetting = onCall(async (request) => {
+  const adminUid = await assertVerifiedAdminCallable(
+    request.auth as { uid: string; token?: Record<string, unknown> } | undefined
+  );
+  const data = (request.data || {}) as Record<string, unknown>;
+  const sellerUid = clampString(data.sellerUid, 128);
+  const storeId = clampString(data.storeId, 128);
+  const storeName = clampString(data.storeName, 100) || 'Partner Store';
+  const sellerName = clampString(data.sellerName, 100) || 'Partner Seller';
+  const commissionEnabled = data.commissionEnabled !== false;
+  const useDefaultRate = data.useDefaultRate !== false;
+  const customRate = roundMoney(Number(data.customCommissionRatePercent ?? 0));
+  const notes = clampString(data.notes, 240);
+
+  if (!sellerUid || !storeId) {
+    throw new HttpsError('invalid-argument', 'sellerUid and storeId are required.');
+  }
+  if (!Number.isFinite(customRate) || customRate < 0 || customRate > 50) {
+    throw new HttpsError('invalid-argument', 'Commission percentage must be between 0% and 50%.');
+  }
+
+  const configRef = db.collection('sellerCommissionSettings').doc(sellerUid);
+  const nowMs = Date.now();
+  const logId = makeSafeId('log_scfg', `${sellerUid}_${nowMs.toString(36)}`);
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(configRef);
+    const prevRate = snap.exists
+      ? roundMoney(Number(snap.data()?.customCommissionRatePercent || 0))
+      : 0;
+    if (!snap.exists) {
+      tx.set(configRef, {
+        sellerUid,
+        storeId,
+        storeName,
+        sellerName,
+        commissionEnabled,
+        useDefaultRate,
+        customCommissionRatePercent: customRate,
+        notes,
+        updatedByAdminUid: adminUid,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    } else {
+      tx.update(configRef, {
+        storeId,
+        storeName,
+        sellerName,
+        commissionEnabled,
+        useDefaultRate,
+        customCommissionRatePercent: customRate,
+        notes,
+        updatedByAdminUid: adminUid,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+    tx.set(db.collection('walletAuditLogs').doc(logId), {
+      logId,
+      action: 'commission_settings_updated',
+      adminUid,
+      sellerUid,
+      storeId,
+      relatedId: sellerUid,
+      amount: commissionEnabled && !useDefaultRate ? customRate : 0,
+      previousBalance: prevRate,
+      newBalance: customRate,
+      reason: `Admin updated commission for "${storeName}" (enabled=${commissionEnabled}, useDefault=${useDefaultRate}, custom=${customRate}%).`,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+  });
+
+  return { ok: true, sellerUid };
+});
+
+// ============================================================================
+// 9. FEATURED MENU SUBSCRIPTION, DURATION PLANS & AUTO-NOTIFICATION SYSTEM
+// ============================================================================
+
+type FeaturedPlanKey = '1d' | '3d' | '7d' | '14d' | '15d' | '30d';
+
+interface FeaturedPlanConfig {
+  planKey: FeaturedPlanKey;
+  durationDays: number;
+  label: string;
+  price: number;
+  enabled: boolean;
+}
+
+const FEATURED_PLAN_KEYS: FeaturedPlanKey[] = ['1d', '3d', '7d', '14d', '15d', '30d'];
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MS_24_HOURS = 24 * 60 * 60 * 1000;
+const MS_1_HOUR = 60 * 60 * 1000;
+
+const DEFAULT_FEATURED_PLANS: Record<FeaturedPlanKey, FeaturedPlanConfig> = {
+  '1d': { planKey: '1d', durationDays: 1, label: '1 Day', price: 20, enabled: true },
+  '3d': { planKey: '3d', durationDays: 3, label: '3 Days', price: 50, enabled: true },
+  '7d': { planKey: '7d', durationDays: 7, label: '7 Days', price: 100, enabled: true },
+  '14d': { planKey: '14d', durationDays: 14, label: '14 Days', price: 180, enabled: true },
+  '15d': { planKey: '15d', durationDays: 15, label: '15 Days', price: 190, enabled: true },
+  '30d': { planKey: '30d', durationDays: 30, label: '30 Days (1 Month)', price: 350, enabled: true },
+};
+
+const DEFAULT_FEATURED_PAID_SLOT_PRICE = 50;
+const DEFAULT_MAX_PAID_FEATURED_PER_SELLER = 5;
+
+function isFeaturedPlanKey(val: unknown): val is FeaturedPlanKey {
+  return typeof val === 'string' && (FEATURED_PLAN_KEYS as string[]).includes(val);
+}
+
+function normalizeServerFeaturedSettings(raw?: Record<string, unknown> | null): {
+  paidSlotsEnabled: boolean;
+  paidSlotPrice: number;
+  maxPaidFeaturedPerSeller: number;
+  maxFeaturedPerSeller: number;
+  plans: Record<FeaturedPlanKey, FeaturedPlanConfig>;
+} {
+  const data = raw || {};
+  const rawPlans = (data.plans && typeof data.plans === 'object'
+    ? data.plans
+    : {}) as Record<string, Record<string, unknown>>;
+
+  const plans = {} as Record<FeaturedPlanKey, FeaturedPlanConfig>;
+  for (const key of FEATURED_PLAN_KEYS) {
+    const def = DEFAULT_FEATURED_PLANS[key];
+    const incoming = rawPlans[key] || {};
+    const priceNum = roundMoney(Number(incoming.price));
+    plans[key] = {
+      planKey: key,
+      durationDays: def.durationDays,
+      label: def.label,
+      price: Number.isFinite(priceNum) && priceNum > 0 && priceNum <= 100000 ? priceNum : def.price,
+      enabled: incoming.enabled !== false,
+    };
+  }
+
+  const maxPaidRaw = Math.floor(Number(data.maxPaidFeaturedPerSeller));
+  const maxFeaturedRaw = Math.floor(Number(data.maxFeaturedPerSeller));
+  const maxPaidFeaturedPerSeller =
+    Number.isFinite(maxPaidRaw) && maxPaidRaw >= 0 && maxPaidRaw <= 50
+      ? maxPaidRaw
+      : Number.isFinite(maxFeaturedRaw) && maxFeaturedRaw >= 1
+      ? Math.max(0, Math.min(50, maxFeaturedRaw - 1))
+      : DEFAULT_MAX_PAID_FEATURED_PER_SELLER;
+
+  const enabledPrices = FEATURED_PLAN_KEYS.map((k) => plans[k])
+    .filter((p) => p.enabled)
+    .map((p) => p.price);
+  const lowestPrice =
+    enabledPrices.length > 0 ? Math.min(...enabledPrices) : DEFAULT_FEATURED_PAID_SLOT_PRICE;
+
+  return {
+    paidSlotsEnabled: data.paidSlotsEnabled !== false,
+    paidSlotPrice: roundMoney(
+      Number(data.paidSlotPrice) > 0 ? Number(data.paidSlotPrice) : lowestPrice
+    ),
+    maxPaidFeaturedPerSeller,
+    maxFeaturedPerSeller: Math.min(50, 1 + maxPaidFeaturedPerSeller),
+    plans,
+  };
+}
+
+function formatManilaDateTime(ms: number): string {
+  try {
+    return new Intl.DateTimeFormat('en-PH', {
+      timeZone: 'Asia/Manila',
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toISOString();
+  }
+}
+
+function readTimestampMs(value: unknown): number {
+  if (!value) return 0;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (value instanceof Timestamp) return value.toMillis();
+  if (typeof value === 'object' && value !== null && 'toMillis' in value) {
+    const fn = (value as { toMillis?: () => number }).toMillis;
+    if (typeof fn === 'function') return fn();
+  }
+  return 0;
+}
+
+async function emitFeaturedSellerNotification(params: {
+  notificationId: string;
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  featuredId: string;
+  type:
+    | 'featured_activated'
+    | 'featured_expiring_24h'
+    | 'featured_expiring_1h'
+    | 'featured_expired'
+    | 'featured_renewed';
+  title: string;
+  message: string;
+}): Promise<void> {
+  const cleanId = sanitizeDocId(params.notificationId);
+  const notifRef = db.collection('notifications').doc(cleanId);
+  try {
+    await notifRef.create({
+      notificationId: cleanId,
+      recipientUid: params.sellerUid,
+      storeId: clampString(params.storeId, 128),
+      storeName: clampString(params.storeName, 100),
+      type: params.type,
+      title: clampString(params.title, 140),
+      message: clampString(params.message, 600),
+      relatedOrderId: clampString(params.featuredId, 128),
+      orderNumber: '',
+      actionTarget: 'featured_menu',
+      isRead: false,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  } catch (err: unknown) {
+    const code = typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : '';
+    // code 6 = ALREADY_EXISTS: strict once-only deduplication
+    if (code === 6 || String(code).includes('already-exists')) {
+      return;
+    }
+    throw err;
+  }
+}
+
+/**
+ * 9A. CALLABLE: SELLER PURCHASE PAID FEATURED DISH SUBSCRIPTION
+ * Server-validates seller identity, store/product ownership, plan configuration,
+ * idempotency key (no duplicate deductions), max paid limit, wallet balance, and
+ * atomically creates subscription + wallet deduction + payment history + dish listing.
+ */
+export const purchaseFeaturedDishSlot = onCall(async (request) => {
+  if (!request.auth?.uid) {
+    throw new HttpsError('unauthenticated', 'You must be signed in to purchase a featured dish plan.');
+  }
+  const sellerUid = request.auth.uid;
+  const data = (request.data || {}) as Record<string, unknown>;
+  const storeId = clampString(data.storeId, 128);
+  const productId = clampString(data.productId, 128);
+  const rawPlanKey = clampString(data.planKey || '3d', 10);
+  const idempotencyKey = sanitizeDocId(
+    clampString(data.idempotencyKey, 80) ||
+      `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}_${sellerUid.slice(0, 10)}`
+  );
+
+  if (!storeId || !productId) {
+    throw new HttpsError('invalid-argument', 'storeId and productId are required.');
+  }
+  if (!isFeaturedPlanKey(rawPlanKey)) {
+    throw new HttpsError('invalid-argument', 'Invalid featured duration plan selected.');
+  }
+  const planKey: FeaturedPlanKey = rawPlanKey;
+
+  const featuredId = sanitizeDocId(`paid_${sellerUid}_${productId}`);
+  const freeFeaturedId = sanitizeDocId(`free_${sellerUid}`);
+  const paymentId = makeSafeId('fmpay', idempotencyKey);
+  const subscriptionId = makeSafeId('fmsub', idempotencyKey);
+  const nowMs = Date.now();
+
+  const settingsRef = db.collection('featuredMenuSettings').doc('default');
+  const storeRef = db.collection('stores').doc(storeId);
+  const productRef = db.collection('products').doc(productId);
+  const walletRef = db.collection('sellerWallets').doc(sellerUid);
+  const freeRef = db.collection('featuredDishes').doc(freeFeaturedId);
+  const paidRef = db.collection('featuredDishes').doc(featuredId);
+  const walletTxRef = db.collection('walletTransactions').doc(paymentId);
+  const paymentRef = db.collection('featuredMenuPayments').doc(paymentId);
+  const subRef = db.collection('featuredDishSubscriptions').doc(subscriptionId);
+  const sellerFeaturedQuery = db.collection('featuredDishes').where('sellerUid', '==', sellerUid);
+
+  const result = await db.runTransaction(async (tx) => {
+    const [
+      existingPaySnap,
+      settingsSnap,
+      storeSnap,
+      productSnap,
+      walletSnap,
+      freeSnap,
+      paidSnap,
+      existingListSnap,
+    ] = await Promise.all([
+      tx.get(paymentRef),
+      tx.get(settingsRef),
+      tx.get(storeRef),
+      tx.get(productRef),
+      tx.get(walletRef),
+      tx.get(freeRef),
+      tx.get(paidRef),
+      tx.get(sellerFeaturedQuery),
+    ]);
+
+    // Strict idempotency: if this paymentId already completed, return the receipt without charging again
+    if (existingPaySnap.exists) {
+      const existingPay = existingPaySnap.data() || {};
+      return {
+        featuredId: String(existingPay.featuredId || featuredId),
+        subscriptionId: String(existingPay.subscriptionId || subscriptionId),
+        paymentId,
+        planKey: (existingPay.planKey || planKey) as FeaturedPlanKey,
+        durationDays: Number(existingPay.durationDays) || DEFAULT_FEATURED_PLANS[planKey].durationDays,
+        feePaid: roundMoney(Number(existingPay.amount) || 0),
+        previousBalance: roundMoney(Number(existingPay.previousBalance) || 0),
+        newBalance: roundMoney(Number(existingPay.newBalance) || 0),
+        expiresAtMs: Number(existingPay.expiresAtMs) || nowMs,
+        storeName: String(existingPay.storeName || 'Partner Store'),
+        dishName: String(existingPay.dishName || 'Featured Dish'),
+        deduplicated: true,
+      };
+    }
+
+    if (!storeSnap.exists) {
+      throw new HttpsError('not-found', 'Store not found.');
+    }
+    const store = storeSnap.data() || {};
+    if (store.ownerUid !== sellerUid || store.approvalStatus !== 'APPROVED' || store.isActive !== true) {
+      throw new HttpsError(
+        'permission-denied',
+        'Only approved and active partner store owners can purchase Featured Menu plans.'
+      );
+    }
+
+    if (!productSnap.exists) {
+      throw new HttpsError('not-found', 'Selected dish does not exist in your Food Menu.');
+    }
+    const product = productSnap.data() || {};
+    if (product.ownerUid !== sellerUid || product.storeId !== storeId) {
+      throw new HttpsError('permission-denied', 'You can only feature dishes that belong to your store.');
+    }
+
+    const settings = normalizeServerFeaturedSettings(
+      settingsSnap.exists ? (settingsSnap.data() as Record<string, unknown>) : null
+    );
+    const plan = settings.plans[planKey];
+
+    if (!settings.paidSlotsEnabled) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Paid featured dish plans are currently disabled by Admin.'
+      );
+    }
+    if (!plan || !plan.enabled) {
+      throw new HttpsError(
+        'failed-precondition',
+        `The ${DEFAULT_FEATURED_PLANS[planKey].label} duration plan is currently disabled by Admin.`
+      );
+    }
+
+    if (freeSnap.exists && freeSnap.data()?.productId === productId) {
+      throw new HttpsError(
+        'already-exists',
+        'This dish is already in your permanent FREE Featured slot.'
+      );
+    }
+
+    if (paidSnap.exists) {
+      const existingPaid = paidSnap.data() || {};
+      const existingExpMs = readTimestampMs(existingPaid.expiresAt) || Number(existingPaid.expiresAtMs) || 0;
+      const isCurrentlyExpired =
+        existingPaid.subscriptionStatus === 'expired' || (existingExpMs > 0 && existingExpMs <= nowMs);
+      if (!isCurrentlyExpired) {
+        throw new HttpsError(
+          'already-exists',
+          'This dish already has an active paid featured subscription. Use Renew to extend it.'
+        );
+      }
+      throw new HttpsError(
+        'already-exists',
+        'This dish already has a featured slot record. Please use the Renew button to reactivate it.'
+      );
+    }
+
+    // Count active non-expired paid featured dishes against maxPaidFeaturedPerSeller
+    const activePaidCount = existingListSnap.docs.filter((d) => {
+      const item = d.data() || {};
+      if (item.slotType !== 'paid' || item.status === 'removed') return false;
+      const expMs = readTimestampMs(item.expiresAt) || Number(item.expiresAtMs) || 0;
+      if (item.subscriptionStatus === 'expired') return false;
+      if (expMs > 0 && expMs <= nowMs) return false;
+      return true;
+    }).length;
+
+    if (activePaidCount + 1 > settings.maxPaidFeaturedPerSeller) {
+      throw new HttpsError(
+        'failed-precondition',
+        `You have reached the maximum of ${settings.maxPaidFeaturedPerSeller} active paid featured dishes per store.`
+      );
+    }
+
+    if (!walletSnap.exists) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Insufficient Top-Up Balance. Required: ₱${formatPhpAmount(plan.price)}. Please Cash In first.`
+      );
+    }
+    const wallet = walletSnap.data() || {};
+    if (wallet.walletStatus !== 'active') {
+      throw new HttpsError(
+        'failed-precondition',
+        'Your Seller Wallet is not active. Please contact Admin.'
+      );
+    }
+
+    const fee = roundMoney(plan.price);
+    const prevTopUp = roundMoney(Number(wallet.topUpBalance) || 0);
+    const prevPromoSpent = roundMoney(Number(wallet.totalPromoSpent) || 0);
+    if (prevTopUp < fee) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Insufficient Top-Up Balance. Available Top-Up: ₱${formatPhpAmount(prevTopUp)}, required: ₱${formatPhpAmount(fee)}. Please Cash In or transfer from your Earning Balance.`
+      );
+    }
+
+    const nextTopUp = roundMoney(prevTopUp - fee);
+    const nextPromoSpent = roundMoney(prevPromoSpent + fee);
+    const dishName = clampString(product.name, 120) || 'Featured Dish';
+    const storeName = clampString(store.name, 100) || 'Partner Store';
+    const sellerName = clampString(store.ownerName || wallet.sellerName, 100) || 'Partner Seller';
+    const expiresAtMs = nowMs + plan.durationDays * MS_PER_DAY;
+    const expiresAtTs = Timestamp.fromMillis(expiresAtMs);
+
+    tx.update(walletRef, {
+      topUpBalance: nextTopUp,
+      totalPromoSpent: nextPromoSpent,
+      lastTransactionId: paymentId,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    tx.set(walletTxRef, {
+      transactionId: paymentId,
+      sellerUid,
+      storeId,
+      storeName,
+      orderId: '',
+      orderNumber: '',
+      withdrawalRequestId: '',
+      type: 'featured_menu_fee',
+      amount: -fee,
+      grossAmount: fee,
+      commissionDeduction: 0,
+      previousBalance: prevTopUp,
+      newBalance: nextTopUp,
+      status: 'completed',
+      authorizedSource: 'cloud_function',
+      authorizedByUid: sellerUid,
+      description: `Featured Menu (${plan.label}) for "${dishName}" paid via Top-Up Balance — ₱${formatPhpAmount(fee)}.`,
+      payoutReference: featuredId,
+      walletBucket: 'topup',
+      sourceWallet: 'topup',
+      destinationWallet: 'platform_featured',
+      idempotencyKey,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+
+    tx.set(paymentRef, {
+      paymentId,
+      featuredId,
+      subscriptionId,
+      sellerUid,
+      sellerName,
+      storeId,
+      storeName,
+      productId,
+      dishName,
+      planKey,
+      durationDays: plan.durationDays,
+      planLabel: plan.label,
+      isRenewal: false,
+      idempotencyKey,
+      amount: fee,
+      previousBalance: prevTopUp,
+      newBalance: nextTopUp,
+      walletTransactionId: paymentId,
+      status: 'completed',
+      authorizedSource: 'cloud_function',
+      expiresAtMs,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+
+    tx.set(subRef, {
+      subscriptionId,
+      featuredId,
+      sellerUid,
+      sellerName,
+      storeId,
+      storeName,
+      productId,
+      dishName,
+      planKey,
+      durationDays: plan.durationDays,
+      planLabel: plan.label,
+      amountPaid: fee,
+      paymentId,
+      walletTransactionId: paymentId,
+      idempotencyKey,
+      isRenewal: false,
+      previousSubscriptionId: '',
+      purchasedAt: FieldValue.serverTimestamp(),
+      activatedAt: FieldValue.serverTimestamp(),
+      expiresAt: expiresAtTs,
+      purchasedAtMs: nowMs,
+      activatedAtMs: nowMs,
+      expiresAtMs,
+      status: 'active',
+      notified24hSent: false,
+      notified1hSent: false,
+      notifiedExpiredSent: false,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    tx.set(paidRef, {
+      featuredId,
+      sellerUid,
+      storeId,
+      storeName,
+      productId,
+      dishName,
+      category: clampString(product.category, 80) || 'Menu',
+      description: clampString(product.description, 500),
+      price: roundMoney(Number(product.price) || 0),
+      servingSize: clampString(product.servingSize, 80),
+      imageUrl: clampString(product.imageUrl, 2000),
+      isAvailable: product.isAvailable !== false,
+      slotType: 'paid',
+      status: 'approved',
+      feePaid: fee,
+      paymentId,
+      activeSubscriptionId: subscriptionId,
+      planKey,
+      durationDays: plan.durationDays,
+      planLabel: plan.label,
+      subscriptionStatus: 'active',
+      purchasedAt: FieldValue.serverTimestamp(),
+      purchasedAtMs: nowMs,
+      expiresAt: expiresAtTs,
+      expiresAtMs,
+      isRenewed: false,
+      renewalCount: 0,
+      moderationReason: '',
+      moderatedByAdminUid: '',
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+
+    return {
+      featuredId,
+      subscriptionId,
+      paymentId,
+      planKey,
+      durationDays: plan.durationDays,
+      feePaid: fee,
+      previousBalance: prevAvail,
+      newBalance: nextAvail,
+      expiresAtMs,
+      storeName,
+      dishName,
+      deduplicated: false,
+    };
+  });
+
+  if (!result.deduplicated) {
+    await emitFeaturedSellerNotification({
+      notificationId: `fmsub_act_${result.paymentId}`,
+      sellerUid,
+      storeId,
+      storeName: result.storeName,
+      featuredId: result.featuredId,
+      type: 'featured_activated',
+      title: `Featured Dish Active (${DEFAULT_FEATURED_PLANS[result.planKey].label})`,
+      message: `"${result.dishName}" is now featured on the Buhkari House Customer Menu until ${formatManilaDateTime(result.expiresAtMs)}.`,
+    });
+  }
+
+  return result;
+});
+
+/**
+ * 9A-2. CALLABLE: SELLER RENEW PAID FEATURED DISH SUBSCRIPTION
+ * Supports renewing active, expiring, or expired paid dishes.
+ * - Before expiration: extends existing expiration date (oldExpiresAt + durationDays),
+ *   marks prior subscription as 'renewed'.
+ * - After expiration: starts fresh from renewal time (now + durationDays),
+ *   keeps prior subscription 'expired' in history.
+ */
+export const renewFeaturedDishSlot = onCall(async (request) => {
+  if (!request.auth?.uid) {
+    throw new HttpsError('unauthenticated', 'You must be signed in to renew a featured dish.');
+  }
+  const sellerUid = request.auth.uid;
+  const data = (request.data || {}) as Record<string, unknown>;
+  const storeId = clampString(data.storeId, 128);
+  const productId = clampString(data.productId, 128);
+  const rawPlanKey = clampString(data.planKey || '7d', 10);
+  const idempotencyKey = sanitizeDocId(
+    clampString(data.idempotencyKey, 80) ||
+      `ren_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}_${sellerUid.slice(0, 10)}`
+  );
+
+  if (!storeId || !productId) {
+    throw new HttpsError('invalid-argument', 'storeId and productId are required.');
+  }
+  if (!isFeaturedPlanKey(rawPlanKey)) {
+    throw new HttpsError('invalid-argument', 'Invalid featured duration plan selected.');
+  }
+  const planKey: FeaturedPlanKey = rawPlanKey;
+
+  const featuredId = sanitizeDocId(`paid_${sellerUid}_${productId}`);
+  const paymentId = makeSafeId('fmpay', idempotencyKey);
+  const subscriptionId = makeSafeId('fmsub', idempotencyKey);
+  const nowMs = Date.now();
+
+  const settingsRef = db.collection('featuredMenuSettings').doc('default');
+  const storeRef = db.collection('stores').doc(storeId);
+  const productRef = db.collection('products').doc(productId);
+  const walletRef = db.collection('sellerWallets').doc(sellerUid);
+  const paidRef = db.collection('featuredDishes').doc(featuredId);
+  const walletTxRef = db.collection('walletTransactions').doc(paymentId);
+  const paymentRef = db.collection('featuredMenuPayments').doc(paymentId);
+  const subRef = db.collection('featuredDishSubscriptions').doc(subscriptionId);
+  const sellerFeaturedQuery = db.collection('featuredDishes').where('sellerUid', '==', sellerUid);
+
+  const result = await db.runTransaction(async (tx) => {
+    const [
+      existingPaySnap,
+      settingsSnap,
+      storeSnap,
+      productSnap,
+      walletSnap,
+      paidSnap,
+      existingListSnap,
+    ] = await Promise.all([
+      tx.get(paymentRef),
+      tx.get(settingsRef),
+      tx.get(storeRef),
+      tx.get(productRef),
+      tx.get(walletRef),
+      tx.get(paidRef),
+      tx.get(sellerFeaturedQuery),
+    ]);
+
+    if (existingPaySnap.exists) {
+      const existingPay = existingPaySnap.data() || {};
+      return {
+        featuredId,
+        subscriptionId: String(existingPay.subscriptionId || subscriptionId),
+        paymentId,
+        planKey: (existingPay.planKey || planKey) as FeaturedPlanKey,
+        durationDays: Number(existingPay.durationDays) || DEFAULT_FEATURED_PLANS[planKey].durationDays,
+        feePaid: roundMoney(Number(existingPay.amount) || 0),
+        previousBalance: roundMoney(Number(existingPay.previousBalance) || 0),
+        newBalance: roundMoney(Number(existingPay.newBalance) || 0),
+        expiresAtMs: Number(existingPay.expiresAtMs) || nowMs,
+        extendedExisting: Boolean(existingPay.extendedExisting),
+        storeName: String(existingPay.storeName || 'Partner Store'),
+        dishName: String(existingPay.dishName || 'Featured Dish'),
+        deduplicated: true,
+      };
+    }
+
+    if (!storeSnap.exists) {
+      throw new HttpsError('not-found', 'Store not found.');
+    }
+    const store = storeSnap.data() || {};
+    if (store.ownerUid !== sellerUid || store.approvalStatus !== 'APPROVED' || store.isActive !== true) {
+      throw new HttpsError(
+        'permission-denied',
+        'Only approved and active partner store owners can renew Featured Menu plans.'
+      );
+    }
+
+    if (!productSnap.exists) {
+      throw new HttpsError('not-found', 'This dish no longer exists in your Food Menu.');
+    }
+    const product = productSnap.data() || {};
+    if (product.ownerUid !== sellerUid || product.storeId !== storeId) {
+      throw new HttpsError('permission-denied', 'You can only renew dishes that belong to your store.');
+    }
+
+    if (!paidSnap.exists) {
+      throw new HttpsError('not-found', 'Paid featured dish slot not found.');
+    }
+    const existingPaid = paidSnap.data() || {};
+    if (existingPaid.slotType !== 'paid' || existingPaid.sellerUid !== sellerUid) {
+      throw new HttpsError('failed-precondition', 'Only paid featured dish slots can be renewed.');
+    }
+
+    const settings = normalizeServerFeaturedSettings(
+      settingsSnap.exists ? (settingsSnap.data() as Record<string, unknown>) : null
+    );
+    const plan = settings.plans[planKey];
+
+    if (!settings.paidSlotsEnabled) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Paid featured dish plans are currently disabled by Admin.'
+      );
+    }
+    if (!plan || !plan.enabled) {
+      throw new HttpsError(
+        'failed-precondition',
+        `The ${DEFAULT_FEATURED_PLANS[planKey].label} duration plan is currently disabled by Admin.`
+      );
+    }
+
+    const prevSubId = clampString(existingPaid.activeSubscriptionId, 128);
+    let prevSubSnap: FirebaseFirestore.DocumentSnapshot | null = null;
+    if (prevSubId) {
+      prevSubSnap = await tx.get(db.collection('featuredDishSubscriptions').doc(prevSubId));
+    }
+
+    const prevSubData = prevSubSnap?.exists ? prevSubSnap.data() || {} : null;
+    const prevExpiresAtMs =
+      readTimestampMs(prevSubData?.expiresAt) ||
+      Number(prevSubData?.expiresAtMs) ||
+      readTimestampMs(existingPaid.expiresAt) ||
+      Number(existingPaid.expiresAtMs) ||
+      0;
+
+    const isStillActiveBeforeExpiry = prevExpiresAtMs > nowMs;
+
+    // If re-activating an expired dish, ensure maxPaidFeaturedPerSeller is not exceeded
+    if (!isStillActiveBeforeExpiry) {
+      const otherActivePaidCount = existingListSnap.docs.filter((d) => {
+        if (d.id === featuredId) return false;
+        const item = d.data() || {};
+        if (item.slotType !== 'paid' || item.status === 'removed') return false;
+        const expMs = readTimestampMs(item.expiresAt) || Number(item.expiresAtMs) || 0;
+        if (item.subscriptionStatus === 'expired') return false;
+        if (expMs > 0 && expMs <= nowMs) return false;
+        return true;
+      }).length;
+      if (otherActivePaidCount + 1 > settings.maxPaidFeaturedPerSeller) {
+        throw new HttpsError(
+          'failed-precondition',
+          `You have reached the maximum of ${settings.maxPaidFeaturedPerSeller} active paid featured dishes.`
+        );
+      }
+    }
+
+    if (!walletSnap.exists) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Insufficient wallet balance. Required: ₱${formatPhpAmount(plan.price)}.`
+      );
+    }
+    const wallet = walletSnap.data() || {};
+    if (wallet.walletStatus !== 'active') {
+      throw new HttpsError('failed-precondition', 'Your Seller Wallet is not active.');
+    }
+
+    const fee = roundMoney(plan.price);
+    const prevTopUp = roundMoney(Number(wallet.topUpBalance) || 0);
+    const prevPromoSpent = roundMoney(Number(wallet.totalPromoSpent) || 0);
+    if (prevTopUp < fee) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Insufficient Top-Up Balance. Available Top-Up: ₱${formatPhpAmount(prevTopUp)}, required: ₱${formatPhpAmount(fee)}. Please Cash In or transfer from your Earning Balance.`
+      );
+    }
+
+    const nextTopUp = roundMoney(prevTopUp - fee);
+    const nextPromoSpent = roundMoney(prevPromoSpent + fee);
+    const dishName = clampString(product.name, 120) || 'Featured Dish';
+    const storeName = clampString(store.name, 100) || 'Partner Store';
+    const sellerName = clampString(store.ownerName || wallet.sellerName, 100) || 'Partner Seller';
+
+    const baseActivationMs = isStillActiveBeforeExpiry ? prevExpiresAtMs : nowMs;
+    const newExpiresAtMs = baseActivationMs + plan.durationDays * MS_PER_DAY;
+    const newActivatedAtValue = isStillActiveBeforeExpiry
+      ? Timestamp.fromMillis(prevExpiresAtMs)
+      : FieldValue.serverTimestamp();
+    const newExpiresAtTs = Timestamp.fromMillis(newExpiresAtMs);
+    const prevRenewalCount = Math.max(0, Math.floor(Number(existingPaid.renewalCount) || 0));
+
+    // 1. Atomic Seller Top-Up Balance Deduction (NEVER touches Earning Balance)
+    tx.update(walletRef, {
+      topUpBalance: nextTopUp,
+      totalPromoSpent: nextPromoSpent,
+      lastTransactionId: paymentId,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    // 2. Immutable Wallet Transaction Record
+    tx.set(walletTxRef, {
+      transactionId: paymentId,
+      sellerUid,
+      storeId,
+      storeName,
+      orderId: '',
+      orderNumber: '',
+      withdrawalRequestId: '',
+      type: 'featured_menu_fee',
+      amount: -fee,
+      grossAmount: fee,
+      commissionDeduction: 0,
+      previousBalance: prevTopUp,
+      newBalance: nextTopUp,
+      status: 'completed',
+      authorizedSource: 'cloud_function',
+      authorizedByUid: sellerUid,
+      description: `Featured Menu Renewal (${plan.label}) for "${dishName}" paid via Top-Up Balance — ₱${formatPhpAmount(fee)}.`,
+      payoutReference: featuredId,
+      walletBucket: 'topup',
+      sourceWallet: 'topup',
+      destinationWallet: 'platform_featured',
+      idempotencyKey,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+
+    // 3. Immutable Featured Menu Payment History Record
+    tx.set(paymentRef, {
+      paymentId,
+      featuredId,
+      subscriptionId,
+      sellerUid,
+      sellerName,
+      storeId,
+      storeName,
+      productId,
+      dishName,
+      planKey,
+      durationDays: plan.durationDays,
+      planLabel: plan.label,
+      isRenewal: true,
+      extendedExisting: isStillActiveBeforeExpiry,
+      idempotencyKey,
+      amount: fee,
+      previousBalance: prevTopUp,
+      newBalance: nextTopUp,
+      walletTransactionId: paymentId,
+      status: 'completed',
+      authorizedSource: 'cloud_function',
+      expiresAtMs: newExpiresAtMs,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+
+    // 4. Mark prior active subscription as 'renewed' (preserve history; never delete or overwrite!)
+    if (prevSubSnap?.exists && prevSubData?.status === 'active') {
+      tx.update(prevSubSnap.ref, {
+        status: isStillActiveBeforeExpiry ? 'renewed' : 'expired',
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    // 5. Create New Independent Subscription Record
+    tx.set(subRef, {
+      subscriptionId,
+      featuredId,
+      sellerUid,
+      sellerName,
+      storeId,
+      storeName,
+      productId,
+      dishName,
+      planKey,
+      durationDays: plan.durationDays,
+      planLabel: plan.label,
+      amountPaid: fee,
+      paymentId,
+      walletTransactionId: paymentId,
+      idempotencyKey,
+      isRenewal: true,
+      previousSubscriptionId: prevSubSnap?.exists ? prevSubId : '',
+      purchasedAt: FieldValue.serverTimestamp(),
+      activatedAt: newActivatedAtValue,
+      expiresAt: newExpiresAtTs,
+      purchasedAtMs: nowMs,
+      activatedAtMs: baseActivationMs,
+      expiresAtMs: newExpiresAtMs,
+      status: 'active',
+      notified24hSent: false,
+      notified1hSent: false,
+      notifiedExpiredSent: false,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    // 6. Update Paid Featured Dish with New Subscription & Expiration
+    tx.update(paidRef, {
+      storeName,
+      dishName,
+      category: clampString(product.category, 80) || 'Menu',
+      description: clampString(product.description, 500),
+      price: roundMoney(Number(product.price) || 0),
+      servingSize: clampString(product.servingSize, 80),
+      imageUrl: clampString(product.imageUrl, 2000),
+      isAvailable: product.isAvailable !== false,
+      status: 'approved',
+      feePaid: fee,
+      paymentId,
+      activeSubscriptionId: subscriptionId,
+      planKey,
+      durationDays: plan.durationDays,
+      planLabel: plan.label,
+      subscriptionStatus: 'renewed',
+      purchasedAt: FieldValue.serverTimestamp(),
+      purchasedAtMs: nowMs,
+      expiresAt: newExpiresAtTs,
+      expiresAtMs: newExpiresAtMs,
+      isRenewed: true,
+      renewalCount: prevRenewalCount + 1,
+      moderationReason: '',
+      moderatedByAdminUid: '',
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    return {
+      featuredId,
+      subscriptionId,
+      paymentId,
+      planKey,
+      durationDays: plan.durationDays,
+      feePaid: fee,
+      previousBalance: prevAvail,
+      newBalance: nextAvail,
+      expiresAtMs: newExpiresAtMs,
+      extendedExisting: isStillActiveBeforeExpiry,
+      storeName,
+      dishName,
+      deduplicated: false,
+    };
+  });
+
+  if (!result.deduplicated) {
+    await emitFeaturedSellerNotification({
+      notificationId: `fmsub_ren_${result.paymentId}`,
+      sellerUid,
+      storeId,
+      storeName: result.storeName,
+      featuredId: result.featuredId,
+      type: 'featured_renewed',
+      title: `Featured Dish Renewed (${DEFAULT_FEATURED_PLANS[result.planKey].label})`,
+      message: `"${result.dishName}" has been renewed for ${DEFAULT_FEATURED_PLANS[result.planKey].label}. New expiration: ${formatManilaDateTime(result.expiresAtMs)}.`,
+    });
+  }
+
+  return result;
+});
+
+/**
+ * 9B. CALLABLE: ADMIN UPDATE FEATURED MENU SETTINGS & DURATION PLANS
+ */
+export const adminUpdateFeaturedMenuSettings = onCall(async (request) => {
+  const adminUid = await assertVerifiedAdminCallable(
+    request.auth as { uid: string; token?: Record<string, unknown> } | undefined
+  );
+  const data = (request.data || {}) as Record<string, unknown>;
+  const paidSlotsEnabled = data.paidSlotsEnabled !== false;
+  const maxPaidRaw = Math.floor(
+    Number(
+      data.maxPaidFeaturedPerSeller ??
+        (Number(data.maxFeaturedPerSeller) ? Number(data.maxFeaturedPerSeller) - 1 : DEFAULT_MAX_PAID_FEATURED_PER_SELLER)
+    )
+  );
+
+  if (!Number.isFinite(maxPaidRaw) || maxPaidRaw < 0 || maxPaidRaw > 50) {
+    throw new HttpsError('invalid-argument', 'maxPaidFeaturedPerSeller must be between 0 and 50.');
+  }
+
+  const rawPlans = (data.plans && typeof data.plans === 'object'
+    ? data.plans
+    : {}) as Record<string, Record<string, unknown>>;
+
+  const plans = {} as Record<FeaturedPlanKey, FeaturedPlanConfig>;
+  for (const key of FEATURED_PLAN_KEYS) {
+    const def = DEFAULT_FEATURED_PLANS[key];
+    const p = rawPlans[key] || {};
+    const price = roundMoney(Number(p.price ?? def.price));
+    if (!Number.isFinite(price) || price <= 0 || price > 100000) {
+      throw new HttpsError('invalid-argument', `Plan ${def.label} price must be between ₱1 and ₱100,000.`);
+    }
+    plans[key] = {
+      planKey: key,
+      durationDays: def.durationDays,
+      label: def.label,
+      price,
+      enabled: p.enabled !== false,
+    };
+  }
+
+  const enabledPrices = FEATURED_PLAN_KEYS.map((k) => plans[k])
+    .filter((p) => p.enabled)
+    .map((p) => p.price);
+  const paidSlotPrice =
+    enabledPrices.length > 0 ? Math.min(...enabledPrices) : plans['3d'].price;
+  const maxFeaturedPerSeller = Math.min(50, 1 + maxPaidRaw);
+
+  const settingsRef = db.collection('featuredMenuSettings').doc('default');
+  const nowMs = Date.now();
+  const logId = makeSafeId('log_fmset', `default_${nowMs.toString(36)}`);
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(settingsRef);
+    const prevPrice = snap.exists
+      ? roundMoney(Number(snap.data()?.paidSlotPrice) || DEFAULT_FEATURED_PAID_SLOT_PRICE)
+      : DEFAULT_FEATURED_PAID_SLOT_PRICE;
+
+    tx.set(settingsRef, {
+      settingId: 'default',
+      freeSlotsPerSeller: 1,
+      paidSlotPrice,
+      paidSlotsEnabled,
+      maxPaidFeaturedPerSeller: maxPaidRaw,
+      maxFeaturedPerSeller,
+      plans,
+      updatedByAdminUid: adminUid,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    tx.set(db.collection('walletAuditLogs').doc(logId), {
+      logId,
+      action: 'featured_menu_settings_updated',
+      adminUid,
+      sellerUid: '',
+      storeId: '',
+      relatedId: 'default',
+      amount: paidSlotPrice,
+      previousBalance: prevPrice,
+      newBalance: paidSlotPrice,
+      reason: `Admin updated Featured Menu plans (1d=₱${plans['1d'].price}, 3d=₱${plans['3d'].price}, 7d=₱${plans['7d'].price}, 14d=₱${plans['14d'].price}, 15d=₱${plans['15d'].price}, 30d=₱${plans['30d'].price}), paidEnabled=${paidSlotsEnabled}, maxPaidPerSeller=${maxPaidRaw}.`,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+  });
+
+  return { ok: true };
+});
+
+/**
+ * 9B-2. SCHEDULED PROCESSOR: AUTOMATIC FEATURED EXPIRATION & ONCE-ONLY REMINDERS
+ * Runs every 5 minutes using authoritative server time:
+ * 1) Automatically expires overdue paid featured subscriptions (updates featuredDishes
+ *    so they disappear from Customer App Featured Menu, preserves all history, NEVER auto-charges).
+ * 2) Sends once-only 24-hour expiration reminder (in-app + closed-app FCM push via /notifications).
+ * 3) Sends once-only 1-hour expiration reminder (in-app + closed-app FCM push via /notifications).
+ * 4) Sends once-only expiration alert when expired (with Renew Now deep-link).
+ */
+export const processFeaturedDishSubscriptions = onSchedule(
+  {
+    schedule: 'every 5 minutes',
+    timeZone: 'Asia/Manila',
+  },
+  async () => {
+    const nowMs = Date.now();
+    const activeSubsSnap = await db
+      .collection('featuredDishSubscriptions')
+      .where('status', '==', 'active')
+      .get();
+
+    if (activeSubsSnap.empty) return;
+
+    let expiredCount = 0;
+    let rem24hCount = 0;
+    let rem1hCount = 0;
+
+    for (const subDoc of activeSubsSnap.docs) {
+      const sub = subDoc.data() || {};
+      const subId = subDoc.id;
+      const sellerUid = clampString(sub.sellerUid, 128);
+      const storeId = clampString(sub.storeId, 128);
+      const storeName = clampString(sub.storeName, 100) || 'Partner Store';
+      const featuredId = clampString(sub.featuredId, 128);
+      const dishName = clampString(sub.dishName, 120) || 'Featured Dish';
+      const expiresAtMs = readTimestampMs(sub.expiresAt) || Number(sub.expiresAtMs) || 0;
+      if (!sellerUid || !featuredId || !expiresAtMs) continue;
+
+      const remainingMs = expiresAtMs - nowMs;
+
+      // Case 1: EXPIRED — automatically hide from Customer App Featured Menu & notify seller once
+      if (remainingMs <= 0) {
+        const shouldSendExpired = await db.runTransaction(async (tx) => {
+          const freshSubSnap = await tx.get(subDoc.ref);
+          if (!freshSubSnap.exists) return false;
+          const freshSub = freshSubSnap.data() || {};
+          if (freshSub.status !== 'active') return false;
+
+          const featRef = db.collection('featuredDishes').doc(featuredId);
+          const featSnap = await tx.get(featRef);
+
+          tx.update(subDoc.ref, {
+            status: 'expired',
+            notifiedExpiredSent: true,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+
+          if (featSnap.exists && featSnap.data()?.activeSubscriptionId === subId) {
+            tx.update(featRef, {
+              subscriptionStatus: 'expired',
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          }
+
+          return freshSub.notifiedExpiredSent !== true;
+        });
+
+        if (shouldSendExpired) {
+          await emitFeaturedSellerNotification({
+            notificationId: `fmsub_exp_${subId}`,
+            sellerUid,
+            storeId,
+            storeName,
+            featuredId,
+            type: 'featured_expired',
+            title: `Featured Dish Expired: ${dishName}`,
+            message: `Your featured dish "${dishName}" has expired and was removed from the Customer Featured Menu. Your dish remains in your Food Menu — tap Renew Now to feature it again.`,
+          });
+          expiredCount++;
+        }
+        continue;
+      }
+
+      // Case 2: 1 HOUR BEFORE EXPIRATION (once-only)
+      if (remainingMs <= MS_1_HOUR && sub.notified1hSent !== true) {
+        const claimed = await db.runTransaction(async (tx) => {
+          const freshSubSnap = await tx.get(subDoc.ref);
+          if (!freshSubSnap.exists) return false;
+          const freshSub = freshSubSnap.data() || {};
+          if (freshSub.status !== 'active' || freshSub.notified1hSent === true) return false;
+          tx.update(subDoc.ref, {
+            notified1hSent: true,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          return true;
+        });
+
+        if (claimed) {
+          const minsLeft = Math.max(1, Math.ceil(remainingMs / 60000));
+          await emitFeaturedSellerNotification({
+            notificationId: `fmsub_1h_${subId}`,
+            sellerUid,
+            storeId,
+            storeName,
+            featuredId,
+            type: 'featured_expiring_1h',
+            title: `1 Hour Left: ${dishName}`,
+            message: `Your featured dish "${dishName}" expires in ${minsLeft} minute${minsLeft === 1 ? '' : 's'} (${formatManilaDateTime(expiresAtMs)}). Tap Renew Now to keep it featured without interruption.`,
+          });
+          rem1hCount++;
+        }
+        continue;
+      }
+
+      // Case 3: 24 HOURS BEFORE EXPIRATION (once-only)
+      if (remainingMs <= MS_24_HOURS && sub.notified24hSent !== true) {
+        const claimed = await db.runTransaction(async (tx) => {
+          const freshSubSnap = await tx.get(subDoc.ref);
+          if (!freshSubSnap.exists) return false;
+          const freshSub = freshSubSnap.data() || {};
+          if (freshSub.status !== 'active' || freshSub.notified24hSent === true) return false;
+          tx.update(subDoc.ref, {
+            notified24hSent: true,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          return true;
+        });
+
+        if (claimed) {
+          await emitFeaturedSellerNotification({
+            notificationId: `fmsub_24h_${subId}`,
+            sellerUid,
+            storeId,
+            storeName,
+            featuredId,
+            type: 'featured_expiring_24h',
+            title: `Expiring in 24 Hours: ${dishName}`,
+            message: `Your featured dish "${dishName}" will expire on ${formatManilaDateTime(expiresAtMs)}. Tap Renew Now to extend your featured placement.`,
+          });
+          rem24hCount++;
+        }
+      }
+    }
+
+    if (expiredCount > 0 || rem24hCount > 0 || rem1hCount > 0) {
+      logger.info('Processed featured dish subscriptions', {
+        expiredCount,
+        rem24hCount,
+        rem1hCount,
+      });
+    }
+  }
+);
+
+/**
+ * 9C. AUTOMATIC SYNC: PRODUCT UPDATED -> UPDATE FEATURED DISH SNAPSHOT
+ */
+export const onProductUpdatedSyncFeaturedDishes = onDocumentUpdated(
+  {
+    document: 'products/{productId}',
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const after = event.data?.after.data() as Record<string, unknown> | undefined;
+    if (!after) return;
+    const productId = event.params.productId;
+    const featuredSnap = await db
+      .collection('featuredDishes')
+      .where('productId', '==', productId)
+      .get();
+    if (featuredSnap.empty) return;
+
+    const batch = db.batch();
+    for (const d of featuredSnap.docs) {
+      batch.update(d.ref, {
+        dishName: clampString(after.name, 120) || 'Featured Dish',
+        category: clampString(after.category, 80) || 'Menu',
+        description: clampString(after.description, 500),
+        price: roundMoney(Number(after.price) || 0),
+        servingSize: clampString(after.servingSize, 80),
+        imageUrl: clampString(after.imageUrl, 2000),
+        isAvailable: after.isAvailable !== false,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  }
+);
+
+/**
+ * 9D. AUTOMATIC SYNC: PRODUCT DELETED -> REMOVE FEATURED DISH LISTINGS
+ */
+export const onProductDeletedRemoveFeaturedDishes = onDocumentDeleted(
+  {
+    document: 'products/{productId}',
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const productId = event.params.productId;
+    const featuredSnap = await db
+      .collection('featuredDishes')
+      .where('productId', '==', productId)
+      .get();
+    if (featuredSnap.empty) return;
+
+    const batch = db.batch();
+    for (const d of featuredSnap.docs) {
+      batch.delete(d.ref);
+    }
+    await batch.commit();
+  }
+);
+
+/**
+ * 9E. AUTOMATIC SYNC: STORE UPDATED -> SYNC STORE NAME OR SUSPEND FEATURED DISHES
+ */
+export const onStoreUpdatedSyncFeaturedDishes = onDocumentUpdated(
+  {
+    document: 'stores/{storeId}',
+    database: FIRESTORE_DATABASE_ID,
+  },
+  async (event) => {
+    const after = event.data?.after.data() as Record<string, unknown> | undefined;
+    if (!after) return;
+    const storeId = event.params.storeId;
+    const featuredSnap = await db
+      .collection('featuredDishes')
+      .where('storeId', '==', storeId)
+      .get();
+    if (featuredSnap.empty) return;
+
+    const isApprovedActive = after.approvalStatus === 'APPROVED' && after.isActive === true;
+    const storeName = clampString(after.name, 100) || 'Partner Store';
+
+    const batch = db.batch();
+    for (const d of featuredSnap.docs) {
+      const patch: Record<string, unknown> = {
+        storeName,
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      if (!isApprovedActive && d.data()?.status === 'approved') {
+        patch.status = 'suspended';
+        patch.moderationReason = 'Store is currently inactive or suspended.';
+      }
+      batch.update(d.ref, patch);
+    }
+    await batch.commit();
+  }
+);
+
+// ============================================================================
+// 10. SELLER WALLET MANUAL CASH-IN, EARNING-TO-TOP-UP TRANSFER & AUDIT SYSTEM
+// ============================================================================
+
+const DEFAULT_GCASH_CASHIN_SETTINGS = {
+  gcashAccountName: 'Buhkari House Official',
+  gcashNumber: '0917 000 0000',
+  gcashQrImageUrl: '',
+  paymentInstructions:
+    'Send the exact cash-in amount via GCash to the official Buhkari House account above, then upload a clear screenshot of your GCash receipt and enter your GCash reference number.',
+  minCashInAmount: 50,
+  maxCashInAmount: 50000,
+  enabled: true,
+};
+
+function sanitizeSafeId(raw: string, fallbackPrefix = 'id'): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+  return cleaned || `${fallbackPrefix}_${Date.now()}`;
+}
+
+async function appendWalletSecurityLogServer(entry: {
+  eventType: string;
+  severity: 'info' | 'warning' | 'critical';
+  actorUid: string;
+  sellerUid: string;
+  storeId: string;
+  relatedId: string;
+  amount: number;
+  message: string;
+}): Promise<void> {
+  const nowMs = Date.now();
+  const logId = sanitizeSafeId(`wsec_${nowMs}_${Math.random().toString(36).slice(2, 8)}`);
+  await db.collection('walletSecurityLogs').doc(logId).set({
+    logId,
+    eventType: entry.eventType,
+    severity: entry.severity,
+    actorUid: clampString(entry.actorUid, 128),
+    sellerUid: clampString(entry.sellerUid, 128),
+    storeId: clampString(entry.storeId, 128),
+    relatedId: clampString(entry.relatedId, 128),
+    amount: roundMoney(Number(entry.amount) || 0),
+    message: clampString(entry.message, 400),
+    createdAt: FieldValue.serverTimestamp(),
+    createdAtMs: nowMs,
+  });
+}
+
+/**
+ * 10A. CALLABLE: SELLER SUBMIT MANUAL GCASH CASH-IN REQUEST
+ * Creates a pending_verification request ONLY — never auto-credits Top-Up Balance.
+ */
+export const submitSellerCashInRequest = onCall(async (request) => {
+  const sellerUid = request.auth?.uid;
+  if (!sellerUid) {
+    throw new HttpsError('unauthenticated', 'Please sign in first.');
+  }
+  const data = (request.data || {}) as Record<string, unknown>;
+  const storeId = clampString(data.storeId, 128);
+  const requestedAmount = roundMoney(Number(data.requestedAmount) || 0);
+  const gcashReferenceNumber = clampString(data.gcashReferenceNumber, 80);
+  const paymentDate = clampString(data.paymentDate, 40);
+  const proofImageUrl = clampString(data.proofImageUrl, 1000);
+  const referenceNumber =
+    clampString(data.referenceNumber, 64) ||
+    `CIN-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+
+  if (!storeId) {
+    throw new HttpsError('invalid-argument', 'Store ID is required.');
+  }
+  if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+    throw new HttpsError('invalid-argument', 'Cash-in amount must be greater than ₱0.00.');
+  }
+  if (gcashReferenceNumber.length < 4) {
+    throw new HttpsError('invalid-argument', 'Please enter a valid GCash payment reference number.');
+  }
+  if (paymentDate.length < 4) {
+    throw new HttpsError('invalid-argument', 'Please provide the payment date.');
+  }
+  if (proofImageUrl.length < 4) {
+    throw new HttpsError('invalid-argument', 'Please upload a screenshot of your GCash payment receipt.');
+  }
+
+  const [storeSnap, gcashSnap, walletSnap] = await Promise.all([
+    db.collection('stores').doc(storeId).get(),
+    db.collection('gcashPaymentSettings').doc('default').get(),
+    db.collection('sellerWallets').doc(sellerUid).get(),
+  ]);
+
+  if (!storeSnap.exists) {
+    throw new HttpsError('not-found', 'Store record not found.');
+  }
+  const store = storeSnap.data() || {};
+  if (store.ownerUid !== sellerUid || store.approvalStatus !== 'APPROVED' || store.isActive !== true) {
+    throw new HttpsError('permission-denied', 'Only approved active partner sellers can submit Cash-In requests.');
+  }
+  if (walletSnap.exists && walletSnap.data()?.walletStatus !== 'active') {
+    throw new HttpsError('failed-precondition', 'Your Seller Wallet is currently suspended or inactive.');
+  }
+
+  const gcash = gcashSnap.exists ? (gcashSnap.data() || {}) : DEFAULT_GCASH_CASHIN_SETTINGS;
+  if (gcash.enabled === false) {
+    throw new HttpsError('failed-precondition', 'Manual GCash Cash-In is temporarily paused by Admin.');
+  }
+  const minAmt = Number(gcash.minCashInAmount) || DEFAULT_GCASH_CASHIN_SETTINGS.minCashInAmount;
+  const maxAmt = Number(gcash.maxCashInAmount) || DEFAULT_GCASH_CASHIN_SETTINGS.maxCashInAmount;
+  if (requestedAmount < minAmt || requestedAmount > maxAmt) {
+    throw new HttpsError(
+      'invalid-argument',
+      `Cash-In amount must be between ₱${formatPhpAmount(minAmt)} and ₱${formatPhpAmount(maxAmt)}.`
+    );
+  }
+
+  const nowMs = Date.now();
+  const requestId = sanitizeSafeId(`cinreq_${sellerUid.slice(0, 10)}_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`);
+  const storeName = clampString(store.name, 100) || 'Partner Store';
+  const sellerName = clampString(store.ownerName || request.auth?.token?.name, 100) || 'Partner Seller';
+  const sellerEmail = clampString(store.ownerEmail || request.auth?.token?.email, 160);
+
+  await db.collection('cashInRequests').doc(requestId).set({
+    requestId,
+    referenceNumber,
+    sellerUid,
+    sellerName,
+    sellerEmail,
+    storeId,
+    storeName,
+    requestedAmount,
+    gcashReferenceNumber,
+    paymentDate,
+    proofImageUrl,
+    gcashRecipientNameSnapshot: clampString(gcash.gcashAccountName, 120),
+    gcashRecipientNumberSnapshot: clampString(gcash.gcashNumber, 30),
+    status: 'pending_verification',
+    rejectionReason: '',
+    adminNote: '',
+    verifiedByAdminUid: '',
+    walletTransactionId: '',
+    verifiedAt: null,
+    verifiedAtMs: 0,
+    submittedAtMs: nowMs,
+    createdAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+
+  await Promise.allSettled([
+    emitSellerWalletNotification({
+      recipientUid: sellerUid,
+      storeId,
+      storeName,
+      type: 'cashin_submitted',
+      title: 'Cash-In Request Submitted',
+      message: `Your manual GCash cash-in of ₱${formatPhpAmount(requestedAmount)} (Ref: ${referenceNumber}) is pending Admin verification.`,
+      relatedOrderId: requestId,
+      orderNumber: referenceNumber,
+    }),
+    appendWalletSecurityLogServer({
+      eventType: 'cashin_submitted',
+      severity: 'info',
+      actorUid: sellerUid,
+      sellerUid,
+      storeId,
+      relatedId: requestId,
+      amount: requestedAmount,
+      message: `Manual GCash cash-in submitted for ₱${formatPhpAmount(requestedAmount)} (GCash Ref: ${gcashReferenceNumber}).`,
+    }),
+  ]);
+
+  return { requestId, referenceNumber, status: 'pending_verification' };
+});
+
+/**
+ * 10B. CALLABLE: ADMIN APPROVE CASH-IN REQUEST (ATOMIC, STRICT DUPLICATE-CREDIT PREVENTION)
+ */
+export const adminApproveCashInRequest = onCall(async (request) => {
+  const adminUid = await assertVerifiedAdminCallable(
+    request.auth as { uid: string; token?: Record<string, unknown> } | undefined
+  );
+  const data = (request.data || {}) as Record<string, unknown>;
+  const requestId = clampString(data.requestId, 128);
+  const adminNote = clampString(data.adminNote, 300);
+
+  if (!requestId) {
+    throw new HttpsError('invalid-argument', 'Cash-In requestId is required.');
+  }
+
+  const reqRef = db.collection('cashInRequests').doc(requestId);
+  const txId = sanitizeSafeId(`cin_${requestId}`);
+  const walletTxRef = db.collection('walletTransactions').doc(txId);
+  const nowMs = Date.now();
+
+  const result = await db.runTransaction(async (tx) => {
+    const [reqSnap, existingTxSnap] = await Promise.all([tx.get(reqRef), tx.get(walletTxRef)]);
+    if (!reqSnap.exists) {
+      throw new HttpsError('not-found', 'Cash-In request not found.');
+    }
+    const req = reqSnap.data() || {};
+    if (req.status !== 'pending_verification' || existingTxSnap.exists) {
+      throw new HttpsError(
+        'already-exists',
+        `This Cash-In request has already been processed (status: ${String(req.status || 'processed')}).`
+      );
+    }
+
+    const sellerUid = clampString(req.sellerUid, 128);
+    const storeId = clampString(req.storeId, 128);
+    const storeName = clampString(req.storeName, 100) || 'Partner Store';
+    const sellerName = clampString(req.sellerName, 100) || 'Partner Seller';
+    const sellerEmail = clampString(req.sellerEmail, 160);
+    const amount = roundMoney(Number(req.requestedAmount) || 0);
+    const referenceNumber = clampString(req.referenceNumber, 64);
+    const gcashReferenceNumber = clampString(req.gcashReferenceNumber, 80);
+
+    if (amount <= 0) {
+      throw new HttpsError('failed-precondition', 'Invalid cash-in amount.');
+    }
+
+    const walletRef = db.collection('sellerWallets').doc(sellerUid);
+    const walletSnap = await tx.get(walletRef);
+    const prevTopUp = walletSnap.exists ? roundMoney(Number(walletSnap.data()?.topUpBalance) || 0) : 0;
+    const prevTotalTopUps = walletSnap.exists ? roundMoney(Number(walletSnap.data()?.totalTopUps) || 0) : 0;
+    const nextTopUp = roundMoney(prevTopUp + amount);
+    const nextTotalTopUps = roundMoney(prevTotalTopUps + amount);
+
+    if (!walletSnap.exists) {
+      tx.set(walletRef, {
+        sellerUid,
+        storeId,
+        storeName,
+        sellerName,
+        sellerEmail,
+        availableBalance: 0,
+        topUpBalance: nextTopUp,
+        pendingBalance: 0,
+        totalEarnings: 0,
+        totalWithdrawals: 0,
+        totalCommissionPaid: 0,
+        totalTopUps: nextTotalTopUps,
+        totalPromoSpent: 0,
+        walletStatus: 'active',
+        suspensionReason: '',
+        lastTransactionId: txId,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    } else {
+      tx.update(walletRef, {
+        topUpBalance: nextTopUp,
+        totalTopUps: nextTotalTopUps,
+        lastTransactionId: txId,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    tx.set(walletTxRef, {
+      transactionId: txId,
+      sellerUid,
+      storeId,
+      storeName,
+      orderId: '',
+      orderNumber: referenceNumber,
+      withdrawalRequestId: '',
+      type: 'cash_in_credit',
+      amount,
+      grossAmount: amount,
+      commissionDeduction: 0,
+      previousBalance: prevTopUp,
+      newBalance: nextTopUp,
+      status: 'completed',
+      authorizedSource: 'admin_cashin_approval',
+      authorizedByUid: adminUid,
+      description: `Manual GCash Cash-In Verified (${referenceNumber} · GCash Ref: ${gcashReferenceNumber}).`,
+      payoutReference: gcashReferenceNumber,
+      walletBucket: 'topup',
+      sourceWallet: 'manual_gcash',
+      destinationWallet: 'topup',
+      cashInRequestId: requestId,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+
+    tx.update(reqRef, {
+      status: 'approved',
+      adminNote,
+      verifiedByAdminUid: adminUid,
+      walletTransactionId: txId,
+      verifiedAt: FieldValue.serverTimestamp(),
+      verifiedAtMs: nowMs,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    const auditId = sanitizeSafeId(`aud_cin_app_${requestId}`);
+    tx.set(db.collection('walletAuditLogs').doc(auditId), {
+      logId: auditId,
+      action: 'cashin_approved',
+      adminUid,
+      sellerUid,
+      storeId,
+      relatedId: requestId,
+      amount,
+      previousBalance: prevTopUp,
+      newBalance: nextTopUp,
+      reason: adminNote || `Approved manual GCash cash-in (${referenceNumber} · GCash Ref: ${gcashReferenceNumber}).`,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+
+    return { sellerUid, storeId, storeName, amount, prevTopUp, nextTopUp, referenceNumber, txId };
+  });
+
+  await Promise.allSettled([
+    emitSellerWalletNotification({
+      recipientUid: result.sellerUid,
+      storeId: result.storeId,
+      storeName: result.storeName,
+      type: 'cashin_approved',
+      title: 'Cash-In Approved & Credited',
+      message: `₱${formatPhpAmount(result.amount)} has been verified and credited to your Top-Up Balance (Ref: ${result.referenceNumber}). New Top-Up Balance: ₱${formatPhpAmount(result.nextTopUp)}.`,
+      relatedOrderId: requestId,
+      orderNumber: result.referenceNumber,
+    }),
+    appendWalletSecurityLogServer({
+      eventType: 'cashin_approved',
+      severity: 'info',
+      actorUid: adminUid,
+      sellerUid: result.sellerUid,
+      storeId: result.storeId,
+      relatedId: requestId,
+      amount: result.amount,
+      message: `Admin approved Cash-In ${result.referenceNumber} for ₱${formatPhpAmount(result.amount)}. Top-Up Balance: ₱${formatPhpAmount(result.prevTopUp)} -> ₱${formatPhpAmount(result.nextTopUp)}.`,
+    }),
+  ]);
+
+  return result;
+});
+
+/**
+ * 10C. CALLABLE: ADMIN REJECT CASH-IN REQUEST (NEVER CREDITS BALANCE)
+ */
+export const adminRejectCashInRequest = onCall(async (request) => {
+  const adminUid = await assertVerifiedAdminCallable(
+    request.auth as { uid: string; token?: Record<string, unknown> } | undefined
+  );
+  const data = (request.data || {}) as Record<string, unknown>;
+  const requestId = clampString(data.requestId, 128);
+  const rejectionReason = clampString(data.rejectionReason, 300);
+  const adminNote = clampString(data.adminNote, 300);
+
+  if (!requestId) {
+    throw new HttpsError('invalid-argument', 'Cash-In requestId is required.');
+  }
+  if (rejectionReason.length < 4) {
+    throw new HttpsError('invalid-argument', 'Please enter a clear rejection reason (at least 4 characters).');
+  }
+
+  const reqRef = db.collection('cashInRequests').doc(requestId);
+  const nowMs = Date.now();
+
+  const result = await db.runTransaction(async (tx) => {
+    const reqSnap = await tx.get(reqRef);
+    if (!reqSnap.exists) {
+      throw new HttpsError('not-found', 'Cash-In request not found.');
+    }
+    const req = reqSnap.data() || {};
+    if (req.status !== 'pending_verification') {
+      throw new HttpsError('already-exists', `This Cash-In request is already ${String(req.status)}.`);
+    }
+
+    const sellerUid = clampString(req.sellerUid, 128);
+    const storeId = clampString(req.storeId, 128);
+    const storeName = clampString(req.storeName, 100) || 'Partner Store';
+    const amount = roundMoney(Number(req.requestedAmount) || 0);
+    const referenceNumber = clampString(req.referenceNumber, 64);
+
+    tx.update(reqRef, {
+      status: 'rejected',
+      rejectionReason,
+      adminNote,
+      verifiedByAdminUid: adminUid,
+      walletTransactionId: '',
+      verifiedAt: FieldValue.serverTimestamp(),
+      verifiedAtMs: nowMs,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    const auditId = sanitizeSafeId(`aud_cin_rej_${requestId}`);
+    tx.set(db.collection('walletAuditLogs').doc(auditId), {
+      logId: auditId,
+      action: 'cashin_rejected',
+      adminUid,
+      sellerUid,
+      storeId,
+      relatedId: requestId,
+      amount,
+      previousBalance: 0,
+      newBalance: 0,
+      reason: rejectionReason,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+
+    return { sellerUid, storeId, storeName, amount, referenceNumber };
+  });
+
+  await Promise.allSettled([
+    emitSellerWalletNotification({
+      recipientUid: result.sellerUid,
+      storeId: result.storeId,
+      storeName: result.storeName,
+      type: 'cashin_rejected',
+      title: 'Cash-In Request Rejected',
+      message: `Your Cash-In request of ₱${formatPhpAmount(result.amount)} (Ref: ${result.referenceNumber}) was rejected. Reason: ${rejectionReason}`,
+      relatedOrderId: requestId,
+      orderNumber: result.referenceNumber,
+    }),
+    appendWalletSecurityLogServer({
+      eventType: 'cashin_rejected',
+      severity: 'warning',
+      actorUid: adminUid,
+      sellerUid: result.sellerUid,
+      storeId: result.storeId,
+      relatedId: requestId,
+      amount: result.amount,
+      message: `Admin rejected Cash-In ${result.referenceNumber} (₱${formatPhpAmount(result.amount)}). Reason: ${rejectionReason}`,
+    }),
+  ]);
+
+  return { requestId, status: 'rejected' };
+});
+
+/**
+ * 10D. CALLABLE: ATOMIC SELLER TRANSFER FROM EARNING BALANCE -> TOP-UP BALANCE
+ */
+export const transferEarningToTopUp = onCall(async (request) => {
+  const sellerUid = request.auth?.uid;
+  if (!sellerUid) {
+    throw new HttpsError('unauthenticated', 'Please sign in first.');
+  }
+  const data = (request.data || {}) as Record<string, unknown>;
+  const amount = roundMoney(Number(data.amount) || 0);
+  const idempotencyKey = sanitizeSafeId(
+    clampString(data.idempotencyKey, 80) || `${sellerUid.slice(0, 8)}_${Date.now().toString(36)}`
+  );
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new HttpsError('invalid-argument', 'Transfer amount must be greater than ₱0.00.');
+  }
+
+  const outTxId = sanitizeSafeId(`xout_${idempotencyKey}`);
+  const inTxId = sanitizeSafeId(`xin_${idempotencyKey}`);
+  const walletRef = db.collection('sellerWallets').doc(sellerUid);
+  const outTxRef = db.collection('walletTransactions').doc(outTxId);
+  const inTxRef = db.collection('walletTransactions').doc(inTxId);
+  const nowMs = Date.now();
+
+  // Check pending (unreserved) withdrawal requests so sellers cannot double-spend pending payout funds
+  const pendingWithdrawalsSnap = await db
+    .collection('withdrawalRequests')
+    .where('sellerUid', '==', sellerUid)
+    .where('status', '==', 'pending')
+    .get();
+  const pendingUnreserved = roundMoney(
+    pendingWithdrawalsSnap.docs.reduce((sum, d) => sum + (Number(d.data()?.requestedAmount) || 0), 0)
+  );
+
+  const result = await db.runTransaction(async (tx) => {
+    const [walletSnap, existingInSnap] = await Promise.all([tx.get(walletRef), tx.get(inTxRef)]);
+    if (existingInSnap.exists) {
+      const ex = existingInSnap.data() || {};
+      return {
+        deduplicated: true,
+        transferId: inTxId,
+        amount: roundMoney(Number(ex.amount) || amount),
+        newEarningBalance: roundMoney(Number(walletSnap.data()?.availableBalance) || 0),
+        newTopUpBalance: roundMoney(Number(ex.newBalance) || 0),
+        storeId: clampString(ex.storeId, 128),
+        storeName: clampString(ex.storeName, 100),
+      };
+    }
+
+    if (!walletSnap.exists) {
+      throw new HttpsError('failed-precondition', 'Seller Wallet not found.');
+    }
+    const wallet = walletSnap.data() || {};
+    if (wallet.walletStatus !== 'active') {
+      throw new HttpsError('failed-precondition', 'Your Seller Wallet is not active.');
+    }
+
+    const storeId = clampString(wallet.storeId, 128);
+    const storeSnap = await tx.get(db.collection('stores').doc(storeId));
+    if (
+      !storeSnap.exists ||
+      storeSnap.data()?.ownerUid !== sellerUid ||
+      storeSnap.data()?.approvalStatus !== 'APPROVED' ||
+      storeSnap.data()?.isActive !== true
+    ) {
+      throw new HttpsError('permission-denied', 'Only approved active partner stores can transfer wallet balances.');
+    }
+
+    const prevEarning = roundMoney(Number(wallet.availableBalance) || 0);
+    const prevTopUp = roundMoney(Number(wallet.topUpBalance) || 0);
+    const transferableEarning = roundMoney(Math.max(0, prevEarning - pendingUnreserved));
+
+    if (amount > transferableEarning) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Insufficient transferable Earning Balance. Available to transfer: ₱${formatPhpAmount(transferableEarning)} (excluding ₱${formatPhpAmount(pendingUnreserved)} in pending withdrawal requests).`
+      );
+    }
+
+    const nextEarning = roundMoney(prevEarning - amount);
+    const nextTopUp = roundMoney(prevTopUp + amount);
+    const storeName = clampString(wallet.storeName || storeSnap.data()?.name, 100) || 'Partner Store';
+
+    tx.update(walletRef, {
+      availableBalance: nextEarning,
+      topUpBalance: nextTopUp,
+      lastTransactionId: inTxId,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    tx.set(outTxRef, {
+      transactionId: outTxId,
+      sellerUid,
+      storeId,
+      storeName,
+      orderId: '',
+      orderNumber: '',
+      withdrawalRequestId: '',
+      type: 'earning_to_topup_out',
+      amount: -amount,
+      grossAmount: amount,
+      commissionDeduction: 0,
+      previousBalance: prevEarning,
+      newBalance: nextEarning,
+      status: 'completed',
+      authorizedSource: 'seller_earning_transfer',
+      authorizedByUid: sellerUid,
+      description: `Transferred ₱${formatPhpAmount(amount)} from Earning Balance to Top-Up Balance.`,
+      payoutReference: inTxId,
+      walletBucket: 'earning',
+      sourceWallet: 'earning',
+      destinationWallet: 'topup',
+      idempotencyKey,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs,
+    });
+
+    tx.set(inTxRef, {
+      transactionId: inTxId,
+      sellerUid,
+      storeId,
+      storeName,
+      orderId: '',
+      orderNumber: '',
+      withdrawalRequestId: '',
+      type: 'earning_to_topup_in',
+      amount,
+      grossAmount: amount,
+      commissionDeduction: 0,
+      previousBalance: prevTopUp,
+      newBalance: nextTopUp,
+      status: 'completed',
+      authorizedSource: 'seller_earning_transfer',
+      authorizedByUid: sellerUid,
+      description: `Received ₱${formatPhpAmount(amount)} top-up transfer from Earning Balance.`,
+      payoutReference: outTxId,
+      walletBucket: 'topup',
+      sourceWallet: 'earning',
+      destinationWallet: 'topup',
+      idempotencyKey,
+      createdAt: FieldValue.serverTimestamp(),
+      createdAtMs: nowMs + 1,
+    });
+
+    return {
+      deduplicated: false,
+      transferId: inTxId,
+      amount,
+      newEarningBalance: nextEarning,
+      newTopUpBalance: nextTopUp,
+      storeId,
+      storeName,
+    };
+  });
+
+  if (!result.deduplicated) {
+    await Promise.allSettled([
+      emitSellerWalletNotification({
+        recipientUid: sellerUid,
+        storeId: result.storeId,
+        storeName: result.storeName,
+        type: 'wallet_transfer_completed',
+        title: 'Earning-to-Top-Up Transfer Completed',
+        message: `₱${formatPhpAmount(result.amount)} was transferred from your Earning Balance to your Top-Up Balance. New Top-Up Balance: ₱${formatPhpAmount(result.newTopUpBalance)}.`,
+        relatedOrderId: result.transferId,
+        orderNumber: '',
+      }),
+      appendWalletSecurityLogServer({
+        eventType: 'earning_to_topup_transfer',
+        severity: 'info',
+        actorUid: sellerUid,
+        sellerUid,
+        storeId: result.storeId,
+        relatedId: result.transferId,
+        amount: result.amount,
+        message: `Seller transferred ₱${formatPhpAmount(result.amount)} from Earning Balance to Top-Up Balance.`,
+      }),
+    ]);
+  }
+
+  return result;
+});
+
+/**
+ * 10E. CALLABLE: ADMIN UPDATE OFFICIAL GCASH PAYMENT SETTINGS
+ */
+export const adminUpdateGcashPaymentSettings = onCall(async (request) => {
+  const adminUid = await assertVerifiedAdminCallable(
+    request.auth as { uid: string; token?: Record<string, unknown> } | undefined
+  );
+  const data = (request.data || {}) as Record<string, unknown>;
+  const gcashAccountName = clampString(data.gcashAccountName, 120);
+  const gcashNumber = clampString(data.gcashNumber, 24);
+  const gcashQrImageUrl = clampString(data.gcashQrImageUrl, 1000);
+  const paymentInstructions = clampString(data.paymentInstructions, 800);
+  const minCashInAmount = roundMoney(Number(data.minCashInAmount) || 0);
+  const maxCashInAmount = roundMoney(Number(data.maxCashInAmount) || 0);
+  const enabled = data.enabled !== false;
+
+  if (gcashAccountName.length < 2) {
+    throw new HttpsError('invalid-argument', 'GCash account holder name is required.');
+  }
+  if (gcashNumber.length < 7) {
+    throw new HttpsError('invalid-argument', 'Valid GCash mobile number is required.');
+  }
+  if (minCashInAmount <= 0 || maxCashInAmount < minCashInAmount) {
+    throw new HttpsError('invalid-argument', 'Maximum Cash-In amount must be >= Minimum Cash-In amount.');
+  }
+
+  const nowMs = Date.now();
+  await db.collection('gcashPaymentSettings').doc('default').set({
+    settingId: 'default',
+    gcashAccountName,
+    gcashNumber,
+    gcashQrImageUrl,
+    paymentInstructions,
+    minCashInAmount,
+    maxCashInAmount,
+    enabled,
+    updatedByAdminUid: adminUid,
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+
+  const auditId = sanitizeSafeId(`aud_gcash_${nowMs}`);
+  await db.collection('walletAuditLogs').doc(auditId).set({
+    logId: auditId,
+    action: 'gcash_settings_updated',
+    adminUid,
+    sellerUid: '',
+    storeId: '',
+    relatedId: 'default',
+    amount: 0,
+    previousBalance: 0,
+    newBalance: 0,
+    reason: `Updated official GCash payment details (${gcashAccountName} · ${gcashNumber}; limits ₱${formatPhpAmount(minCashInAmount)}–₱${formatPhpAmount(maxCashInAmount)}; ${enabled ? 'enabled' : 'disabled'}).`,
+    createdAt: FieldValue.serverTimestamp(),
+    createdAtMs: nowMs,
+  });
+
+  return { ok: true };
+});
+
+/**
+ * 10F. AUTOMATED WALLET BALANCE RECONCILIATION (READ-ONLY AUDIT — NEVER OVERWRITES BALANCES)
+ */
+async function executeWalletReconciliationReport(
+  triggeredByUid: string,
+  triggerSource: 'admin_manual' | 'scheduled_function'
+) {
+  const [walletsSnap, txSnap] = await Promise.all([
+    db.collection('sellerWallets').get(),
+    db.collection('walletTransactions').get(),
+  ]);
+
+  const txBySeller = new Map<string, Array<Record<string, unknown>>>();
+  for (const d of txSnap.docs) {
+    const row = d.data() || {};
+    const uid = clampString(row.sellerUid, 128);
+    if (!uid) continue;
+    const list = txBySeller.get(uid) || [];
+    list.push({ ...row, transactionId: d.id });
+    txBySeller.set(uid, list);
+  }
+
+  const discrepancies: Array<Record<string, unknown>> = [];
+
+  for (const wDoc of walletsSnap.docs) {
+    const w = wDoc.data() || {};
+    const sellerUid = wDoc.id;
+    const storeId = clampString(w.storeId, 128);
+    const storeName = clampString(w.storeName, 100) || 'Partner Store';
+    const sellerName = clampString(w.sellerName, 100) || 'Partner Seller';
+    const recordedEarning = roundMoney(Number(w.availableBalance) || 0);
+    const recordedTopUp = roundMoney(Number(w.topUpBalance) || 0);
+
+    const txs = txBySeller.get(sellerUid) || [];
+    let ledgerEarning = 0;
+    let ledgerTopUp = 0;
+    const seenCashInRefs = new Set<string>();
+
+    for (const tx of txs) {
+      const txType = clampString(tx.type, 40);
+      const txBucket = clampString(tx.walletBucket, 20);
+      const amt = roundMoney(Number(tx.amount) || 0);
+
+      if (txType === 'cash_in_credit') {
+        const cinId = clampString(tx.cashInRequestId, 128);
+        if (cinId && seenCashInRefs.has(cinId)) {
+          discrepancies.push({
+            sellerUid,
+            storeId,
+            storeName,
+            sellerName,
+            walletBucket: 'topup',
+            recordedBalance: recordedTopUp,
+            ledgerExpectedBalance: roundMoney(ledgerTopUp),
+            difference: amt,
+            issueType: 'duplicate_credit',
+            details: `Duplicate cash_in_credit ledger entry detected for Cash-In request ${cinId}.`,
+          });
+        }
+        if (cinId) seenCashInRefs.add(cinId);
+        ledgerTopUp = roundMoney(ledgerTopUp + amt);
+      } else if (txType === 'earning_to_topup_in' || txType === 'topup_adjustment') {
+        ledgerTopUp = roundMoney(ledgerTopUp + amt);
+      } else if (txType === 'featured_menu_fee') {
+        // Legacy featured fees before walletBucket='topup' were deducted from earning balance
+        if (txBucket === 'topup') {
+          ledgerTopUp = roundMoney(ledgerTopUp + amt);
+        } else {
+          ledgerEarning = roundMoney(ledgerEarning + amt);
+        }
+      } else if (
+        txType === 'order_earnings' ||
+        txType === 'withdrawal_reservation' ||
+        txType === 'withdrawal_refund' ||
+        txType === 'admin_adjustment' ||
+        txType === 'earning_to_topup_out' ||
+        txType === 'commission_refund'
+      ) {
+        // Note: commission_deduction & withdrawal_payment do not change availableBalance directly
+        ledgerEarning = roundMoney(ledgerEarning + amt);
+      }
+    }
+
+    if (recordedEarning < 0) {
+      discrepancies.push({
+        sellerUid,
+        storeId,
+        storeName,
+        sellerName,
+        walletBucket: 'earning',
+        recordedBalance: recordedEarning,
+        ledgerExpectedBalance: ledgerEarning,
+        difference: roundMoney(recordedEarning - ledgerEarning),
+        issueType: 'negative_balance',
+        details: `Negative Earning Balance detected (₱${formatPhpAmount(recordedEarning)}).`,
+      });
+    }
+    if (recordedTopUp < 0) {
+      discrepancies.push({
+        sellerUid,
+        storeId,
+        storeName,
+        sellerName,
+        walletBucket: 'topup',
+        recordedBalance: recordedTopUp,
+        ledgerExpectedBalance: ledgerTopUp,
+        difference: roundMoney(recordedTopUp - ledgerTopUp),
+        issueType: 'negative_balance',
+        details: `Negative Top-Up Balance detected (₱${formatPhpAmount(recordedTopUp)}).`,
+      });
+    }
+    if (Math.abs(recordedEarning - ledgerEarning) > 0.05) {
+      discrepancies.push({
+        sellerUid,
+        storeId,
+        storeName,
+        sellerName,
+        walletBucket: 'earning',
+        recordedBalance: recordedEarning,
+        ledgerExpectedBalance: ledgerEarning,
+        difference: roundMoney(recordedEarning - ledgerEarning),
+        issueType: txs.length === 0 ? 'missing_transaction' : 'balance_mismatch',
+        details: `Recorded Earning Balance (₱${formatPhpAmount(recordedEarning)}) differs from ledger sum (₱${formatPhpAmount(ledgerEarning)}).`,
+      });
+    }
+    if (Math.abs(recordedTopUp - ledgerTopUp) > 0.05) {
+      discrepancies.push({
+        sellerUid,
+        storeId,
+        storeName,
+        sellerName,
+        walletBucket: 'topup',
+        recordedBalance: recordedTopUp,
+        ledgerExpectedBalance: ledgerTopUp,
+        difference: roundMoney(recordedTopUp - ledgerTopUp),
+        issueType: txs.length === 0 ? 'missing_transaction' : 'balance_mismatch',
+        details: `Recorded Top-Up Balance (₱${formatPhpAmount(recordedTopUp)}) differs from ledger sum (₱${formatPhpAmount(ledgerTopUp)}).`,
+      });
+    }
+  }
+
+  const nowMs = Date.now();
+  const reportId = sanitizeSafeId(`recon_${nowMs}`);
+  const status = discrepancies.length === 0 ? 'healthy' : 'discrepancies_found';
+  const summary =
+    discrepancies.length === 0
+      ? `All ${walletsSnap.size} seller wallets match ${txSnap.size} ledger transactions with zero discrepancies.`
+      : `Flagged ${discrepancies.length} potential balance discrepancy(ies) across ${walletsSnap.size} seller wallets for Admin review. No balances were auto-overwritten.`;
+
+  const reportDoc = {
+    reportId,
+    triggeredByUid,
+    triggerSource,
+    walletsChecked: walletsSnap.size,
+    transactionsChecked: txSnap.size,
+    discrepancyCount: discrepancies.length,
+    status,
+    summary,
+    discrepancies: discrepancies.slice(0, 100),
+    createdAt: FieldValue.serverTimestamp(),
+    createdAtMs: nowMs,
+  };
+
+  await db.collection('walletReconciliationReports').doc(reportId).set(reportDoc);
+
+  if (discrepancies.length > 0) {
+    await appendWalletSecurityLogServer({
+      eventType: 'reconciliation_alert',
+      severity: 'critical',
+      actorUid: triggeredByUid,
+      sellerUid: '',
+      storeId: '',
+      relatedId: reportId,
+      amount: 0,
+      message: summary,
+    });
+  }
+
+  return reportDoc;
+}
+
+export const runWalletBalanceReconciliation = onCall(async (request) => {
+  const adminUid = await assertVerifiedAdminCallable(
+    request.auth as { uid: string; token?: Record<string, unknown> } | undefined
+  );
+  return executeWalletReconciliationReport(adminUid, 'admin_manual');
+});
+
+export const scheduledWalletBalanceReconciliation = onSchedule(
+  {
+    schedule: 'every 24 hours',
+    timeZone: 'Asia/Manila',
+  },
+  async () => {
+    await executeWalletReconciliationReport('system_scheduler', 'scheduled_function');
+  }
+);
+
+

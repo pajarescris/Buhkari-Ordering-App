@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BadgePercent,
   Banknote,
+  BarChart3,
   Bell,
   CheckCircle2,
   Copy,
@@ -27,7 +29,19 @@ import {
   sendRiderInstructionBroadcast,
   sendRiderPasswordReset,
 } from '../lib/riderService';
-import { FIELD_LIMITS, type Order, type Rider, type RiderCodCollection } from '../types';
+import {
+  subscribeToAllDeliveryFeeTransactions,
+  subscribeToRiderCommissionSettings,
+} from '../lib/riderCommissionService';
+import { AdminRiderDeliveryFeePanel } from './AdminRiderDeliveryFeePanel';
+import {
+  FIELD_LIMITS,
+  type Order,
+  type Rider,
+  type RiderCodCollection,
+  type RiderCommissionSetting,
+  type RiderDeliveryFeeTransaction,
+} from '../types';
 
 interface AdminRiderManagementPanelProps {
   riders: Rider[];
@@ -91,6 +105,30 @@ export function AdminRiderManagementPanel({
   const [reconcileTarget, setReconcileTarget] = useState<RiderCodCollection | null>(null);
   const [reconcileStatus, setReconcileStatus] = useState<'verified' | 'discrepancy'>('verified');
   const [reconcileNote, setReconcileNote] = useState('');
+
+  // Sub-section navigation inside the Riders section
+  const [activeSubTab, setActiveSubTab] = useState<'fleet' | 'fee_reports' | 'commission_settings'>(
+    'fleet'
+  );
+  const [commissionSettings, setCommissionSettings] = useState<
+    Record<string, RiderCommissionSetting>
+  >({});
+  const [deliveryFeeTransactions, setDeliveryFeeTransactions] = useState<
+    RiderDeliveryFeeTransaction[]
+  >([]);
+
+  useEffect(() => {
+    const unsubSettings = subscribeToRiderCommissionSettings((map) => {
+      setCommissionSettings(map);
+    });
+    const unsubTransactions = subscribeToAllDeliveryFeeTransactions((list) => {
+      setDeliveryFeeTransactions(list);
+    });
+    return () => {
+      unsubSettings();
+      unsubTransactions();
+    };
+  }, []);
 
   const suggestedRiderId = useMemo(() => generateUniqueRiderId(riders), [riders]);
   const activeRiders = useMemo(() => riders.filter((r) => r.isActive), [riders]);
@@ -367,6 +405,75 @@ export function AdminRiderManagementPanel({
         </div>
       </div>
 
+      {/* Sub-Navigation Switcher inside Riders Section */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-zinc-200 pb-3">
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('fleet')}
+          className={`min-h-[40px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-2 transition-colors ${
+            activeSubTab === 'fleet'
+              ? 'bg-[#141416] text-white'
+              : 'bg-white border border-zinc-200 text-zinc-700 hover:bg-zinc-50'
+          }`}
+        >
+          <Truck className="w-4 h-4" />
+          <span>Fleet &amp; COD Reconciliation</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('fee_reports')}
+          className={`min-h-[40px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-2 transition-colors ${
+            activeSubTab === 'fee_reports'
+              ? 'bg-[#991B1B] text-white'
+              : 'bg-white border border-zinc-200 text-zinc-700 hover:bg-zinc-50'
+          }`}
+        >
+          <BarChart3 className="w-4 h-4" />
+          <span>Delivery Fee Reports &amp; History</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('commission_settings')}
+          className={`min-h-[40px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-2 transition-colors ${
+            activeSubTab === 'commission_settings'
+              ? 'bg-[#991B1B] text-white'
+              : 'bg-white border border-zinc-200 text-zinc-700 hover:bg-zinc-50'
+          }`}
+        >
+          <BadgePercent className="w-4 h-4" />
+          <span>Commission Settings</span>
+        </button>
+      </div>
+
+      {activeSubTab === 'fee_reports' && (
+        <AdminRiderDeliveryFeePanel
+          mode="reports"
+          riders={riders}
+          orders={orders}
+          codCollections={codCollections}
+          commissionSettings={commissionSettings}
+          transactions={deliveryFeeTransactions}
+          adminUid={adminUid}
+          onNotify={onNotify}
+          onOpenSettingsTab={() => setActiveSubTab('commission_settings')}
+        />
+      )}
+
+      {activeSubTab === 'commission_settings' && (
+        <AdminRiderDeliveryFeePanel
+          mode="settings"
+          riders={riders}
+          orders={orders}
+          codCollections={codCollections}
+          commissionSettings={commissionSettings}
+          transactions={deliveryFeeTransactions}
+          adminUid={adminUid}
+          onNotify={onNotify}
+        />
+      )}
+
+      {activeSubTab === 'fleet' && (
+      <>
       {/* Main Grid: Account Creation Form + Registered Riders List */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Create / Edit Individual Rider Account */}
@@ -938,6 +1045,8 @@ export function AdminRiderManagementPanel({
           </div>
         )}
       </section>
+      </>
+      )}
 
       {/* ================= RIDER STATS & HISTORY MODAL ================= */}
       {inspectRider && (
@@ -973,21 +1082,41 @@ export function AdminRiderManagementPanel({
               const codTotal = rOrders
                 .filter((o) => o.paymentStatus === 'collected')
                 .reduce((s, o) => s + Number(o.codCollectedAmount ?? o.totalAmount ?? 0), 0);
+              const rFeeTxs = deliveryFeeTransactions.filter(
+                (tx) => tx.riderDocId === inspectRider.id
+              );
+              const riderFeeEarnings = rFeeTxs.reduce((s, tx) => s + Number(tx.riderEarnings || 0), 0);
+              const platformFeeComm = rFeeTxs.reduce(
+                (s, tx) => s + Number(tx.platformCommission || 0),
+                0
+              );
 
               return (
                 <>
-                  <div className="grid grid-cols-3 gap-3 text-center">
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-center">
                     <div className="rounded-xl bg-zinc-50 border border-zinc-200 p-3">
-                      <p className="text-[11px] text-zinc-500">Total Assigned</p>
-                      <p className="text-xl font-bold text-zinc-900 tabular-nums">{rOrders.length}</p>
+                      <p className="text-[11px] text-zinc-500">Assigned</p>
+                      <p className="text-lg font-bold text-zinc-900 tabular-nums">{rOrders.length}</p>
                     </div>
                     <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3">
                       <p className="text-[11px] text-emerald-700">Delivered</p>
-                      <p className="text-xl font-bold text-emerald-800 tabular-nums">{delivered.length}</p>
+                      <p className="text-lg font-bold text-emerald-800 tabular-nums">{delivered.length}</p>
+                    </div>
+                    <div className="rounded-xl bg-zinc-50 border border-zinc-200 p-3">
+                      <p className="text-[11px] text-zinc-500">COD Collected</p>
+                      <p className="text-base font-bold text-zinc-900 tabular-nums">{formatPHP(codTotal)}</p>
+                    </div>
+                    <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3">
+                      <p className="text-[11px] text-emerald-700">Rider Earnings</p>
+                      <p className="text-base font-bold text-emerald-800 tabular-nums">
+                        {formatPHP(riderFeeEarnings)}
+                      </p>
                     </div>
                     <div className="rounded-xl bg-amber-50 border border-amber-200 p-3">
-                      <p className="text-[11px] text-amber-800">COD Collected</p>
-                      <p className="text-lg font-bold text-amber-900 tabular-nums">{formatPHP(codTotal)}</p>
+                      <p className="text-[11px] text-amber-800">Platform Comm.</p>
+                      <p className="text-base font-bold text-amber-900 tabular-nums">
+                        {formatPHP(platformFeeComm)}
+                      </p>
                     </div>
                   </div>
 

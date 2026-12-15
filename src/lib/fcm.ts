@@ -14,12 +14,23 @@ export interface ForegroundPushPayload {
   title: string;
   body: string;
   dedupeKey: string;
-  actionTarget: 'orders' | 'messages' | 'promotions' | 'account' | 'menu' | 'notifications';
-  notificationType: 'order' | 'message' | 'promotion' | 'account';
+  actionTarget:
+    | 'orders'
+    | 'messages'
+    | 'promotions'
+    | 'account'
+    | 'menu'
+    | 'notifications'
+    | 'seller'
+    | 'seller_messages';
+  notificationType: 'order' | 'message' | 'promotion' | 'account' | 'customer_message' | 'seller_message';
   relatedOrderId?: string;
   relatedPromotionId?: string;
   customerId?: string;
   notificationId?: string;
+  conversationId?: string;
+  storeId?: string;
+  portal?: 'customer' | 'seller' | 'admin';
 }
 
 export interface PushSetupResult {
@@ -33,11 +44,22 @@ export interface NativeDeviceNotificationInput {
   title: string;
   body: string;
   dedupeKey?: string;
-  actionTarget?: 'orders' | 'messages' | 'promotions' | 'account' | 'menu' | 'notifications';
+  actionTarget?:
+    | 'orders'
+    | 'messages'
+    | 'promotions'
+    | 'account'
+    | 'menu'
+    | 'notifications'
+    | 'seller'
+    | 'seller_messages';
   relatedOrderId?: string;
   relatedPromotionId?: string;
   customerId?: string;
   notificationId?: string;
+  conversationId?: string;
+  storeId?: string;
+  portal?: 'customer' | 'seller' | 'admin';
   channelId?: string;
 }
 
@@ -267,6 +289,9 @@ export async function showNativeDeviceNotification(
             promotionId: input.relatedPromotionId || '',
             customerId: input.customerId || '',
             notificationId: input.notificationId || '',
+            conversationId: input.conversationId || '',
+            storeId: input.storeId || '',
+            portal: input.portal || '',
           },
         },
       ],
@@ -323,7 +348,7 @@ async function tryRegisterNativeFcmToken(): Promise<string | null> {
 }
 
 export async function registerDeviceForPush(
-  role: 'customer' | 'admin' | 'rider'
+  role: 'customer' | 'admin' | 'rider' | 'seller'
 ): Promise<PushSetupResult> {
   // 1. Native Android Capacitor App (LocalNotifications + optional FCM PushNotifications)
   if (isNativeAndroidApp()) {
@@ -354,7 +379,7 @@ export async function registerDeviceForPush(
           platform: 'android',
           appPackage: 'com.buhkarihouse.admin',
         });
-      } else if (role === 'customer' && fcmToken) {
+      } else if ((role === 'customer' || role === 'seller') && fcmToken) {
         await saveCustomerFcmTokenToFirestore({
           token: fcmToken,
           platform: 'android',
@@ -476,7 +501,7 @@ export async function registerDeviceForPush(
         platform: 'web',
         appPackage: 'web',
       });
-    } else if (role === 'customer') {
+    } else if (role === 'customer' || role === 'seller') {
       await saveCustomerFcmTokenToFirestore({
         token,
         platform: 'web',
@@ -597,6 +622,9 @@ export function subscribeToForegroundPush(
     promotionId?: string;
     customerId?: string;
     notificationId?: string;
+    conversationId?: string;
+    storeId?: string;
+    portal?: 'customer' | 'seller' | 'admin';
   }) => void
 ): () => void {
   let unsubFcm: (() => void) | null = null;
@@ -614,6 +642,9 @@ export function subscribeToForegroundPush(
         promotionId: extra.promotionId || undefined,
         customerId: extra.customerId || undefined,
         notificationId: extra.notificationId || undefined,
+        conversationId: extra.conversationId || undefined,
+        storeId: extra.storeId || undefined,
+        portal: (extra.portal as 'customer' | 'seller' | 'admin' | undefined) || undefined,
       });
     })
       .then((h) => {
@@ -644,6 +675,9 @@ export function subscribeToForegroundPush(
           relatedPromotionId: data.relatedPromotionId || undefined,
           customerId: data.customerId || undefined,
           notificationId: data.notificationId || undefined,
+          conversationId: data.conversationId || undefined,
+          storeId: data.storeId || undefined,
+          portal: (data.portal as 'customer' | 'seller' | 'admin' | undefined) || undefined,
         });
       })
         .then((h) => {
@@ -661,6 +695,9 @@ export function subscribeToForegroundPush(
           promotionId: data.relatedPromotionId || data.promotionId || undefined,
           customerId: data.customerId || undefined,
           notificationId: data.notificationId || undefined,
+          conversationId: data.conversationId || undefined,
+          storeId: data.storeId || undefined,
+          portal: (data.portal as 'customer' | 'seller' | 'admin' | undefined) || undefined,
         });
       })
         .then((h) => {
@@ -681,6 +718,9 @@ export function subscribeToForegroundPush(
           promotionId?: string;
           customerId?: string;
           notificationId?: string;
+          conversationId?: string;
+          storeId?: string;
+          portal?: 'customer' | 'seller' | 'admin';
         }
       | undefined;
     if (data?.type === 'BUHKARI_NOTIFICATION_NAVIGATE' && data.tab && onNavigate) {
@@ -690,6 +730,9 @@ export function subscribeToForegroundPush(
         promotionId: data.promotionId,
         customerId: data.customerId,
         notificationId: data.notificationId,
+        conversationId: data.conversationId,
+        storeId: data.storeId,
+        portal: data.portal,
       });
     }
   };
@@ -723,6 +766,9 @@ export function subscribeToForegroundPush(
             relatedPromotionId: data.relatedPromotionId || undefined,
             customerId: data.customerId || undefined,
             notificationId: data.notificationId || undefined,
+            conversationId: data.conversationId || undefined,
+            storeId: data.storeId || undefined,
+            portal: (data.portal as 'customer' | 'seller' | 'admin' | undefined) || undefined,
           });
         });
       })

@@ -604,6 +604,9 @@ export async function syncCustomerOrderToSharedFirestore(
     orderId: order.id,
     orderNumber: order.orderNumber,
     idempotencyKey: order.id,
+    storeId: 'buhkari_house',
+    storeName: 'BUHKARI HOUSE',
+    storeOwnerUid: '',
     customerId: order.customerId,
     customerName:
       clampClean(order.customerName || order.deliveryAddress.fullName || 'Customer', 100) ||

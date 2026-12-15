@@ -11,9 +11,11 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
+  Copy,
   History,
   KeyRound,
   LayoutDashboard,
+  Lock,
   LogOut,
   MapPin,
   Navigation,
@@ -22,6 +24,7 @@ import {
   Power,
   RefreshCw,
   ShieldCheck,
+  Store,
   Truck,
   User,
   X,
@@ -29,13 +32,13 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { RiderLoginPage } from './RiderLoginPage';
 import { PWAInstallButton } from './PWAInstallButton';
-import { OrderLocationMapCard, OrderLocationMapModal } from './DeliveryMapPicker';
-import { formatCompleteDeliveryAddress } from '../lib/bailen';
+import { FoodImage } from './FoodImage';
 import {
-  buildGoogleMapsNavigationUrl,
-  formatCoordinates,
-  getOrderCoordinates,
-} from '../lib/maps';
+  RiderDualLocationMapCard,
+  RiderDualLocationMapModal,
+  type RiderMapFocusTarget,
+} from './DeliveryMapPicker';
+import { formatCoordinates } from '../lib/maps';
 import {
   formatDateTime,
   formatPHP,
@@ -50,7 +53,27 @@ import {
   riderUpdateOrderInFirestore,
   subscribeToRiderOrders,
 } from '../lib/ordersSync';
-import { ensureOrderNotification } from '../lib/messaging';
+import {
+  ensureOrderNotification,
+  ensureRiderStageCustomerNotification,
+} from '../lib/messaging';
+import {
+  createSellerNotification,
+  subscribeToStoresByIds,
+} from '../lib/marketplace';
+import {
+  buildAddressOnlyGoogleMapsUrl,
+  buildExactNavigationUrl,
+  buildRiderStageNotificationCopy,
+  copyTextToClipboard,
+  getAvailableRiderActions,
+  isOrderCompletedForPrivacy,
+  resolveCustomerDeliveryDetails,
+  resolveSellerPickupDetails,
+  resolveUnifiedOrderStage,
+  RIDER_WORKFLOW_STEPS,
+  type RiderWorkflowAction,
+} from '../lib/riderWorkflow';
 import {
   markAllRiderNotificationsRead,
   markRiderNotificationRead,
@@ -61,13 +84,18 @@ import {
   updateRiderAvailabilityInFirestore,
   updateRiderOwnProfileInFirestore,
 } from '../lib/riderService';
+import { subscribeToRiderDeliveryFeeTransactions } from '../lib/riderCommissionService';
 import { registerDeviceForPush } from '../lib/fcm';
-import type {
-  DeliveryIssueReason,
-  Order,
-  RiderCodCollection,
-  RiderNotification,
-  RiderRoute,
+import {
+  FLAGSHIP_STORE_ID,
+  type DeliveryIssueReason,
+  type MarketplaceStore,
+  type Order,
+  type RiderCodCollection,
+  type RiderDeliveryFeeTransaction,
+  type RiderDeliveryStage,
+  type RiderNotification,
+  type RiderRoute,
 } from '../types';
 
 interface RiderPortalProps {
@@ -131,6 +159,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
   const [sqlOrders, setSqlOrders] = useState<Order[]>([]);
   const [notifications, setNotifications] = useState<RiderNotification[]>([]);
   const [codCollections, setCodCollections] = useState<RiderCodCollection[]>([]);
+  const [deliveryFeeTransactions, setDeliveryFeeTransactions] = useState<
+    RiderDeliveryFeeTransaction[]
+  >([]);
+  const [storesById, setStoresById] = useState<Record<string, MarketplaceStore>>({});
   const [loadingOrders, setLoadingOrders] = useState(true);
   const [ordersError, setOrdersError] = useState<string | null>(null);
 
@@ -222,6 +254,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       setSqlOrders([]);
       setNotifications([]);
       setCodCollections([]);
+      setDeliveryFeeTransactions([]);
       setLoadingOrders(false);
       return;
     }
@@ -250,12 +283,17 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       setCodCollections(list);
     });
 
+    const unsubFeeTx = subscribeToRiderDeliveryFeeTransactions(riderProfile.id, (list) => {
+      setDeliveryFeeTransactions(list);
+    });
+
     void refreshSqlFallback();
 
     return () => {
       unsubOrders();
       unsubNotifs();
       unsubCod();
+      unsubFeeTx();
     };
   }, [user, isRider, riderProfile?.id, refreshSqlFallback]);
 
@@ -263,6 +301,30 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
     () => mergeOrdersWithFirestorePriority(firestoreOrders, sqlOrders),
     [firestoreOrders, sqlOrders]
   );
+
+  // Live-subscribe to real Firestore `/stores/{storeId}` docs for every assigned order
+  const assignedStoreIdsKey = useMemo(() => {
+    const ids = Array.from(
+      new Set(
+        orders
+          .map((o) => String(o.storeId || '').trim())
+          .filter((sid) => sid && sid !== FLAGSHIP_STORE_ID)
+      )
+    ).sort();
+    return ids.join(',');
+  }, [orders]);
+
+  useEffect(() => {
+    if (!user || !isRider || !assignedStoreIdsKey) {
+      setStoresById({});
+      return;
+    }
+    const ids = assignedStoreIdsKey.split(',').filter(Boolean);
+    const unsub = subscribeToStoresByIds(ids, (nextMap) => {
+      setStoresById(nextMap);
+    });
+    return () => unsub();
+  }, [user, isRider, assignedStoreIdsKey]);
 
   const codByOrderId = useMemo(() => {
     const map = new Map<string, RiderCodCollection>();
@@ -272,10 +334,26 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
     return map;
   }, [codCollections]);
 
+  const feeTxByOrderId = useMemo(() => {
+    const map = new Map<string, RiderDeliveryFeeTransaction>();
+    for (const tx of deliveryFeeTransactions) {
+      map.set(tx.orderId, tx);
+    }
+    return map;
+  }, [deliveryFeeTransactions]);
+
+  const totalRiderFeeEarnings = useMemo(
+    () =>
+      deliveryFeeTransactions.reduce((sum, tx) => sum + Number(tx.riderEarnings || 0), 0),
+    [deliveryFeeTransactions]
+  );
+
   const activeOrders = useMemo(
     () =>
       orders.filter(
         (o) =>
+          o.status === 'confirmed' ||
+          o.status === 'preparing' ||
           o.status === 'ready_for_delivery' ||
           o.status === 'rider_assigned' ||
           o.status === 'out_for_delivery' ||
@@ -287,7 +365,11 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
   const readyOrders = useMemo(
     () =>
       orders.filter(
-        (o) => o.status === 'ready_for_delivery' || o.status === 'rider_assigned'
+        (o) =>
+          o.status === 'confirmed' ||
+          o.status === 'preparing' ||
+          o.status === 'ready_for_delivery' ||
+          o.status === 'rider_assigned'
       ),
     [orders]
   );
@@ -435,7 +517,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
 
   const handleDeliveryAction = async (
     order: Order,
-    action: 'acknowledge' | 'pickup' | 'deliver'
+    action: RiderWorkflowAction
   ) => {
     if (!riderProfile || !user) return;
     setBusyOrderId(order.id);
@@ -447,52 +529,97 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
         action,
       });
 
-      // Mirror to SQL API best-effort
-      void apiRequest(`/api/rider/orders/${encodeURIComponent(order.id)}`, {
-        method: 'PATCH',
-        requireAuth: true,
-        body: { action },
-      }).catch(() => {});
+      // Mirror canonical transitions to SQL API best-effort
+      if (action === 'acknowledge' || action === 'pickup' || action === 'deliver') {
+        void apiRequest(`/api/rider/orders/${encodeURIComponent(order.id)}`, {
+          method: 'PATCH',
+          requireAuth: true,
+          body: { action },
+        }).catch(() => {});
+      }
 
-      // Notify customer on Out for Delivery or Delivered
-      if (action === 'pickup' || action === 'deliver') {
-        const nextStatus = action === 'pickup' ? 'out_for_delivery' : 'delivered';
-        void ensureOrderNotification(
-          result.updatedOrder,
-          nextStatus,
-          result.previousStatus
-        );
+      // Map rider action to milestone stage for automatic Customer & Seller notifications
+      const stageByAction: Partial<Record<RiderWorkflowAction, RiderDeliveryStage>> = {
+        arrive_store: 'arrived_at_store',
+        pickup: 'picked_up',
+        start_delivery: 'on_the_way',
+        arrive_customer: 'arrived_at_customer',
+        deliver: 'delivered',
+      };
+      const milestoneStage = stageByAction[action];
+
+      if (milestoneStage) {
+        const copy = buildRiderStageNotificationCopy({
+          order: result.updatedOrder,
+          rider: riderProfile,
+          stage: milestoneStage,
+        });
+
+        // 1. Notify Customer (in-app Firestore NOTIFICATIONS + FCM push)
+        void ensureRiderStageCustomerNotification({
+          order: result.updatedOrder,
+          stageKey: copy.dedupeSuffix,
+          canonicalOrderStatus: copy.canonicalOrderStatus,
+          title: copy.customerTitle,
+          message: copy.customerMessage,
+        });
+
+        if (action === 'pickup' || action === 'deliver') {
+          const nextStatus = action === 'pickup' ? 'out_for_delivery' : 'delivered';
+          void ensureOrderNotification(
+            result.updatedOrder,
+            nextStatus,
+            result.previousStatus
+          );
+        }
+
         void apiRequest('/api/push/send', {
           method: 'POST',
           requireAuth: true,
           body: {
             kind: 'order_status',
-            dedupeKey: `ord_${result.updatedOrder.id}_${nextStatus}`,
+            dedupeKey: `ord_${result.updatedOrder.id}_${copy.dedupeSuffix}`,
             customerId: result.updatedOrder.customerId,
             orderId: result.updatedOrder.id,
             orderNumber: result.updatedOrder.orderNumber,
-            orderStatus: nextStatus,
-            title:
-              nextStatus === 'out_for_delivery'
-                ? 'Your Order Is On Its Way!'
-                : 'Order Successfully Delivered!',
-            body:
-              nextStatus === 'out_for_delivery'
-                ? `Rider ${riderProfile.fullName} is on the way with your BUHKARI HOUSE order.`
-                : 'Your BUHKARI HOUSE order has been delivered. Thank you!',
+            orderStatus: copy.canonicalOrderStatus,
+            title: copy.customerTitle,
+            body: copy.customerMessage,
           },
         }).catch(() => {});
+
+        // 2. Automatically Notify Seller whenever status changes (for partner stores)
+        if (result.updatedOrder.storeOwnerUid) {
+          void createSellerNotification({
+            notificationId: `sord_${result.updatedOrder.id}_${copy.dedupeSuffix}`.replace(
+              /[^a-zA-Z0-9_-]/g,
+              '_'
+            ),
+            recipientUid: result.updatedOrder.storeOwnerUid,
+            storeId: result.updatedOrder.storeId || FLAGSHIP_STORE_ID,
+            storeName: result.updatedOrder.storeName || 'Store',
+            type: 'order_status',
+            title: copy.sellerTitle,
+            message: copy.sellerMessage,
+            relatedOrderId: result.updatedOrder.id,
+            orderNumber: result.updatedOrder.orderNumber,
+            senderUid: user.uid,
+            senderName: riderProfile.fullName,
+            senderRole: 'rider',
+            actionTarget: 'orders',
+          });
+        }
       }
 
-      if (action === 'acknowledge') {
-        notify(`Order ${order.orderNumber} acknowledged.`);
-      } else if (action === 'pickup') {
-        notify(`Order ${order.orderNumber} picked up — now Out for Delivery.`);
-      } else {
-        notify(
-          `Order ${order.orderNumber} marked Delivered. Confirm COD cash collection separately below.`
-        );
-      }
+      const toastByAction: Record<RiderWorkflowAction, string> = {
+        acknowledge: `Order ${order.orderNumber} acknowledged. Proceed to Seller Pickup Location.`,
+        arrive_store: `Arrival at ${order.storeName || 'store'} confirmed. Seller & customer notified.`,
+        pickup: `Order ${order.orderNumber} marked Picked Up. Seller & customer notified.`,
+        start_delivery: `Order ${order.orderNumber} is now On the Way to Customer. Notifications sent.`,
+        arrive_customer: `Arrival at customer location confirmed for ${order.orderNumber}. Customer & seller notified.`,
+        deliver: `Order ${order.orderNumber} successfully delivered! Seller & customer notified. Confirm COD cash collection below.`,
+      };
+      notify(toastByAction[action]);
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
@@ -562,7 +689,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
         collectedAmount: parsed,
       });
 
-      await recordRiderCodCollection({
+      const codResult = await recordRiderCodCollection({
         order: codModalOrder,
         rider: riderProfile,
         collectedAmount: parsed,
@@ -575,8 +702,13 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
         body: { action: 'collect_cod' },
       }).catch(() => {});
 
+      const earnedNote = codResult.deliveryFeeTransaction
+        ? ` Your delivery fee earning: ${formatPHP(codResult.deliveryFeeTransaction.riderEarnings)}.`
+        : '';
       notify(
-        `COD collection of ${formatPHP(parsed)} recorded for ${codModalOrder.orderNumber} and sent to Admin for verification.`
+        codResult.settledSellers > 0
+          ? `COD collection of ${formatPHP(parsed)} confirmed for ${codModalOrder.orderNumber}.${earnedNote} Seller wallet credited ${formatPHP(codResult.totalNetCredited)}.`
+          : `COD collection of ${formatPHP(parsed)} confirmed for ${codModalOrder.orderNumber}.${earnedNote}`
       );
       setCodModalOrder(null);
       setCodAmountInput('');
@@ -953,6 +1085,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                     <RiderOrderSummaryCard
                       key={order.id}
                       order={order}
+                      liveStore={order.storeId ? storesById[order.storeId] || null : null}
                       isBusy={busyOrderId === order.id}
                       onOpenDetails={() => openOrderDetail(order)}
                       onAction={(act) => void handleDeliveryAction(order, act)}
@@ -1013,9 +1146,13 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
 
                 <RiderOrderDetailView
                   order={selectedOrder}
+                  liveStore={
+                    selectedOrder.storeId ? storesById[selectedOrder.storeId] || null : null
+                  }
                   codRecord={codByOrderId.get(selectedOrder.id)}
                   isBusy={busyOrderId === selectedOrder.id}
                   onAction={(act) => void handleDeliveryAction(selectedOrder, act)}
+                  onCopyFeedback={(msg) => notify(msg)}
                   onOpenIssue={() => {
                     setIssueModalOrder(selectedOrder);
                     setIssueReason('customer_unavailable');
@@ -1087,6 +1224,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                       <RiderOrderSummaryCard
                         key={order.id}
                         order={order}
+                        liveStore={order.storeId ? storesById[order.storeId] || null : null}
                         isBusy={busyOrderId === order.id}
                         onOpenDetails={() => openOrderDetail(order)}
                         onAction={(act) => void handleDeliveryAction(order, act)}
@@ -1114,7 +1252,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
             </div>
 
             {/* Summary Metrics */}
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
                 <p className="text-[11px] font-semibold text-zinc-400">Completed</p>
                 <p className="text-xl font-extrabold text-emerald-400 mt-0.5 tabular-nums">
@@ -1129,6 +1267,12 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                       .filter((o) => o.paymentStatus === 'collected')
                       .reduce((s, o) => s + Number(o.codCollectedAmount ?? o.totalAmount ?? 0), 0)
                   )}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
+                <p className="text-[11px] font-semibold text-zinc-400">My Delivery Earnings</p>
+                <p className="text-lg font-extrabold text-emerald-400 mt-0.5 tabular-nums">
+                  {formatPHP(totalRiderFeeEarnings)}
                 </p>
               </div>
               <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3.5">
@@ -1179,6 +1323,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
               <div className="space-y-3">
                 {historyOrders.map((order) => {
                   const codRec = codByOrderId.get(order.id);
+                  const feeTx = feeTxByOrderId.get(order.id);
                   const meta = ORDER_STATUS_META[order.status] || ORDER_STATUS_META.placed;
                   return (
                     <article
@@ -1228,6 +1373,20 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                           </p>
                         </div>
                       </div>
+
+                      {feeTx && (
+                        <div className="mt-2.5 pt-2.5 border-t border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+                          <span className="text-zinc-400">
+                            Delivery Fee: <strong className="text-zinc-200">{formatPHP(feeTx.deliveryFee)}</strong>
+                          </span>
+                          <span className="text-emerald-400 font-bold">
+                            My Earning: {formatPHP(feeTx.riderEarnings)} ({feeTx.riderCommissionPercent}%)
+                          </span>
+                          <span className="text-zinc-400">
+                            Platform: <strong className="text-zinc-300">{formatPHP(feeTx.platformCommission)}</strong>
+                          </span>
+                        </div>
+                      )}
 
                       {order.deliveryIssueReason && (
                         <div className="mt-2.5 pt-2.5 border-t border-zinc-800 text-[11px] text-amber-300 flex items-center gap-1.5">
@@ -1674,40 +1833,55 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
 
 function RiderOrderSummaryCard({
   order,
+  liveStore,
   isBusy,
   onOpenDetails,
   onAction,
   onOpenCod,
 }: {
   order: Order;
+  liveStore: MarketplaceStore | null;
   isBusy: boolean;
   onOpenDetails: () => void;
-  onAction: (act: 'acknowledge' | 'pickup' | 'deliver') => void;
+  onAction: (act: RiderWorkflowAction) => void;
   onOpenCod: () => void;
 }) {
-  const meta = ORDER_STATUS_META[order.status] || ORDER_STATUS_META.placed;
-  const canAcknowledge =
-    (order.status === 'ready_for_delivery' || order.status === 'rider_assigned') &&
-    !order.riderAcknowledged;
-  const canPickup =
-    order.status === 'ready_for_delivery' || order.status === 'rider_assigned';
-  const canDeliver = order.status === 'out_for_delivery';
-  const needsCod =
-    order.status === 'delivered' && order.paymentStatus === 'pending_collection';
-  const pinCoords = getOrderCoordinates(order);
+  const stageInfo = resolveUnifiedOrderStage(order);
+  const actions = getAvailableRiderActions(order);
+  const seller = resolveSellerPickupDetails(order, liveStore);
+  const customer = resolveCustomerDeliveryDetails(order);
+  const hideContact = isOrderCompletedForPrivacy(order);
+
+  const isHeadingToPickup =
+    order.status === 'confirmed' ||
+    order.status === 'preparing' ||
+    order.status === 'ready_for_delivery' ||
+    order.status === 'rider_assigned';
+
+  const quickNavCoords = isHeadingToPickup ? seller.coordinates : customer.coordinates;
+  const quickNavUrl = !hideContact
+    ? buildExactNavigationUrl(quickNavCoords) ||
+      buildAddressOnlyGoogleMapsUrl(
+        isHeadingToPickup ? seller.completeAddress : customer.completeAddress
+      )
+    : null;
 
   return (
     <article className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-4 flex flex-col justify-between gap-3.5 shadow-lg">
       <div className="space-y-2.5">
         <div className="flex items-start justify-between gap-2">
-          <div>
-            <p className="text-sm font-extrabold text-white">{order.orderNumber}</p>
-            <p className="text-[11px] font-bold uppercase tracking-wide text-amber-400 mt-0.5">
-              {meta.label}
-              {order.riderAcknowledged && canPickup ? ' · Accepted' : ''}
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <p className="text-sm font-extrabold text-white">{order.orderNumber}</p>
+              <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300">
+                {stageInfo.label}
+              </span>
+            </div>
+            <p className="text-[11px] text-zinc-400 mt-1">
+              Prep: <span className="text-zinc-200 font-semibold">{stageInfo.preparationStatusLabel}</span>
             </p>
           </div>
-          <div className="text-right">
+          <div className="text-right shrink-0">
             <p className="text-base font-extrabold text-amber-300 tabular-nums">
               {formatPHP(order.totalAmount)}
             </p>
@@ -1717,24 +1891,86 @@ function RiderOrderSummaryCard({
           </div>
         </div>
 
-        <div className="rounded-xl bg-[#141416] border border-zinc-800/80 p-3 space-y-1.5 text-xs">
-          <p className="font-bold text-white">
-            {order.deliveryAddress?.fullName || order.customerName}
-          </p>
-          <p className="text-zinc-300 flex items-start gap-1.5">
-            <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-            <span>
-              Brgy. {order.deliveryAddress?.barangay}, {order.deliveryAddress?.streetAddress}
-              {order.deliveryAddress?.landmark ? ` (Near ${order.deliveryAddress.landmark})` : ''}
-            </span>
-          </p>
-          {pinCoords && (
-            <p className="text-[11px] font-mono text-emerald-300/90 flex items-center gap-1.5">
-              <Navigation className="w-3 h-3 text-emerald-400 shrink-0" />
-              <span>Pinned GPS: {formatCoordinates(pinCoords.lat, pinCoords.lng)}</span>
+        {/* 1. Seller / Pickup Snapshot */}
+        <div className="rounded-xl bg-[#141416] border border-amber-500/20 p-3 space-y-1.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1">
+              <Store className="w-3 h-3" />
+              1. Seller Pickup
+            </p>
+            {!hideContact && (
+              <span
+                className={`text-[10px] font-mono ${
+                  seller.hasPin ? 'text-emerald-300' : 'text-amber-300'
+                }`}
+              >
+                {seller.hasPin ? 'GPS Pin Ready' : 'No Store Pin'}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2.5">
+            {seller.storeLogoUrl ? (
+              <div className="w-8 h-8 rounded-lg overflow-hidden border border-zinc-700 shrink-0 bg-zinc-900">
+                <FoodImage
+                  src={seller.storeLogoUrl}
+                  alt={seller.storeName}
+                  aspectClass="w-full h-full"
+                />
+              </div>
+            ) : (
+              <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+                <Store className="w-4 h-4 text-amber-400" />
+              </div>
+            )}
+            <div className="min-w-0">
+              <p className="font-bold text-white truncate">{seller.storeName}</p>
+              <p className="text-[11px] text-zinc-300 truncate">
+                {seller.completeAddress || 'Open order details for pickup address'}
+              </p>
+            </div>
+          </div>
+          {!hideContact && seller.sellerPhone && (
+            <p className="text-[11px] text-zinc-400">
+              Seller: <span className="text-zinc-200 font-semibold">{seller.sellerName || seller.storeName}</span> ·{' '}
+              <span className="font-mono text-emerald-300">{seller.sellerPhone}</span>
             </p>
           )}
-          <div className="space-y-1">
+        </div>
+
+        {/* 2. Customer / Delivery Snapshot */}
+        <div className="rounded-xl bg-[#141416] border border-zinc-800/80 p-3 space-y-1.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-red-300 flex items-center gap-1">
+              <User className="w-3 h-3" />
+              2. Customer Delivery
+            </p>
+            {!hideContact && (
+              <span
+                className={`text-[10px] font-mono ${
+                  customer.hasPin ? 'text-emerald-300' : 'text-amber-300'
+                }`}
+              >
+                {customer.hasPin ? 'GPS Pin Ready' : 'No Customer Pin'}
+              </span>
+            )}
+          </div>
+          <p className="font-bold text-white">
+            {customer.customerName}
+            {!hideContact && customer.customerPhone ? (
+              <span className="ml-2 font-mono text-[11px] font-semibold text-emerald-300">
+                {customer.customerPhone}
+              </span>
+            ) : null}
+          </p>
+          <p className="text-zinc-300 flex items-start gap-1.5">
+            <MapPin className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+            <span>
+              {hideContact
+                ? `Brgy. ${customer.barangay}, Bailen, Cavite (details hidden after completion)`
+                : customer.completeAddress}
+            </span>
+          </p>
+          <div className="space-y-1 pt-1 border-t border-zinc-800/80">
             <p className="text-zinc-400 text-[11px]">
               {order.items.reduce((s, it) => s + it.quantity, 0)} item
               {order.items.reduce((s, it) => s + it.quantity, 0) !== 1 ? 's' : ''} ·{' '}
@@ -1755,19 +1991,19 @@ function RiderOrderSummaryCard({
                       <p className="font-semibold text-amber-300">
                         {it.quantity}× {it.name}
                       </p>
-                      <p className="text-zinc-300 leading-snug">
-                        {grouped
-                          .map(
-                            (g) =>
-                              `${g.groupName}: ${g.items
-                                .map((o) => `${o.quantity > 1 ? `${o.quantity}× ` : ''}${o.optionName}`)
-                                .join(', ')}`
-                          )
-                          .join(' · ')}
-                      </p>
-                      {note && (
-                        <p className="text-amber-200/90">Note: {note}</p>
+                      {grouped.length > 0 && (
+                        <p className="text-zinc-300 leading-snug">
+                          {grouped
+                            .map(
+                              (g) =>
+                                `${g.groupName}: ${g.items
+                                  .map((o) => `${o.quantity > 1 ? `${o.quantity}× ` : ''}${o.optionName}`)
+                                  .join(', ')}`
+                            )
+                            .join(' · ')}
+                        </p>
                       )}
+                      {note && <p className="text-amber-200/90">Note: {note}</p>}
                     </div>
                   );
                 })}
@@ -1790,44 +2026,70 @@ function RiderOrderSummaryCard({
           onClick={onOpenDetails}
           className="min-h-[44px] px-3.5 rounded-xl border border-zinc-700 hover:bg-zinc-800 text-xs font-bold text-zinc-200"
         >
-          Details
+          Full Details
         </button>
 
-        {pinCoords && order.status !== 'delivered' && order.status !== 'cancelled' && (
+        {quickNavUrl && (
           <a
-            href={buildGoogleMapsNavigationUrl(pinCoords.lat, pinCoords.lng)}
+            href={quickNavUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="min-h-[44px] px-3.5 rounded-xl bg-amber-500/15 border border-amber-500/45 hover:bg-amber-500/25 text-amber-300 text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+            className={`min-h-[44px] px-3.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border ${
+              isHeadingToPickup
+                ? 'bg-amber-500/15 border-amber-500/45 hover:bg-amber-500/25 text-amber-300'
+                : 'bg-red-950/60 border-red-500/45 hover:bg-red-900/60 text-red-200'
+            }`}
           >
             <Navigation className="w-3.5 h-3.5" />
-            <span>NAVIGATE</span>
+            <span>{isHeadingToPickup ? 'Nav to Store' : 'Nav to Customer'}</span>
           </a>
         )}
 
-        {canAcknowledge && (
+        {actions.primaryNextAction === 'arrive_store' && (
           <button
             type="button"
             disabled={isBusy}
-            onClick={() => onAction('acknowledge')}
+            onClick={() => onAction('arrive_store')}
             className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold"
           >
-            {isBusy ? 'Updating...' : 'Accept Order'}
+            {isBusy ? 'Updating...' : 'Arrived at Store'}
           </button>
         )}
 
-        {canPickup && !canAcknowledge && (
+        {actions.primaryNextAction === 'pickup' && (
           <button
             type="button"
             disabled={isBusy}
             onClick={() => onAction('pickup')}
             className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold"
           >
-            {isBusy ? 'Updating...' : 'Picked Up · Out for Delivery'}
+            {isBusy ? 'Updating...' : 'Confirm Order Picked Up'}
           </button>
         )}
 
-        {canDeliver && (
+        {actions.primaryNextAction === 'start_delivery' && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onAction('start_delivery')}
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold"
+          >
+            {isBusy ? 'Updating...' : 'On the Way to Customer'}
+          </button>
+        )}
+
+        {actions.primaryNextAction === 'arrive_customer' && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => onAction('arrive_customer')}
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-extrabold"
+          >
+            {isBusy ? 'Updating...' : 'Arrived at Customer'}
+          </button>
+        )}
+
+        {actions.primaryNextAction === 'deliver' && (
           <button
             type="button"
             disabled={isBusy}
@@ -1835,11 +2097,11 @@ function RiderOrderSummaryCard({
             className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-1.5"
           >
             <Check className="w-4 h-4" />
-            <span>{isBusy ? 'Updating...' : 'Mark Delivered'}</span>
+            <span>{isBusy ? 'Updating...' : 'Confirm Delivered'}</span>
           </button>
         )}
 
-        {needsCod && (
+        {actions.needsCod && (
           <button
             type="button"
             disabled={isBusy}
@@ -1857,53 +2119,82 @@ function RiderOrderSummaryCard({
 
 function RiderOrderDetailView({
   order,
+  liveStore,
   codRecord,
   isBusy,
   onAction,
+  onCopyFeedback,
   onOpenIssue,
   onOpenCod,
 }: {
   order: Order;
+  liveStore: MarketplaceStore | null;
   codRecord?: RiderCodCollection;
   isBusy: boolean;
-  onAction: (act: 'acknowledge' | 'pickup' | 'deliver') => void;
+  onAction: (act: RiderWorkflowAction) => void;
+  onCopyFeedback: (message: string) => void;
   onOpenIssue: () => void;
   onOpenCod: () => void;
 }) {
-  const meta = ORDER_STATUS_META[order.status] || ORDER_STATUS_META.placed;
-  const canAcknowledge =
-    (order.status === 'ready_for_delivery' || order.status === 'rider_assigned') &&
-    !order.riderAcknowledged;
-  const canPickup =
-    order.status === 'ready_for_delivery' || order.status === 'rider_assigned';
-  const canDeliver = order.status === 'out_for_delivery';
-  const canReportIssue =
-    order.status === 'ready_for_delivery' ||
-    order.status === 'rider_assigned' ||
-    order.status === 'out_for_delivery';
-  const needsCod =
-    order.status === 'delivered' && order.paymentStatus === 'pending_collection';
+  const stageInfo = resolveUnifiedOrderStage(order);
+  const actions = getAvailableRiderActions(order);
+  const seller = resolveSellerPickupDetails(order, liveStore);
+  const customer = resolveCustomerDeliveryDetails(order);
+  const hideContact = isOrderCompletedForPrivacy(order);
 
-  const customerPhone =
-    order.deliveryAddress?.mobileNumber || order.customerPhone || '';
-  const pinCoords = getOrderCoordinates(order);
-  const [showFullMapModal, setShowFullMapModal] = useState(false);
+  const [mapFocus, setMapFocus] = useState<RiderMapFocusTarget>('both');
+  const [fullMapModalFocus, setFullMapModalFocus] = useState<RiderMapFocusTarget | null>(null);
+  const [copiedTarget, setCopiedTarget] = useState<'seller' | 'customer' | null>(null);
+
+  const sellerExactNavUrl = buildExactNavigationUrl(seller.coordinates);
+  const sellerFallbackNavUrl = !sellerExactNavUrl
+    ? buildAddressOnlyGoogleMapsUrl(seller.completeAddress)
+    : null;
+
+  const customerExactNavUrl = buildExactNavigationUrl(customer.coordinates);
+  const customerFallbackNavUrl = !customerExactNavUrl
+    ? buildAddressOnlyGoogleMapsUrl(customer.completeAddress)
+    : null;
+
+  const handleCopyAddress = async (target: 'seller' | 'customer', text: string) => {
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopiedTarget(target);
+      onCopyFeedback(
+        target === 'seller'
+          ? 'Store pickup address copied to clipboard.'
+          : 'Customer delivery address copied to clipboard.'
+      );
+      window.setTimeout(() => {
+        setCopiedTarget((prev) => (prev === target ? null : prev));
+      }, 2000);
+    } else {
+      onCopyFeedback('Could not access clipboard. Please copy the address manually.');
+    }
+  };
 
   return (
-    <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-5 sm:p-6 space-y-5">
-      {/* Header */}
+    <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-4 sm:p-6 space-y-5">
+      {/* Order Header & Status Summary */}
       <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-zinc-800">
-        <div>
-          <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
-            {meta.label}
-          </p>
-          <h2 className="text-xl font-extrabold text-white mt-0.5">{order.orderNumber}</h2>
-          <p className="text-xs text-zinc-400 mt-0.5">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[11px] font-extrabold uppercase tracking-wider px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300">
+              {stageInfo.label}
+            </span>
+            <span className="text-[11px] font-semibold px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-zinc-300">
+              {order.paymentMethod === 'COD' ? 'Cash on Delivery (COD)' : order.paymentMethod}
+            </span>
+          </div>
+          <h2 className="text-xl font-extrabold text-white">{order.orderNumber}</h2>
+          <p className="text-[11px] font-mono text-zinc-500">Order ID: {order.id}</p>
+          <p className="text-xs text-zinc-400">
             Placed {formatDateTime(order.createdAt)} · ETA {order.estimatedDeliveryTime}
           </p>
         </div>
+
         <div className="text-right">
-          <p className="text-xs font-semibold text-zinc-400">Cash on Delivery Total</p>
+          <p className="text-xs font-semibold text-zinc-400">Order Total (COD)</p>
           <p className="text-2xl font-extrabold text-amber-300 tabular-nums">
             {formatPHP(order.totalAmount)}
           </p>
@@ -1919,102 +2210,613 @@ function RiderOrderDetailView({
         </div>
       </div>
 
-      {/* Customer & Delivery Address */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="rounded-xl bg-[#141416] border border-zinc-800 p-4 space-y-2">
-          <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-            Customer Contact
-          </p>
-          <p className="text-sm font-bold text-white">
-            {order.deliveryAddress?.fullName || order.customerName}
-          </p>
-          {customerPhone && (
-            <a
-              href={`tel:${customerPhone.replace(/\s+/g, '')}`}
-              className="inline-flex items-center gap-2 min-h-[42px] px-3.5 rounded-xl bg-emerald-950/60 border border-emerald-600/40 text-emerald-300 text-xs font-bold hover:bg-emerald-900/60"
-            >
-              <Phone className="w-4 h-4" />
-              <span>Call {customerPhone}</span>
-            </a>
-          )}
-        </div>
-
-        <div className="rounded-xl bg-[#141416] border border-zinc-800 p-4 space-y-1.5 text-xs">
-          <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-            Delivery Destination
-          </p>
-          <p className="text-sm font-bold text-amber-300">
-            Brgy. {order.deliveryAddress?.barangay}, Bailen, Cavite
-          </p>
-          <p className="text-zinc-200">
-            {order.deliveryAddress?.houseNumber ? `${order.deliveryAddress.houseNumber}, ` : ''}
-            {order.deliveryAddress?.streetAddress}
-          </p>
-          {order.deliveryAddress?.landmark && (
-            <p className="text-zinc-400">
-              <strong className="text-zinc-200">Landmark:</strong> {order.deliveryAddress.landmark}
-            </p>
-          )}
-          {order.deliveryAddress?.instructions && (
-            <p className="text-amber-200/90 pt-1">
-              <strong className="text-amber-300">Instructions:</strong>{' '}
-              {order.deliveryAddress.instructions}
-            </p>
-          )}
-        </div>
-      </div>
-
-      {/* Customer Map Pin & Turn-by-Turn Navigation */}
-      {pinCoords ? (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
+      {/* Sequential 5-Step Rider Delivery Workflow */}
+      {order.status !== 'cancelled' && (
+        <section className="rounded-2xl bg-[#141416] border border-zinc-800 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
-              <MapPin className="w-3.5 h-3.5" />
-              Customer GPS Pin &amp; Navigation
+              <Truck className="w-3.5 h-3.5" />
+              Rider Pickup &amp; Delivery Workflow
             </p>
-            <span className="font-mono text-[11px] text-zinc-400">
-              {formatCoordinates(pinCoords.lat, pinCoords.lng)}
-            </span>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="text-zinc-400">
+                Prep: <strong className="text-zinc-100">{stageInfo.preparationStatusLabel}</strong>
+              </span>
+              <span className="text-zinc-600">·</span>
+              <span className="text-zinc-400">
+                Delivery:{' '}
+                <strong className="text-amber-300">{stageInfo.pickupDeliveryStatusLabel}</strong>
+              </span>
+            </div>
           </div>
 
-          <OrderLocationMapCard
-            latitude={pinCoords.lat}
-            longitude={pinCoords.lng}
-            mapAddress={order.deliveryAddress?.mapAddress || order.mapAddress}
-            customerName={order.deliveryAddress?.fullName || order.customerName}
-            mode="rider"
-            darkTheme={true}
-            onOpenFullMap={() => setShowFullMapModal(true)}
-          />
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+            {RIDER_WORKFLOW_STEPS.map((s) => {
+              const isDone = stageInfo.stepNumber > s.step || order.status === 'delivered';
+              const isCurrent = stageInfo.stepNumber === s.step && order.status !== 'delivered';
+              return (
+                <div
+                  key={s.step}
+                  className={`rounded-xl p-2.5 border text-xs transition-colors ${
+                    isDone
+                      ? 'bg-emerald-950/40 border-emerald-700/50 text-emerald-200'
+                      : isCurrent
+                        ? 'bg-amber-950/40 border-amber-500/60 text-amber-100'
+                        : 'bg-zinc-950/70 border-zinc-800 text-zinc-500'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 font-extrabold">
+                    <span
+                      className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] shrink-0 ${
+                        isDone
+                          ? 'bg-emerald-500 text-[#141416]'
+                          : isCurrent
+                            ? 'bg-amber-400 text-[#141416]'
+                            : 'bg-zinc-800 text-zinc-400'
+                      }`}
+                    >
+                      {isDone ? '✓' : s.step}
+                    </span>
+                    <span className="truncate">{s.title}</span>
+                  </div>
+                  <p className="text-[10px] opacity-80 mt-1 leading-snug">{s.subtitle}</p>
+                </div>
+              );
+            })}
+          </div>
 
-          <OrderLocationMapModal
-            open={showFullMapModal}
-            onClose={() => setShowFullMapModal(false)}
-            orderNumber={order.orderNumber}
-            customerName={order.deliveryAddress?.fullName || order.customerName || 'Customer'}
-            mobileNumber={customerPhone}
-            addressSummary={formatCompleteDeliveryAddress(order.deliveryAddress)}
-            barangay={order.deliveryAddress?.barangay || order.barangay || ''}
-            landmark={order.deliveryAddress?.landmark}
-            instructions={order.deliveryAddress?.instructions}
-            latitude={pinCoords.lat}
-            longitude={pinCoords.lng}
-            mapAddress={order.deliveryAddress?.mapAddress || order.mapAddress}
-            mode="rider"
-          />
-        </div>
-      ) : (
-        <div className="rounded-xl bg-[#141416] border border-zinc-800 px-4 py-3 text-xs text-zinc-400 flex items-center gap-2">
-          <MapPin className="w-4 h-4 text-zinc-500 shrink-0" />
-          <span>No GPS map pin attached to this order. Follow the Barangay, street, and landmark above or call the customer.</span>
+          {/* Contextual Sequential Action Buttons */}
+          {!hideContact && (
+            <div className="flex flex-col sm:flex-row flex-wrap gap-2.5 pt-1">
+              {actions.canAcknowledge && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onAction('acknowledge')}
+                  className="min-h-[46px] px-4 rounded-xl border border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-50 text-amber-300 text-xs font-extrabold"
+                >
+                  {isBusy ? 'Updating...' : 'Acknowledge Assignment'}
+                </button>
+              )}
+
+              {actions.canArriveAtStore && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onAction('arrive_store')}
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold flex items-center justify-center gap-2"
+                >
+                  <Store className="w-4 h-4" />
+                  <span>{isBusy ? 'Updating...' : 'Step 2: Confirm Arrival at Store'}</span>
+                </button>
+              )}
+
+              {actions.canPickup && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onAction('pickup')}
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
+                >
+                  <Package className="w-4 h-4" />
+                  <span>{isBusy ? 'Updating...' : 'Step 3: Confirm Order Picked Up'}</span>
+                </button>
+              )}
+
+              {actions.canStartDelivery && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onAction('start_delivery')}
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
+                >
+                  <Truck className="w-4 h-4" />
+                  <span>{isBusy ? 'Updating...' : 'Step 4: On the Way to Customer'}</span>
+                </button>
+              )}
+
+              {actions.canArriveAtCustomer && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onAction('arrive_customer')}
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
+                >
+                  <MapPin className="w-4 h-4" />
+                  <span>{isBusy ? 'Updating...' : 'Step 4B: Arrived at Customer Location'}</span>
+                </button>
+              )}
+
+              {actions.canDeliver && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => onAction('deliver')}
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>{isBusy ? 'Updating...' : 'Step 5: Confirm Successful Delivery'}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Privacy Notice After Order Completion */}
+      {hideContact && (
+        <div className="rounded-xl bg-zinc-900/90 border border-zinc-700 p-4 flex items-start gap-3 text-xs">
+          <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="font-bold text-white">
+              Contact &amp; Location Details Hidden (Privacy Policy)
+            </p>
+            <p className="text-zinc-400">
+              This order is {order.status === 'delivered' ? 'completed' : 'cancelled'}. Seller and customer phone numbers, exact map pins, and navigation links are automatically hidden to protect user privacy.
+            </p>
+          </div>
         </div>
       )}
 
-      {/* Itemized Order Breakdown */}
-      <div className="rounded-xl bg-[#141416] border border-zinc-800 p-4 space-y-2.5">
-        <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-          Order Items ({order.items.reduce((s, i) => s + i.quantity, 0)})
-        </p>
+      {/* === 1. SELLER / PICKUP DETAILS & 2. CUSTOMER / DELIVERY DETAILS === */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* 1. SELLER / PICKUP DETAILS CARD */}
+        <section className="rounded-2xl bg-[#141416] border border-amber-500/30 p-4 sm:p-5 space-y-3.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-12 h-12 rounded-xl overflow-hidden border border-amber-400/40 bg-zinc-900 shrink-0">
+                {seller.storeLogoUrl ? (
+                  <FoodImage
+                    src={seller.storeLogoUrl}
+                    alt={seller.storeName}
+                    aspectClass="w-full h-full"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center bg-amber-500/15">
+                    <Store className="w-5 h-5 text-amber-400" />
+                  </div>
+                )}
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-extrabold uppercase tracking-wider text-amber-400">
+                  1. Seller / Pickup Details
+                </p>
+                <h3 className="text-base font-extrabold text-white truncate">{seller.storeName}</h3>
+                {seller.sellerName && (
+                  <p className="text-xs text-zinc-300 truncate">
+                    Seller: <span className="font-semibold text-white">{seller.sellerName}</span>
+                  </p>
+                )}
+              </div>
+            </div>
+            {seller.operatingHours && (
+              <span className="text-[10px] font-semibold px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-300 shrink-0">
+                {seller.operatingHours}
+              </span>
+            )}
+          </div>
+
+          <div className="space-y-2 text-xs">
+            {/* Seller Contact Number */}
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-zinc-950/70 border border-zinc-800/80 px-3 py-2">
+              <span className="text-zinc-400">Seller Contact</span>
+              {hideContact ? (
+                <span className="text-zinc-500 italic">Hidden after completion</span>
+              ) : seller.sellerPhone ? (
+                <span className="font-mono font-bold text-emerald-300">{seller.sellerPhone}</span>
+              ) : (
+                <span className="text-zinc-500">Not listed</span>
+              )}
+            </div>
+
+            {/* Complete Store Address */}
+            <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 space-y-1">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                Complete Store Address
+              </p>
+              <p className="text-zinc-100 leading-relaxed">
+                {hideContact
+                  ? seller.barangay
+                    ? `Brgy. ${seller.barangay}, Bailen, Cavite`
+                    : seller.storeName
+                  : seller.completeAddress || 'Address not provided by store'}
+              </p>
+              {!hideContact && (
+                <div className="pt-1.5 border-t border-zinc-800/80 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="text-zinc-400">Store Map Pin</span>
+                  {seller.hasPin && seller.coordinates ? (
+                    <span className="font-mono text-emerald-300 font-semibold">
+                      {formatCoordinates(seller.coordinates.lat, seller.coordinates.lng)}
+                    </span>
+                  ) : (
+                    <span className="text-amber-300 font-semibold">
+                      Map pin unavailable — use address above
+                    </span>
+                  )}
+                </div>
+              )}
+              {!hideContact && seller.mapAddress && (
+                <p className="text-[11px] text-zinc-400">Pin Address: {seller.mapAddress}</p>
+              )}
+            </div>
+
+            {/* Operating Hours & Pickup Instructions */}
+            {seller.operatingHours && (
+              <p className="text-zinc-400 flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>
+                  <strong className="text-zinc-200">Operating Hours:</strong> {seller.operatingHours}
+                </span>
+              </p>
+            )}
+
+            <div className="rounded-xl bg-amber-950/35 border border-amber-500/30 p-3 space-y-0.5">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                Seller Pickup Instructions
+              </p>
+              <p className="text-amber-100/95 leading-relaxed">
+                {seller.pickupInstructions ||
+                  'Present Order ID at the store pickup counter and verify all food items & add-ons before departure.'}
+              </p>
+            </div>
+          </div>
+
+          {/* Seller Action Buttons */}
+          {!hideContact && (
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              {seller.sellerPhone ? (
+                <a
+                  href={`tel:${seller.sellerPhone.replace(/\s+/g, '')}`}
+                  className="min-h-[42px] px-3 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-600/45 text-emerald-300 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                  <span>Call Seller</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  className="min-h-[42px] px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-500 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-not-allowed"
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                  <span>No Seller Phone</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={!seller.hasPin}
+                onClick={() => {
+                  setMapFocus('pickup');
+                  setFullMapModalFocus('pickup');
+                }}
+                className="min-h-[42px] px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-45 disabled:cursor-not-allowed border border-amber-500/40 text-amber-300 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                <span>{seller.hasPin ? 'View Pickup Location' : 'No Pickup Pin'}</span>
+              </button>
+
+              {sellerExactNavUrl ? (
+                <a
+                  href={sellerExactNavUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="col-span-2 min-h-[44px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#141416] text-xs font-extrabold inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Navigation className="w-4 h-4" />
+                  <span>Navigate to Store (Google Maps)</span>
+                </a>
+              ) : sellerFallbackNavUrl ? (
+                <a
+                  href={sellerFallbackNavUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="col-span-2 min-h-[44px] px-3.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Navigation className="w-4 h-4" />
+                  <span>Navigate to Store by Address (No Pin Saved)</span>
+                </a>
+              ) : null}
+
+              <button
+                type="button"
+                disabled={!seller.completeAddress}
+                onClick={() => void handleCopyAddress('seller', seller.completeAddress)}
+                className="col-span-2 min-h-[40px] px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 disabled:opacity-45 border border-zinc-700 text-zinc-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+              >
+                {copiedTarget === 'seller' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    <span className="text-emerald-300">Store Address Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy Store Address</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+        </section>
+
+        {/* 2. CUSTOMER / DELIVERY DETAILS CARD */}
+        <section className="rounded-2xl bg-[#141416] border border-red-500/30 p-4 sm:p-5 space-y-3.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-12 h-12 rounded-xl bg-red-950/70 border border-red-500/40 flex items-center justify-center shrink-0">
+                <User className="w-5 h-5 text-red-300" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[10px] font-extrabold uppercase tracking-wider text-red-300">
+                  2. Customer / Delivery Details
+                </p>
+                <h3 className="text-base font-extrabold text-white truncate">
+                  {customer.customerName}
+                </h3>
+                <p className="text-[11px] font-mono text-zinc-400 truncate">
+                  Order: {customer.orderNumber}
+                </p>
+              </div>
+            </div>
+            {customer.barangay && (
+              <span className="text-[10px] font-bold px-2 py-1 rounded-lg bg-red-950/60 border border-red-500/35 text-red-200 shrink-0">
+                Brgy. {customer.barangay}
+              </span>
+            )}
+          </div>
+
+          <div className="space-y-2 text-xs">
+            {/* Customer Registered Phone Number */}
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-zinc-950/70 border border-zinc-800/80 px-3 py-2">
+              <span className="text-zinc-400">Registered Phone</span>
+              {hideContact ? (
+                <span className="text-zinc-500 italic">Hidden after completion</span>
+              ) : customer.customerPhone ? (
+                <span className="font-mono font-bold text-emerald-300">
+                  {customer.customerPhone}
+                </span>
+              ) : (
+                <span className="text-zinc-500">Not listed</span>
+              )}
+            </div>
+
+            {/* Complete Customer Delivery Address + Barangay & Additional Details */}
+            <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 space-y-1.5">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                Complete Delivery Address
+              </p>
+              <p className="text-zinc-100 leading-relaxed">
+                {hideContact
+                  ? `Brgy. ${customer.barangay || 'Bailen'}, Cavite (full address hidden after completion)`
+                  : customer.completeAddress}
+              </p>
+              {!hideContact && (
+                <div className="space-y-1 text-[11px] text-zinc-300 pt-1 border-t border-zinc-800/80">
+                  <p>
+                    <strong className="text-zinc-400">Barangay:</strong> Brgy. {customer.barangay || '—'}
+                  </p>
+                  {customer.houseNumber && (
+                    <p>
+                      <strong className="text-zinc-400">House / Unit:</strong> {customer.houseNumber}
+                    </p>
+                  )}
+                  {customer.streetAddress && (
+                    <p>
+                      <strong className="text-zinc-400">Street / Sitio:</strong>{' '}
+                      {customer.streetAddress}
+                    </p>
+                  )}
+                  {customer.landmark && (
+                    <p>
+                      <strong className="text-zinc-400">Landmark:</strong> {customer.landmark}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {!hideContact && (
+                <div className="pt-1.5 border-t border-zinc-800/80 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="text-zinc-400">Customer Map Pin</span>
+                  {customer.hasPin && customer.coordinates ? (
+                    <span className="font-mono text-emerald-300 font-semibold">
+                      {formatCoordinates(customer.coordinates.lat, customer.coordinates.lng)}
+                    </span>
+                  ) : (
+                    <span className="text-amber-300 font-semibold">
+                      Map pin unavailable — use address above
+                    </span>
+                  )}
+                </div>
+              )}
+              {!hideContact && customer.mapAddress && (
+                <p className="text-[11px] text-zinc-400">Pin Address: {customer.mapAddress}</p>
+              )}
+            </div>
+
+            {/* Customer Delivery Instructions */}
+            <div className="rounded-xl bg-red-950/30 border border-red-500/25 p-3 space-y-0.5">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-red-300">
+                Customer Delivery Instructions
+              </p>
+              <p className="text-zinc-200 leading-relaxed">
+                {customer.deliveryInstructions ||
+                  'No special delivery instructions provided. Call customer upon arrival.'}
+              </p>
+            </div>
+          </div>
+
+          {/* Customer Action Buttons */}
+          {!hideContact && (
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              {customer.customerPhone ? (
+                <a
+                  href={`tel:${customer.customerPhone.replace(/\s+/g, '')}`}
+                  className="min-h-[42px] px-3 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-600/45 text-emerald-300 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                  <span>Call Customer</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  className="min-h-[42px] px-3 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-500 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-not-allowed"
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                  <span>No Customer Phone</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={!customer.hasPin}
+                onClick={() => {
+                  setMapFocus('delivery');
+                  setFullMapModalFocus('delivery');
+                }}
+                className="min-h-[42px] px-3 rounded-xl bg-red-950/60 hover:bg-red-900/60 disabled:opacity-45 disabled:cursor-not-allowed border border-red-500/45 text-red-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                <span>{customer.hasPin ? 'View Customer Location' : 'No Customer Pin'}</span>
+              </button>
+
+              {customerExactNavUrl ? (
+                <a
+                  href={customerExactNavUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="col-span-2 min-h-[44px] px-3.5 rounded-xl bg-gradient-to-r from-[#991B1B] to-[#B91C1C] hover:from-[#7F1D1D] hover:to-[#991B1B] text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shadow-md transition-all"
+                >
+                  <Navigation className="w-4 h-4" />
+                  <span>Navigate to Customer (Google Maps)</span>
+                </a>
+              ) : customerFallbackNavUrl ? (
+                <a
+                  href={customerFallbackNavUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="col-span-2 min-h-[44px] px-3.5 rounded-xl bg-red-950/70 hover:bg-red-900/70 border border-red-500/50 text-red-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Navigation className="w-4 h-4" />
+                  <span>Navigate to Customer by Address (No Pin Saved)</span>
+                </a>
+              ) : null}
+
+              <button
+                type="button"
+                disabled={!customer.completeAddress}
+                onClick={() => void handleCopyAddress('customer', customer.completeAddress)}
+                className="col-span-2 min-h-[40px] px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 disabled:opacity-45 border border-zinc-700 text-zinc-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+              >
+                {copiedTarget === 'customer' ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    <span className="text-emerald-300">Customer Address Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy Customer Address</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* === 3. DUAL-PIN INTERACTIVE MAP (SELLER PICKUP + CUSTOMER DELIVERY) === */}
+      {!hideContact && (
+        <>
+          <RiderDualLocationMapCard
+            orderNumber={order.orderNumber}
+            focusTarget={mapFocus}
+            onChangeFocus={setMapFocus}
+            onOpenFullMap={(focus) => setFullMapModalFocus(focus)}
+            pickup={{
+              label: seller.storeName,
+              address: seller.completeAddress,
+              mapAddress: seller.mapAddress,
+              latitude: seller.coordinates?.lat ?? null,
+              longitude: seller.coordinates?.lng ?? null,
+            }}
+            delivery={{
+              label: customer.customerName,
+              address: customer.completeAddress,
+              mapAddress: customer.mapAddress,
+              latitude: customer.coordinates?.lat ?? null,
+              longitude: customer.coordinates?.lng ?? null,
+            }}
+          />
+
+          <RiderDualLocationMapModal
+            open={fullMapModalFocus !== null}
+            onClose={() => setFullMapModalFocus(null)}
+            orderNumber={order.orderNumber}
+            initialFocus={fullMapModalFocus || 'both'}
+            pickup={{
+              label: seller.storeName,
+              sellerName: seller.sellerName,
+              sellerPhone: seller.sellerPhone,
+              address: seller.completeAddress,
+              mapAddress: seller.mapAddress,
+              pickupInstructions: seller.pickupInstructions,
+              latitude: seller.coordinates?.lat ?? null,
+              longitude: seller.coordinates?.lng ?? null,
+            }}
+            delivery={{
+              label: customer.customerName,
+              customerPhone: customer.customerPhone,
+              barangay: customer.barangay,
+              address: customer.completeAddress,
+              mapAddress: customer.mapAddress,
+              landmark: customer.landmark,
+              instructions: customer.deliveryInstructions,
+              latitude: customer.coordinates?.lat ?? null,
+              longitude: customer.coordinates?.lng ?? null,
+            }}
+          />
+        </>
+      )}
+
+      {/* === 4. COMPLETE ORDER DETAILS === */}
+      <div className="rounded-2xl bg-[#141416] border border-zinc-800 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+            Order Details · {order.items.reduce((s, i) => s + i.quantity, 0)} Item
+            {order.items.reduce((s, i) => s + i.quantity, 0) !== 1 ? 's' : ''}
+          </p>
+          <span className="text-[11px] font-mono text-zinc-400">
+            {order.orderNumber}
+          </span>
+        </div>
+
+        {/* Status Summary Grid */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+          <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-2.5">
+            <p className="text-[10px] uppercase tracking-wider text-zinc-500 font-bold">
+              Payment Method
+            </p>
+            <p className="text-zinc-100 font-bold mt-0.5">
+              {order.paymentMethod === 'COD' ? 'Cash on Delivery (COD)' : order.paymentMethod}
+            </p>
+          </div>
+          <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-2.5">
+            <p className="text-[10px] uppercase tracking-wider text-zinc-500 font-bold">
+              Preparation Status
+            </p>
+            <p className="text-zinc-100 font-bold mt-0.5">{stageInfo.preparationStatusLabel}</p>
+          </div>
+          <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-2.5">
+            <p className="text-[10px] uppercase tracking-wider text-zinc-500 font-bold">
+              Pickup &amp; Delivery Status
+            </p>
+            <p className="text-amber-300 font-bold mt-0.5">{stageInfo.pickupDeliveryStatusLabel}</p>
+          </div>
+        </div>
+
+        {/* Ordered Food Items */}
         <div className="divide-y divide-zinc-800/80">
           {order.items.map((item, idx) => {
             const grouped = groupSelectedOptionsForDisplay(item.selectedOptions);
@@ -2079,9 +2881,11 @@ function RiderOrderDetailView({
             );
           })}
         </div>
+
+        {/* Totals */}
         <div className="pt-2.5 border-t border-zinc-800 space-y-1 text-xs">
           <div className="flex justify-between text-zinc-400">
-            <span>Subtotal</span>
+            <span>Food Subtotal</span>
             <span className="tabular-nums">{formatPHP(order.subtotal)}</span>
           </div>
           <div className="flex justify-between text-zinc-400">
@@ -2089,7 +2893,7 @@ function RiderOrderDetailView({
             <span className="tabular-nums">{formatPHP(order.deliveryFee)}</span>
           </div>
           <div className="flex justify-between text-sm font-extrabold text-white pt-1">
-            <span>Total COD Payable</span>
+            <span>Total Payable ({order.paymentMethod})</span>
             <span className="text-amber-300 tabular-nums">{formatPHP(order.totalAmount)}</span>
           </div>
         </div>
@@ -2133,67 +2937,34 @@ function RiderOrderDetailView({
         </div>
       )}
 
-      {/* Primary Action Bar */}
-      <div className="flex flex-col sm:flex-row flex-wrap gap-2.5 pt-1">
-        {canAcknowledge && (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => onAction('acknowledge')}
-            className="flex-1 min-h-[48px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold"
-          >
-            {isBusy ? 'Updating...' : 'Accept & Acknowledge Assignment'}
-          </button>
-        )}
+      {/* COD Confirmation & Issue Reporting Bar */}
+      {(actions.needsCod || actions.canReportIssue) && (
+        <div className="flex flex-col sm:flex-row flex-wrap gap-2.5 pt-1">
+          {actions.needsCod && (
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={onOpenCod}
+              className="flex-1 min-h-[48px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold flex items-center justify-center gap-2"
+            >
+              <Banknote className="w-4 h-4" />
+              <span>Confirm COD Payment Collected</span>
+            </button>
+          )}
 
-        {canPickup && (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => onAction('pickup')}
-            className="flex-1 min-h-[48px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
-          >
-            <Truck className="w-4 h-4" />
-            <span>{isBusy ? 'Updating...' : 'Confirm Picked Up — Out for Delivery'}</span>
-          </button>
-        )}
-
-        {canDeliver && (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={() => onAction('deliver')}
-            className="flex-1 min-h-[48px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
-          >
-            <Check className="w-4 h-4" />
-            <span>{isBusy ? 'Updating...' : 'Mark as Delivered'}</span>
-          </button>
-        )}
-
-        {needsCod && (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={onOpenCod}
-            className="flex-1 min-h-[48px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold flex items-center justify-center gap-2"
-          >
-            <Banknote className="w-4 h-4" />
-            <span>Confirm COD Payment Collected</span>
-          </button>
-        )}
-
-        {canReportIssue && (
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={onOpenIssue}
-            className="min-h-[48px] px-4 rounded-xl border border-amber-500/50 hover:bg-amber-950/50 text-amber-300 text-xs font-bold flex items-center justify-center gap-2"
-          >
-            <AlertTriangle className="w-4 h-4" />
-            <span>Report Delivery Issue</span>
-          </button>
-        )}
-      </div>
+          {actions.canReportIssue && (
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={onOpenIssue}
+              className="min-h-[48px] px-4 rounded-xl border border-amber-500/50 hover:bg-amber-950/50 text-amber-300 text-xs font-bold flex items-center justify-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4" />
+              <span>Report Delivery Issue</span>
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

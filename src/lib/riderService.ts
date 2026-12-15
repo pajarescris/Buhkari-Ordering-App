@@ -31,11 +31,17 @@ import {
   OperationType,
 } from './firebase';
 import { apiRequest } from './api';
+import {
+  creditCodOrderToSellerWallets,
+  settleVerifiedCodCollectionToSellerWallets,
+} from './sellerWallet';
+import { recordRiderDeliveryFeeTransaction } from './riderCommissionService';
 import type {
   CodReconciliationStatus,
   Order,
   Rider,
   RiderCodCollection,
+  RiderDeliveryFeeTransaction,
   RiderNotification,
   RiderNotificationType,
 } from '../types';
@@ -581,10 +587,38 @@ export async function recordRiderCodCollection(input: {
   rider: Rider;
   collectedAmount: number;
   riderAuthUid: string;
-}): Promise<void> {
+}): Promise<{
+  settledSellers: number;
+  totalNetCredited: number;
+  totalCommission: number;
+  alreadySettled: boolean;
+  walletSettled: boolean;
+  deliveryFeeTransaction: RiderDeliveryFeeTransaction | null;
+}> {
   const collectionId = input.order.id;
   const ref = doc(db, 'rider_cod_collections', collectionId);
   const nowMs = Date.now();
+
+  // Immediately and idempotently credit partner seller wallet(s) now that the rider confirmed COD collected
+  let creditResult: Awaited<ReturnType<typeof creditCodOrderToSellerWallets>> | null = null;
+  let walletSettled = false;
+  try {
+    creditResult = await creditCodOrderToSellerWallets({
+      order: input.order,
+      collectedAmount: input.collectedAmount,
+      actorUid: input.riderAuthUid,
+      source: 'rider_cod_collection',
+    });
+    walletSettled =
+      creditResult.allocations.length === 0 ||
+      creditResult.settledSellers > 0 ||
+      creditResult.alreadySettled;
+  } catch (walletErr) {
+    console.warn(`Rider COD wallet auto-credit note (${collectionId}):`, walletErr);
+    walletSettled = false;
+  }
+
+  const primaryAlloc = creditResult?.allocations[0];
   try {
     await setDoc(ref, {
       collectionId,
@@ -596,12 +630,23 @@ export async function recordRiderCodCollection(input: {
       riderName: input.rider.fullName,
       customerName: input.order.customerName || input.order.deliveryAddress?.fullName || '',
       barangay: input.order.barangay || input.order.deliveryAddress?.barangay || '',
+      storeId: String(primaryAlloc?.storeId || input.order.storeId || '').slice(0, 128),
+      storeName: String(primaryAlloc?.storeName || input.order.storeName || '').slice(0, 100),
+      sellerUid: String(primaryAlloc?.sellerUid || input.order.storeOwnerUid || '').slice(0, 128),
+      paymentMethod: String(input.order.paymentMethod || 'COD').slice(0, 30),
+      foodSubtotal: Number(input.order.subtotal || 0),
       expectedAmount: Number(input.order.totalAmount || 0),
       collectedAmount: Number(input.collectedAmount),
       deliveryFee: Number(input.order.deliveryFee || 0),
       collectionStatus: 'collected',
       reconciliationStatus: 'pending_verification',
       reconciliationNote: '',
+      walletSettled,
+      walletSettledAtMs: walletSettled ? nowMs : 0,
+      commissionRatePercent: creditResult?.commissionRatePercent ?? 0,
+      commissionAmount: creditResult?.totalCommission ?? 0,
+      netSellerAmount: creditResult?.totalNetCredited ?? 0,
+      sellerAllocations: (creditResult?.allocations || []).slice(0, 10),
       collectedAt: serverTimestamp(),
       collectedAtMs: nowMs,
       createdAt: serverTimestamp(),
@@ -610,6 +655,37 @@ export async function recordRiderCodCollection(input: {
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `rider_cod_collections/${collectionId}`);
   }
+
+  // Automatically record immutable 1-to-1 rider delivery fee commission transaction
+  let deliveryFeeTransaction: RiderDeliveryFeeTransaction | null = null;
+  try {
+    const feeRes = await recordRiderDeliveryFeeTransaction({
+      order: {
+        ...input.order,
+        status: input.order.status === 'delivered' ? 'delivered' : input.order.status,
+        paymentStatus: 'collected',
+      },
+      riderDocId: input.rider.id,
+      riderId: input.rider.riderId || input.rider.id,
+      riderAuthUid: input.riderAuthUid,
+      riderName: input.rider.fullName || 'Rider',
+      collectedAmount: Number(input.collectedAmount),
+      collectedAtMs: nowMs,
+      confirmedCollected: true,
+    });
+    deliveryFeeTransaction = feeRes.transaction;
+  } catch (feeErr) {
+    console.warn(`Rider delivery fee commission auto-record note (${collectionId}):`, feeErr);
+  }
+
+  return {
+    settledSellers: creditResult?.settledSellers ?? 0,
+    totalNetCredited: creditResult?.totalNetCredited ?? 0,
+    totalCommission: creditResult?.totalCommission ?? 0,
+    alreadySettled: creditResult?.alreadySettled ?? false,
+    walletSettled,
+    deliveryFeeTransaction,
+  };
 }
 
 export function subscribeToAllCodCollections(
@@ -660,19 +736,39 @@ export async function adminReconcileCodCollection(input: {
   reconciliationStatus: CodReconciliationStatus;
   reconciliationNote: string;
   adminUid: string;
-}): Promise<void> {
+}): Promise<{ settledSellers: number; totalNetCredited: number; alreadySettled: boolean }> {
   const noteClean = input.reconciliationNote.trim().slice(0, 240);
   const colRef = doc(db, 'rider_cod_collections', input.collection.collectionId);
-  try {
-    await updateDoc(colRef, {
-      reconciliationStatus: input.reconciliationStatus,
-      reconciliationNote: noteClean,
-      verifiedAt: serverTimestamp(),
-      verifiedByAdminUid: input.adminUid,
-      updatedAt: serverTimestamp(),
+
+  let settlementSummary = { settledSellers: 0, totalNetCredited: 0, alreadySettled: false };
+
+  if (input.reconciliationStatus === 'verified') {
+    const result = await settleVerifiedCodCollectionToSellerWallets({
+      collection: input.collection,
+      adminUid: input.adminUid,
+      note: noteClean,
     });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `rider_cod_collections/${input.collection.collectionId}`);
+    settlementSummary = {
+      settledSellers: result.settledSellers,
+      totalNetCredited: result.totalNetCredited,
+      alreadySettled: result.alreadySettled,
+    };
+  } else {
+    try {
+      await updateDoc(colRef, {
+        reconciliationStatus: input.reconciliationStatus,
+        reconciliationNote: noteClean,
+        verifiedAt: serverTimestamp(),
+        verifiedByAdminUid: input.adminUid,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(
+        err,
+        OperationType.UPDATE,
+        `rider_cod_collections/${input.collection.collectionId}`
+      );
+    }
   }
 
   // Mirror reconciliation status onto the shared order document
@@ -685,4 +781,6 @@ export async function adminReconcileCodCollection(input: {
   } catch (err) {
     console.warn('Order COD reconciliation mirror note:', err);
   }
+
+  return settlementSummary;
 }

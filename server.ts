@@ -51,6 +51,7 @@ import {
   upsertUserAddress,
 } from './src/db/repository.ts';
 import { syncCustomerOrderToSharedFirestore } from './src/db/firestoreShared.ts';
+import { calculateRiderDeliveryFeeCommission } from './src/lib/riderCommissionMath.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -617,6 +618,62 @@ async function startServer() {
       res.json(updated);
     } catch (error) {
       handleRouteError(res, error, 'Failed to update rider availability.');
+    }
+  });
+
+  app.post('/api/rider/delivery-fee-commission/calculate', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid || '';
+      const email = req.user?.email || '';
+      const isAuthorizedAdmin =
+        Boolean(uid && hasVerifiedEmail(req.user)) && (await isAdminAccount(uid, email));
+      let isAuthorizedRider = false;
+      if (!isAuthorizedAdmin && uid && hasCustomerEmail(req.user)) {
+        const rider = await getRiderByEmailAndLinkUid(email, uid);
+        isAuthorizedRider = Boolean(rider && rider.isActive);
+      }
+
+      if (!isAuthorizedAdmin && !isAuthorizedRider) {
+        return res.status(403).json({
+          error: 'Only authorized admins or active riders can calculate delivery fee commissions.',
+        });
+      }
+
+      const rawDeliveryFee = Number(req.body?.deliveryFee);
+      if (!Number.isFinite(rawDeliveryFee) || rawDeliveryFee < 0 || rawDeliveryFee > 10000) {
+        return res.status(400).json({ error: 'Delivery fee must be a valid amount between 0 and 10,000.' });
+      }
+
+      const rawMethod = req.body?.commissionMethod === 'fixed' ? 'fixed' : 'percentage';
+      const rawRateSource = req.body?.rateSource === 'rider_override' ? 'rider_override' : 'default';
+      const rawRiderPercent = Number(req.body?.riderCommissionPercent);
+      const rawFixedAmount = Number(req.body?.fixedRiderCommission);
+
+      if (
+        rawMethod === 'percentage' &&
+        (!Number.isFinite(rawRiderPercent) || rawRiderPercent < 0 || rawRiderPercent > 100)
+      ) {
+        return res.status(400).json({ error: 'Rider commission percentage must be between 0 and 100.' });
+      }
+      if (
+        rawMethod === 'fixed' &&
+        (!Number.isFinite(rawFixedAmount) || rawFixedAmount < 0 || rawFixedAmount > 10000)
+      ) {
+        return res.status(400).json({ error: 'Fixed rider commission must be between 0 and 10,000.' });
+      }
+
+      const calculated = calculateRiderDeliveryFeeCommission({
+        deliveryFee: rawDeliveryFee,
+        commissionMethod: rawMethod,
+        riderCommissionPercent: Number.isFinite(rawRiderPercent) ? rawRiderPercent : undefined,
+        fixedRiderCommission: Number.isFinite(rawFixedAmount) ? rawFixedAmount : undefined,
+        rateSource: rawRateSource,
+        calculatedBy: 'backend',
+      });
+
+      return res.json(calculated);
+    } catch (error) {
+      handleRouteError(res, error, 'Failed to calculate delivery fee commission.');
     }
   });
 

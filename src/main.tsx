@@ -50,13 +50,30 @@ if (Capacitor.isNativePlatform()) {
 } else {
   // Register installable PWA service worker on web browsers (non-blocking in preview/iframes)
   try {
+    let reloadingForSwUpdate = false;
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController || reloadingForSwUpdate) return;
+        reloadingForSwUpdate = true;
+        window.location.reload();
+      });
+    }
+
     registerSW({
       immediate: true,
       onRegisteredSW(_swUrl, registration) {
         if (registration) {
-          window.setInterval(() => {
+          const checkUpdate = () => {
             void registration.update().catch(() => undefined);
-          }, 60 * 60 * 1000);
+          };
+          checkUpdate();
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+              checkUpdate();
+            }
+          });
+          window.setInterval(checkUpdate, 15 * 60 * 1000);
         }
       },
       onRegisterError(error) {

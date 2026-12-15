@@ -40,6 +40,15 @@
   padding-top: env(safe-area-inset-top);
 }
 
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Rider Portal-only Android safe-area & dynamic viewport utilities */
 .rider-shell {
   min-height: 100dvh;

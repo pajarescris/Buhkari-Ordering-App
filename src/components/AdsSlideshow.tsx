@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Banknote,
   ChevronLeft,
   ChevronRight,
   Film,
+  MapPin,
   Pause,
   Play,
-  Truck,
+  Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -17,6 +19,28 @@ interface AdsSlideshowProps {
   slides: AdSlide[];
   activeDeliveryAreasCount: number;
   onNavigateCta: (target: AdSlideCtaTarget) => void;
+}
+
+function DeliveryMotorcycleIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <circle cx="6.5" cy="17.5" r="2.5" />
+      <circle cx="17.5" cy="17.5" r="2.5" />
+      <path d="M9 17.5h4.5l2.5-6h2.2" />
+      <path d="M14.5 7.5h2.3l1.7 4.2" />
+      <path d="M4.5 13h5.2l2.3 4.5" />
+      <rect x="3.5" y="8" width="5" height="4" rx="0.8" />
+    </svg>
+  );
 }
 
 const DEFAULT_SHOWCASE_SLIDES: AdSlide[] = [
@@ -361,34 +385,48 @@ export function AdsSlideshow({
         )}
       </div>
 
-      {/* Compact Unboxed Delivery Service Strip */}
-      <div className="px-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-zinc-600">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-          <span className="inline-flex items-center gap-1.5 font-medium text-zinc-800">
-            <Truck className="w-3.5 h-3.5 text-[#991B1B]" />
-            <span>
-              General Emilio Aguinaldo (Bailen), Cavite
-              {activeDeliveryAreasCount > 0
-                ? ` · ${activeDeliveryAreasCount} active ${
-                    activeDeliveryAreasCount === 1 ? 'barangay' : 'barangays'
-                  }`
-                : ''}
+      {/* Compact White Delivery Information Card */}
+      <div className="bg-white rounded-2xl border border-zinc-200/85 border-l-[3px] border-l-[#991B1B] shadow-sm px-3 py-3 sm:px-5 sm:py-3.5">
+        <div className="grid grid-cols-[minmax(0,1.45fr)_1px_minmax(0,0.82fr)_1px_minmax(0,1fr)] sm:flex sm:items-center sm:justify-between items-stretch gap-x-2.5 sm:gap-x-0">
+          {/* Left Section: Location & Active Barangays */}
+          <div className="min-w-0 sm:flex-1 sm:pr-5 flex flex-col justify-center gap-1">
+            <div className="flex items-start gap-1.5 sm:gap-2 min-w-0">
+              <MapPin className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#991B1B] shrink-0 mt-0.5" />
+              <span className="text-[11px] sm:text-[13px] font-semibold text-zinc-900 leading-snug">
+                General Emilio Aguinaldo (Bailen), Cavite
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+              <Users className="w-3.5 h-3.5 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+              <span className="text-[10px] sm:text-xs font-medium text-zinc-500 leading-tight truncate">
+                {activeDeliveryAreasCount > 0 ? activeDeliveryAreasCount : 14} Active{' '}
+                {activeDeliveryAreasCount === 1 ? 'Barangay' : 'Barangays'}
+              </span>
+            </div>
+          </div>
+
+          {/* Vertical Divider 1 */}
+          <div aria-hidden="true" className="w-px bg-zinc-200/85 self-stretch sm:h-9 sm:self-center shrink-0" />
+
+          {/* Middle Section: Delivery Only */}
+          <div className="min-w-0 sm:shrink-0 sm:px-5 md:px-7 flex flex-col sm:flex-row items-center justify-center text-center sm:text-left gap-1 sm:gap-2">
+            <DeliveryMotorcycleIcon className="w-4 h-4 sm:w-[18px] sm:h-[18px] text-[#991B1B] shrink-0" />
+            <span className="text-[10px] sm:text-[13px] font-semibold text-zinc-800 leading-tight">
+              Delivery Only
             </span>
-          </span>
-          <span aria-hidden="true" className="text-zinc-300">
-            ·
-          </span>
-          <span>Delivery Only</span>
-          <span aria-hidden="true" className="text-zinc-300">
-            ·
-          </span>
-          <span>Cash on Delivery (COD)</span>
+          </div>
+
+          {/* Vertical Divider 2 */}
+          <div aria-hidden="true" className="w-px bg-zinc-200/85 self-stretch sm:h-9 sm:self-center shrink-0" />
+
+          {/* Right Section: Cash on Delivery (COD) */}
+          <div className="min-w-0 sm:shrink-0 sm:pl-5 md:pl-7 flex flex-col sm:flex-row items-center justify-center text-center sm:text-left gap-1 sm:gap-2">
+            <Banknote className="w-4 h-4 sm:w-[18px] sm:h-[18px] text-emerald-700 shrink-0" />
+            <span className="text-[10px] sm:text-[13px] font-semibold text-zinc-800 leading-tight">
+              Cash on Delivery (COD)
+            </span>
+          </div>
         </div>
-        {hasMultipleSlides && (
-          <span className="font-mono-num text-[11px] text-zinc-400">
-            {safeIndex + 1} / {activeSlides.length}
-          </span>
-        )}
       </div>
     </section>
   );

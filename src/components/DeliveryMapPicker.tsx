@@ -17,6 +17,8 @@ import {
   MapPin,
   Navigation,
   Search,
+  Store,
+  User,
   X,
 } from 'lucide-react';
 import {
@@ -948,3 +950,668 @@ export function OrderLocationMapModal({
     </div>
   );
 }
+
+// === Rider Dual-Pin Interactive Map (Seller Pickup + Customer Delivery) ===
+
+export type RiderMapFocusTarget = 'both' | 'pickup' | 'delivery';
+
+export interface RiderMapEndpointInfo {
+  label: string;
+  address: string;
+  mapAddress?: string;
+  latitude: number | null;
+  longitude: number | null;
+}
+
+function DualPinCameraController({
+  mapId,
+  focusTarget,
+  pickupLat,
+  pickupLng,
+  deliveryLat,
+  deliveryLng,
+}: {
+  mapId: string;
+  focusTarget: RiderMapFocusTarget;
+  pickupLat: number | null;
+  pickupLng: number | null;
+  deliveryLat: number | null;
+  deliveryLng: number | null;
+}) {
+  const map = useMap(mapId);
+
+  useEffect(() => {
+    if (!map || typeof google === 'undefined' || !google.maps) return;
+    const hasPickup = pickupLat !== null && pickupLng !== null;
+    const hasDelivery = deliveryLat !== null && deliveryLng !== null;
+
+    if (focusTarget === 'pickup' && hasPickup) {
+      map.panTo({ lat: pickupLat, lng: pickupLng });
+      map.setZoom(17);
+      return;
+    }
+    if (focusTarget === 'delivery' && hasDelivery) {
+      map.panTo({ lat: deliveryLat, lng: deliveryLng });
+      map.setZoom(17);
+      return;
+    }
+    if (hasPickup && hasDelivery) {
+      const sameSpot =
+        Math.abs(pickupLat - deliveryLat) < 0.0001 &&
+        Math.abs(pickupLng - deliveryLng) < 0.0001;
+      if (sameSpot) {
+        map.panTo({ lat: pickupLat, lng: pickupLng });
+        map.setZoom(16);
+      } else {
+        const bounds = new google.maps.LatLngBounds();
+        bounds.extend({ lat: pickupLat, lng: pickupLng });
+        bounds.extend({ lat: deliveryLat, lng: deliveryLng });
+        map.fitBounds(bounds, { top: 44, right: 44, bottom: 44, left: 44 });
+      }
+      return;
+    }
+    if (hasPickup) {
+      map.panTo({ lat: pickupLat, lng: pickupLng });
+      map.setZoom(16);
+    } else if (hasDelivery) {
+      map.panTo({ lat: deliveryLat, lng: deliveryLng });
+      map.setZoom(16);
+    }
+  }, [map, focusTarget, pickupLat, pickupLng, deliveryLat, deliveryLng]);
+
+  return null;
+}
+
+interface RiderDualLocationMapCardProps {
+  orderNumber: string;
+  pickup: RiderMapEndpointInfo;
+  delivery: RiderMapEndpointInfo;
+  focusTarget?: RiderMapFocusTarget;
+  onChangeFocus?: (target: RiderMapFocusTarget) => void;
+  onOpenFullMap?: (focus: RiderMapFocusTarget) => void;
+}
+
+export function RiderDualLocationMapCard({
+  orderNumber,
+  pickup,
+  delivery,
+  focusTarget = 'both',
+  onChangeFocus,
+  onOpenFullMap,
+}: RiderDualLocationMapCardProps) {
+  const [internalFocus, setInternalFocus] = useState<RiderMapFocusTarget>(focusTarget);
+
+  useEffect(() => {
+    setInternalFocus(focusTarget);
+  }, [focusTarget]);
+
+  const activeFocus = onChangeFocus ? focusTarget : internalFocus;
+  const setFocus = (next: RiderMapFocusTarget) => {
+    if (onChangeFocus) onChangeFocus(next);
+    else setInternalFocus(next);
+  };
+
+  const hasPickup = pickup.latitude !== null && pickup.longitude !== null;
+  const hasDelivery = delivery.latitude !== null && delivery.longitude !== null;
+  const mapInstanceId = useMemo(
+    () => `rider_dual_card_${orderNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+    [orderNumber]
+  );
+
+  const initialCenter = useMemo(() => {
+    if (activeFocus === 'pickup' && hasPickup) {
+      return { lat: pickup.latitude!, lng: pickup.longitude! };
+    }
+    if (activeFocus === 'delivery' && hasDelivery) {
+      return { lat: delivery.latitude!, lng: delivery.longitude! };
+    }
+    if (hasPickup && hasDelivery) {
+      return {
+        lat: Number(((pickup.latitude! + delivery.latitude!) / 2).toFixed(6)),
+        lng: Number(((pickup.longitude! + delivery.longitude!) / 2).toFixed(6)),
+      };
+    }
+    if (hasPickup) return { lat: pickup.latitude!, lng: pickup.longitude! };
+    if (hasDelivery) return { lat: delivery.latitude!, lng: delivery.longitude! };
+    return null;
+  }, [
+    activeFocus,
+    hasPickup,
+    hasDelivery,
+    pickup.latitude,
+    pickup.longitude,
+    delivery.latitude,
+    delivery.longitude,
+  ]);
+
+  const pickupNavUrl = hasPickup
+    ? buildGoogleMapsNavigationUrl(pickup.latitude!, pickup.longitude!)
+    : null;
+  const deliveryNavUrl = hasDelivery
+    ? buildGoogleMapsNavigationUrl(delivery.latitude!, delivery.longitude!)
+    : null;
+
+  return (
+    <div className="rounded-2xl overflow-hidden border border-zinc-800 bg-[#141416] shadow-lg">
+      {/* Header & Pin Switcher */}
+      <div className="px-4 py-3 border-b border-zinc-800/90 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <MapPin className="w-4 h-4 text-amber-400 shrink-0" />
+          <div className="min-w-0">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+              Pickup &amp; Delivery Route Map
+            </p>
+            <p className="text-[11px] text-zinc-400 truncate">
+              {hasPickup && hasDelivery
+                ? 'Showing exact Seller Pickup & Customer Delivery pins'
+                : hasPickup
+                  ? 'Showing exact Seller Pickup pin (Customer pin unavailable)'
+                  : hasDelivery
+                    ? 'Showing exact Customer Delivery pin (Seller pin unavailable)'
+                    : 'No saved GPS pins — use saved addresses below'}
+            </p>
+          </div>
+        </div>
+
+        {(hasPickup || hasDelivery) && (
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {hasPickup && hasDelivery && (
+              <button
+                type="button"
+                onClick={() => setFocus('both')}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                  activeFocus === 'both'
+                    ? 'bg-zinc-100 text-[#141416] border-zinc-100'
+                    : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500'
+                }`}
+              >
+                Both Pins
+              </button>
+            )}
+            {hasPickup && (
+              <button
+                type="button"
+                onClick={() => setFocus('pickup')}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors inline-flex items-center gap-1 ${
+                  activeFocus === 'pickup'
+                    ? 'bg-amber-500 text-[#141416] border-amber-400'
+                    : 'bg-amber-500/10 text-amber-300 border-amber-500/40 hover:bg-amber-500/20'
+                }`}
+              >
+                <Store className="w-3 h-3" />
+                Pickup
+              </button>
+            )}
+            {hasDelivery && (
+              <button
+                type="button"
+                onClick={() => setFocus('delivery')}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors inline-flex items-center gap-1 ${
+                  activeFocus === 'delivery'
+                    ? 'bg-[#991B1B] text-white border-red-400'
+                    : 'bg-red-950/60 text-red-300 border-red-500/40 hover:bg-red-900/50'
+                }`}
+              >
+                <User className="w-3 h-3" />
+                Customer
+              </button>
+            )}
+            {onOpenFullMap && (
+              <button
+                type="button"
+                onClick={() => onOpenFullMap(activeFocus)}
+                className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-zinc-100 transition-colors"
+              >
+                Expand Map
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Interactive Map Canvas (only rendered when at least one real saved coordinate exists) */}
+      {initialCenter ? (
+        <div className="w-full h-[240px] sm:h-[280px] bg-zinc-900 relative">
+          {GOOGLE_MAPS_API_KEY ? (
+            <GoogleMap
+              id={mapInstanceId}
+              mapId="DEMO_MAP_ID"
+              defaultCenter={initialCenter}
+              defaultZoom={hasPickup && hasDelivery ? 14 : 16}
+              gestureHandling="cooperative"
+              streetViewControl={false}
+              mapTypeControl={false}
+              fullscreenControl={false}
+              internalUsageAttributionIds={GMP_ATTRIBUTION_IDS}
+              style={{ width: '100%', height: '100%' }}
+            >
+              <DualPinCameraController
+                mapId={mapInstanceId}
+                focusTarget={activeFocus}
+                pickupLat={pickup.latitude}
+                pickupLng={pickup.longitude}
+                deliveryLat={delivery.latitude}
+                deliveryLng={delivery.longitude}
+              />
+
+              {hasPickup && (
+                <AdvancedMarker
+                  position={{ lat: pickup.latitude!, lng: pickup.longitude! }}
+                  title={`Seller Pickup: ${pickup.label}`}
+                  onClick={() => setFocus('pickup')}
+                >
+                  <Pin
+                    background="#D97706"
+                    borderColor="#FEF3C7"
+                    glyphColor="#141416"
+                    scale={activeFocus === 'pickup' ? 1.25 : 1.1}
+                  />
+                </AdvancedMarker>
+              )}
+
+              {hasDelivery && (
+                <AdvancedMarker
+                  position={{ lat: delivery.latitude!, lng: delivery.longitude! }}
+                  title={`Customer Delivery: ${delivery.label}`}
+                  onClick={() => setFocus('delivery')}
+                >
+                  <Pin
+                    background="#991B1B"
+                    borderColor="#F59E0B"
+                    glyphColor="#FEF3C7"
+                    scale={activeFocus === 'delivery' ? 1.25 : 1.1}
+                  />
+                </AdvancedMarker>
+              )}
+            </GoogleMap>
+          ) : (
+            <div className="w-full h-full flex items-center justify-center p-4 text-xs text-zinc-400 text-center">
+              Interactive map preview unavailable — use exact GPS coordinates &amp; Google Maps navigation buttons below.
+            </div>
+          )}
+
+          {/* Pin Legend Overlay */}
+          <div className="absolute bottom-2.5 left-2.5 right-2.5 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+            <div className="flex flex-wrap items-center gap-2 bg-[#141416]/90 backdrop-blur border border-zinc-700/80 rounded-lg px-2.5 py-1 text-[10px] font-bold">
+              <span className="inline-flex items-center gap-1.5 text-amber-300">
+                <span className="w-2.5 h-2.5 rounded-full bg-amber-500 border border-amber-200" />
+                Pickup{hasPickup ? '' : ' (No Pin)'}
+              </span>
+              <span className="text-zinc-600">•</span>
+              <span className="inline-flex items-center gap-1.5 text-red-300">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#991B1B] border border-amber-400" />
+                Customer{hasDelivery ? '' : ' (No Pin)'}
+              </span>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="p-4 bg-zinc-950/70 border-b border-zinc-800/80 text-xs text-amber-200/90 flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-bold text-amber-300">
+              Saved GPS coordinates are unavailable for both locations
+            </p>
+            <p className="text-zinc-300">
+              No estimated or default map pins are shown. Follow the complete saved Seller Pickup and Customer Delivery addresses below.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Coordinate Readout & Missing Pin Indicators */}
+      <div className="p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        {/* Seller Pin Summary */}
+        <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1">
+              <Store className="w-3 h-3" />
+              Seller Pickup Pin
+            </span>
+            {hasPickup ? (
+              <span className="font-mono text-[10px] text-emerald-300">
+                {formatCoordinates(pickup.latitude!, pickup.longitude!)}
+              </span>
+            ) : (
+              <span className="text-[10px] font-bold text-amber-300">No Saved Pin</span>
+            )}
+          </div>
+          {hasPickup ? (
+            <p className="text-[11px] text-zinc-300 line-clamp-2">
+              {pickup.mapAddress || pickup.address}
+            </p>
+          ) : (
+            <p className="text-[11px] text-amber-200/80">
+              Store map pin not saved. Use address: {pickup.address || 'Check store details'}
+            </p>
+          )}
+          {pickupNavUrl && (
+            <a
+              href={pickupNavUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-1 w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-[11px] font-extrabold transition-colors"
+            >
+              <Navigation className="w-3.5 h-3.5" />
+              Navigate to Store
+            </a>
+          )}
+        </div>
+
+        {/* Customer Pin Summary */}
+        <div className="rounded-xl bg-[#1A1A1E] border border-zinc-800 p-3 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-red-300 flex items-center gap-1">
+              <User className="w-3 h-3" />
+              Customer Delivery Pin
+            </span>
+            {hasDelivery ? (
+              <span className="font-mono text-[10px] text-emerald-300">
+                {formatCoordinates(delivery.latitude!, delivery.longitude!)}
+              </span>
+            ) : (
+              <span className="text-[10px] font-bold text-amber-300">No Saved Pin</span>
+            )}
+          </div>
+          {hasDelivery ? (
+            <p className="text-[11px] text-zinc-300 line-clamp-2">
+              {delivery.mapAddress || delivery.address}
+            </p>
+          ) : (
+            <p className="text-[11px] text-amber-200/80">
+              Customer map pin not saved. Use address: {delivery.address || 'Check delivery details'}
+            </p>
+          )}
+          {deliveryNavUrl && (
+            <a
+              href={deliveryNavUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-1 w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-[11px] font-extrabold transition-colors"
+            >
+              <Navigation className="w-3.5 h-3.5" />
+              Navigate to Customer
+            </a>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface RiderDualLocationMapModalProps {
+  open: boolean;
+  onClose: () => void;
+  orderNumber: string;
+  initialFocus: RiderMapFocusTarget;
+  pickup: RiderMapEndpointInfo & {
+    sellerName?: string;
+    sellerPhone?: string;
+    pickupInstructions?: string;
+  };
+  delivery: RiderMapEndpointInfo & {
+    customerPhone?: string;
+    barangay?: string;
+    landmark?: string;
+    instructions?: string;
+  };
+}
+
+export function RiderDualLocationMapModal({
+  open,
+  onClose,
+  orderNumber,
+  initialFocus,
+  pickup,
+  delivery,
+}: RiderDualLocationMapModalProps) {
+  const [focusTarget, setFocusTarget] = useState<RiderMapFocusTarget>(initialFocus);
+
+  useEffect(() => {
+    if (open) {
+      setFocusTarget(initialFocus);
+    }
+  }, [open, initialFocus]);
+
+  if (!open) return null;
+
+  const hasPickup = pickup.latitude !== null && pickup.longitude !== null;
+  const hasDelivery = delivery.latitude !== null && delivery.longitude !== null;
+  const mapInstanceId = `rider_dual_modal_${orderNumber.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+
+  const defaultCenter =
+    focusTarget === 'pickup' && hasPickup
+      ? { lat: pickup.latitude!, lng: pickup.longitude! }
+      : focusTarget === 'delivery' && hasDelivery
+        ? { lat: delivery.latitude!, lng: delivery.longitude! }
+        : hasPickup && hasDelivery
+          ? {
+              lat: Number(((pickup.latitude! + delivery.latitude!) / 2).toFixed(6)),
+              lng: Number(((pickup.longitude! + delivery.longitude!) / 2).toFixed(6)),
+            }
+          : hasPickup
+            ? { lat: pickup.latitude!, lng: pickup.longitude! }
+            : hasDelivery
+              ? { lat: delivery.latitude!, lng: delivery.longitude! }
+              : null;
+
+  const pickupNavUrl = hasPickup
+    ? buildGoogleMapsNavigationUrl(pickup.latitude!, pickup.longitude!)
+    : null;
+  const deliveryNavUrl = hasDelivery
+    ? buildGoogleMapsNavigationUrl(delivery.latitude!, delivery.longitude!)
+    : null;
+
+  return (
+    <div className="fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <div className="bg-[#141416] text-white w-full sm:max-w-3xl rounded-t-3xl sm:rounded-3xl border border-amber-500/30 shadow-2xl overflow-hidden max-h-[94vh] flex flex-col">
+        <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-[10px] font-bold uppercase tracking-widest text-amber-400">
+              {orderNumber} · Seller Pickup &amp; Customer Delivery Map
+            </p>
+            <h3 className="font-display text-base sm:text-lg font-bold truncate">
+              {pickup.label} → {delivery.label}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close delivery route map"
+            className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-zinc-200 transition-colors"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Focus Switcher */}
+        {(hasPickup || hasDelivery) && (
+          <div className="px-5 py-2.5 bg-zinc-950/80 border-b border-white/10 flex flex-wrap items-center gap-2">
+            {hasPickup && hasDelivery && (
+              <button
+                type="button"
+                onClick={() => setFocusTarget('both')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors ${
+                  focusTarget === 'both'
+                    ? 'bg-white text-[#141416] border-white'
+                    : 'bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500'
+                }`}
+              >
+                Show Both Pins
+              </button>
+            )}
+            {hasPickup && (
+              <button
+                type="button"
+                onClick={() => setFocusTarget('pickup')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors inline-flex items-center gap-1.5 ${
+                  focusTarget === 'pickup'
+                    ? 'bg-amber-500 text-[#141416] border-amber-400'
+                    : 'bg-amber-500/10 text-amber-300 border-amber-500/40'
+                }`}
+              >
+                <Store className="w-3.5 h-3.5" />
+                Focus Seller Pickup
+              </button>
+            )}
+            {hasDelivery && (
+              <button
+                type="button"
+                onClick={() => setFocusTarget('delivery')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors inline-flex items-center gap-1.5 ${
+                  focusTarget === 'delivery'
+                    ? 'bg-[#991B1B] text-white border-red-400'
+                    : 'bg-red-950/60 text-red-300 border-red-500/40'
+                }`}
+              >
+                <User className="w-3.5 h-3.5" />
+                Focus Customer Delivery
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Map Canvas */}
+        <div className="w-full h-[320px] sm:h-[380px] bg-zinc-900 relative shrink-0">
+          {defaultCenter && GOOGLE_MAPS_API_KEY ? (
+            <GoogleMap
+              id={mapInstanceId}
+              mapId="DEMO_MAP_ID"
+              defaultCenter={defaultCenter}
+              defaultZoom={hasPickup && hasDelivery ? 14 : 17}
+              gestureHandling="greedy"
+              streetViewControl={false}
+              mapTypeControl={true}
+              fullscreenControl={false}
+              internalUsageAttributionIds={GMP_ATTRIBUTION_IDS}
+              style={{ width: '100%', height: '100%' }}
+            >
+              <DualPinCameraController
+                mapId={mapInstanceId}
+                focusTarget={focusTarget}
+                pickupLat={pickup.latitude}
+                pickupLng={pickup.longitude}
+                deliveryLat={delivery.latitude}
+                deliveryLng={delivery.longitude}
+              />
+              {hasPickup && (
+                <AdvancedMarker
+                  position={{ lat: pickup.latitude!, lng: pickup.longitude! }}
+                  title={`Seller Pickup: ${pickup.label}`}
+                  onClick={() => setFocusTarget('pickup')}
+                >
+                  <Pin
+                    background="#D97706"
+                    borderColor="#FEF3C7"
+                    glyphColor="#141416"
+                    scale={1.3}
+                  />
+                </AdvancedMarker>
+              )}
+              {hasDelivery && (
+                <AdvancedMarker
+                  position={{ lat: delivery.latitude!, lng: delivery.longitude! }}
+                  title={`Customer Delivery: ${delivery.label}`}
+                  onClick={() => setFocusTarget('delivery')}
+                >
+                  <Pin
+                    background="#991B1B"
+                    borderColor="#F59E0B"
+                    glyphColor="#FEF3C7"
+                    scale={1.3}
+                  />
+                </AdvancedMarker>
+              )}
+            </GoogleMap>
+          ) : (
+            <div className="w-full h-full flex items-center justify-center p-6 text-sm text-zinc-400 text-center">
+              {defaultCenter
+                ? 'Interactive map unavailable without API key. Use the Google Maps navigation buttons below.'
+                : 'No saved GPS coordinates are attached to this order. Follow the saved addresses below.'}
+            </div>
+          )}
+        </div>
+
+        {/* Details & Google Maps Navigation Buttons */}
+        <div className="p-4 sm:p-5 space-y-3 overflow-y-auto">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div className="rounded-2xl bg-white/5 border border-amber-500/25 p-3.5 space-y-1.5">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
+                1. Seller Pickup Location
+              </p>
+              <p className="font-bold text-white">{pickup.label}</p>
+              {pickup.sellerName && <p className="text-zinc-300">Seller: {pickup.sellerName}</p>}
+              <p className="text-zinc-300">{pickup.address}</p>
+              {pickup.pickupInstructions && (
+                <p className="text-amber-200">
+                  <strong>Pickup Note:</strong> {pickup.pickupInstructions}
+                </p>
+              )}
+              <p className="font-mono text-[11px] text-emerald-300 pt-1 border-t border-white/10">
+                {hasPickup
+                  ? `GPS: ${formatCoordinates(pickup.latitude!, pickup.longitude!)}`
+                  : 'GPS Pin: Not saved — follow store address'}
+              </p>
+            </div>
+
+            <div className="rounded-2xl bg-white/5 border border-red-500/25 p-3.5 space-y-1.5">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-red-300">
+                2. Customer Delivery Location
+              </p>
+              <p className="font-bold text-white">{delivery.label}</p>
+              <p className="text-zinc-300">{delivery.address}</p>
+              {delivery.landmark && (
+                <p className="text-zinc-400">
+                  <strong className="text-zinc-200">Landmark:</strong> {delivery.landmark}
+                </p>
+              )}
+              {delivery.instructions && (
+                <p className="text-amber-200">
+                  <strong>Delivery Note:</strong> {delivery.instructions}
+                </p>
+              )}
+              <p className="font-mono text-[11px] text-emerald-300 pt-1 border-t border-white/10">
+                {hasDelivery
+                  ? `GPS: ${formatCoordinates(delivery.latitude!, delivery.longitude!)}`
+                  : 'GPS Pin: Not saved — follow customer address'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            {pickupNavUrl && (
+              <a
+                href={pickupNavUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#141416] text-xs font-extrabold transition-colors"
+              >
+                <Navigation className="w-4 h-4" />
+                Navigate to Store (Google Maps)
+              </a>
+            )}
+            {deliveryNavUrl && (
+              <a
+                href={deliveryNavUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-gradient-to-r from-[#991B1B] to-[#B91C1C] hover:from-[#7F1D1D] hover:to-[#991B1B] text-white text-xs font-extrabold shadow-lg transition-all"
+              >
+                <Navigation className="w-4 h-4" />
+                Navigate to Customer (Google Maps)
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-3 rounded-xl bg-white/10 hover:bg-white/15 text-zinc-200 text-xs font-bold transition-colors"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+

@@ -26,13 +26,21 @@
         },
         "role": {
           "type": "string",
-          "enum": ["customer", "admin", "rider"],
-          "description": "Account role. Customer self-registration is strictly restricted to customer."
+          "enum": ["customer", "admin", "rider", "seller"],
+          "description": "Account role. Customer self-registration is strictly restricted to customer; only Admin can assign seller."
         },
         "accountStatus": {
           "type": "string",
           "enum": ["active", "suspended"],
           "description": "Account lifecycle status. Customer self-registration defaults strictly to active."
+        },
+        "storeId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sellerStatus": {
+          "type": "string",
+          "enum": ["", "PENDING", "APPROVED", "REJECTED", "SUSPENDED", "INACTIVE"]
         },
         "photoURL": {
           "type": "string",
@@ -207,11 +215,37 @@
           "type": "string",
           "maxLength": 500
         },
+        "createdBy": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Strict ownership marker separating official admin-managed dishes from seller products."
+        },
+        "storeId": {
+          "type": "string",
+          "enum": ["buhkari_house"]
+        },
+        "storeName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
         "isAvailable": {
           "type": "boolean"
         },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether the official dish is published and visible to customers."
+        },
         "isFeatured": {
           "type": "boolean"
+        },
+        "featuredVisible": {
+          "type": "boolean",
+          "description": "Whether a featured admin dish is currently visible in the Customer Featured Menu."
+        },
+        "featuredSortOrder": {
+          "type": "number",
+          "description": "Admin-controlled display order for official dishes inside the Featured Menu."
         },
         "sortOrder": {
           "type": "number"
@@ -1113,6 +1147,11 @@
         "riderName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "customerName": { "type": "string", "maxLength": 100 },
         "barangay": { "type": "string", "maxLength": 80 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "sellerUid": { "type": "string", "maxLength": 128 },
+        "paymentMethod": { "type": "string", "maxLength": 30 },
+        "foodSubtotal": { "type": "number" },
         "expectedAmount": { "type": "number" },
         "collectedAmount": { "type": "number" },
         "deliveryFee": { "type": "number" },
@@ -1123,6 +1162,12 @@
         "collectedAtMs": { "type": "number" },
         "verifiedAt": { "type": "string", "format": "date-time" },
         "verifiedByAdminUid": { "type": "string", "maxLength": 128 },
+        "walletSettled": { "type": "boolean" },
+        "walletSettledAtMs": { "type": "number" },
+        "commissionRatePercent": { "type": "number" },
+        "commissionAmount": { "type": "number" },
+        "netSellerAmount": { "type": "number" },
+        "sellerAllocations": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -1244,6 +1289,859 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tokenId", "customerId", "token", "platform", "deviceLabel", "appPackage", "isActive", "createdAt", "updatedAt"]
+    },
+    "MarketplaceStore": {
+      "title": "MarketplaceStore",
+      "description": "Multi-vendor food business store in General Emilio Aguinaldo (Bailen), Cavite stored under /stores/{storeId}. Only Admin can approve, suspend, reject, or feature stores.",
+      "type": "object",
+      "properties": {
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "ownerEmail": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "ownerPhone": { "type": "string", "minLength": 7, "maxLength": 20 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "description": { "type": "string", "minLength": 4, "maxLength": 400 },
+        "category": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "specialties": { "type": "string", "maxLength": 240 },
+        "province": { "type": "string", "maxLength": 80 },
+        "city": { "type": "string", "maxLength": 80 },
+        "barangay": { "type": "string", "maxLength": 80 },
+        "streetAddress": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "completeAddress": { "type": "string", "minLength": 4, "maxLength": 260 },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "mapAddress": { "type": "string", "maxLength": 240 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "coverPhotoUrl": { "type": "string", "maxLength": 500 },
+        "businessPermitUrl": { "type": "string", "maxLength": 500 },
+        "operatingHours": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "approvalStatus": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "SUSPENDED", "INACTIVE"] },
+        "isActive": { "type": "boolean" },
+        "isOpen": { "type": "boolean" },
+        "temporaryClosure": { "type": "boolean" },
+        "temporaryClosureReason": { "type": "string", "maxLength": 200 },
+        "isFeatured": { "type": "boolean" },
+        "featuredActive": { "type": "boolean" },
+        "featuredPriority": { "type": "number" },
+        "ratingAverage": { "type": "number" },
+        "ratingCount": { "type": "number" },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "additionalDocsNote": { "type": "string", "maxLength": 300 },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "approvedByAdminUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "storeId", "ownerUid", "ownerName", "ownerEmail", "ownerPhone",
+        "name", "description", "category", "specialties", "province", "city",
+        "barangay", "streetAddress", "completeAddress", "logoUrl", "coverPhotoUrl",
+        "businessPermitUrl", "operatingHours", "approvalStatus", "isActive", "isOpen",
+        "temporaryClosure", "temporaryClosureReason", "isFeatured", "featuredActive",
+        "featuredPriority", "ratingAverage", "ratingCount", "rejectionReason",
+        "additionalDocsNote", "createdAt", "updatedAt"
+      ]
+    },
+    "StoreApplication": {
+      "title": "StoreApplication",
+      "description": "Local food business registration application under /storeApplications/{applicationId}. Created as PENDING by applicant; approved/rejected exclusively by Admin.",
+      "type": "object",
+      "properties": {
+        "applicationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "mobileNumber": { "type": "string", "minLength": 7, "maxLength": 20 },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "storeName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "storeDescription": { "type": "string", "minLength": 4, "maxLength": 400 },
+        "storeCategory": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "barangay": { "type": "string", "maxLength": 80 },
+        "streetAddress": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "completeAddress": { "type": "string", "minLength": 4, "maxLength": 260 },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "mapAddress": { "type": "string", "maxLength": 240 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "coverPhotoUrl": { "type": "string", "maxLength": 500 },
+        "businessPermitUrl": { "type": "string", "maxLength": 500 },
+        "operatingHours": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "specialties": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "DOCS_REQUESTED"] },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "adminNotes": { "type": "string", "maxLength": 300 },
+        "additionalDocsRequest": { "type": "string", "maxLength": 300 },
+        "additionalDocsResponseNote": { "type": "string", "maxLength": 300 },
+        "reviewedByAdminUid": { "type": "string", "maxLength": 128 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "applicationId", "storeId", "ownerUid", "ownerName", "mobileNumber", "email",
+        "storeName", "storeDescription", "storeCategory", "barangay", "streetAddress",
+        "completeAddress", "logoUrl", "coverPhotoUrl", "businessPermitUrl",
+        "operatingHours", "specialties", "status", "rejectionReason", "adminNotes",
+        "additionalDocsRequest", "additionalDocsResponseNote", "reviewedByAdminUid",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "VendorProduct": {
+      "title": "VendorProduct",
+      "description": "Food product belonging to a specific approved store under /products/{productId}.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "category": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "description": { "type": "string", "minLength": 4, "maxLength": 300 },
+        "price": { "type": "number" },
+        "servingSize": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "isAvailable": { "type": "boolean" },
+        "isFeatured": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "orderCount": { "type": "number" },
+        "customizationEnabled": { "type": "boolean" },
+        "customizationGroups": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "storeId", "storeName", "ownerUid", "name", "category", "description",
+        "price", "servingSize", "imageUrl", "isAvailable", "isFeatured", "sortOrder",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "VendorCategory": {
+      "title": "VendorCategory",
+      "description": "Custom food menu category belonging to a specific approved store under /categories/{categoryId}.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "sortOrder": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "storeId", "ownerUid", "name", "sortOrder", "isActive", "createdAt", "updatedAt"]
+    },
+    "StoreReview": {
+      "title": "StoreReview",
+      "description": "Customer rating and review for an approved store under /storeReviews/{reviewId}.",
+      "type": "object",
+      "properties": {
+        "reviewId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reviewId", "storeId", "customerId", "customerName", "orderId", "rating", "comment", "createdAt", "updatedAt"]
+    },
+    "SellerNotification": {
+      "title": "SellerNotification",
+      "description": "Private seller & store notification alerts under /notifications/{notificationId}.",
+      "type": "object",
+      "properties": {
+        "notificationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "type": { "type": "string", "enum": ["new_order", "order_cancelled", "order_status", "customer_message", "seller_message", "store_status", "admin_announcement", "wallet_earnings", "withdrawal_submitted", "withdrawal_approved", "withdrawal_rejected", "withdrawal_paid", "wallet_suspended", "featured_activated", "featured_expiring_24h", "featured_expiring_1h", "featured_expired", "featured_renewed", "cashin_submitted", "cashin_approved", "cashin_rejected", "wallet_transfer_completed", "insufficient_topup"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "relatedOrderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 100 },
+        "senderRole": { "type": "string", "enum": ["", "customer", "seller", "admin"] },
+        "actionTarget": { "type": "string", "enum": ["", "seller", "seller_messages", "customer_messages", "orders", "wallet", "featured_menu"] },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "notificationId", "recipientUid", "storeId", "storeName", "type",
+        "title", "message", "relatedOrderId", "orderNumber", "isRead",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "StoreCustomerMessage": {
+      "title": "StoreCustomerMessage",
+      "description": "Direct messages between a customer and an approved store owner under /storeMessages/{messageId}.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "storeOwnerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "senderRole": { "type": "string", "enum": ["customer", "seller"] },
+        "messageText": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "relatedOrderId": { "type": "string", "maxLength": 128 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "messageId", "storeId", "storeName", "storeOwnerUid", "customerId",
+        "customerName", "senderRole", "messageText", "relatedOrderId", "isRead", "createdAt"
+      ]
+    },
+    "StoreConversation": {
+      "title": "StoreConversation",
+      "description": "Real-time private conversation thread between a customer and an approved Bailen partner store.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "storeLogoUrl": { "type": "string", "maxLength": 500 },
+        "storeOwnerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerPhotoUrl": { "type": "string", "maxLength": 500 },
+        "lastMessage": { "type": "string", "maxLength": 500 },
+        "lastMessageSenderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "lastMessageSenderRole": { "type": "string", "enum": ["customer", "seller"] },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "unreadCustomerCount": { "type": "integer" },
+        "unreadSellerCount": { "type": "integer" },
+        "relatedOrderId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["open", "archived"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "conversationId", "storeId", "storeName", "storeLogoUrl", "storeOwnerUid",
+        "customerId", "customerName", "customerPhotoUrl", "lastMessage",
+        "lastMessageSenderUid", "lastMessageSenderRole", "lastMessageAt",
+        "unreadCustomerCount", "unreadSellerCount", "relatedOrderId", "status",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "StoreMessage": {
+      "title": "StoreMessage",
+      "description": "Individual real-time message inside a customer-to-seller conversation with delivery and read receipts.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeOwnerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderRole": { "type": "string", "enum": ["customer", "seller"] },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "topic": { "type": "string", "enum": ["general", "availability", "ingredients", "order", "menu"] },
+        "relatedOrderId": { "type": "string", "maxLength": 128 },
+        "deliveryStatus": { "type": "string", "enum": ["sent", "delivered", "read"] },
+        "isRead": { "type": "boolean" },
+        "deliveredAtMs": { "type": "integer" },
+        "readAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "messageId", "conversationId", "storeId", "storeOwnerUid", "customerId",
+        "senderUid", "recipientUid", "senderRole", "senderName", "content",
+        "topic", "relatedOrderId", "deliveryStatus", "isRead",
+        "deliveredAtMs", "readAtMs", "createdAt"
+      ]
+    },
+    "MessageParticipant": {
+      "title": "MessageParticipant",
+      "description": "Explicit participant membership and unread state for a customer-to-seller conversation.",
+      "type": "object",
+      "properties": {
+        "participantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeOwnerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["customer", "seller"] },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "avatarUrl": { "type": "string", "maxLength": 500 },
+        "unreadCount": { "type": "integer" },
+        "lastReadAtMs": { "type": "integer" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "participantId", "conversationId", "storeId", "storeOwnerUid", "customerId",
+        "userUid", "role", "displayName", "avatarUrl", "unreadCount",
+        "lastReadAtMs", "joinedAt", "updatedAt"
+      ]
+    },
+    "SellerWallet": {
+      "title": "SellerWallet",
+      "description": "Server/Admin-controlled financial wallet linked 1-to-1 to an approved seller UID and store ID. Never directly editable by sellers or riders.",
+      "type": "object",
+      "properties": {
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sellerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sellerEmail": { "type": "string", "maxLength": 160 },
+        "availableBalance": { "type": "number" },
+        "topUpBalance": { "type": "number" },
+        "pendingBalance": { "type": "number" },
+        "totalEarnings": { "type": "number" },
+        "totalWithdrawals": { "type": "number" },
+        "totalCommissionPaid": { "type": "number" },
+        "totalTopUps": { "type": "number" },
+        "totalPromoSpent": { "type": "number" },
+        "walletStatus": { "type": "string", "enum": ["active", "suspended", "inactive"] },
+        "suspensionReason": { "type": "string", "maxLength": 300 },
+        "lastTransactionId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "sellerUid", "storeId", "storeName", "sellerName", "sellerEmail",
+        "availableBalance", "pendingBalance", "totalEarnings", "totalWithdrawals",
+        "totalCommissionPaid", "walletStatus", "suspensionReason", "lastTransactionId",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "SellerPayoutAccount": {
+      "title": "SellerPayoutAccount",
+      "description": "Protected seller payout destination (GCash or Bank) and KYC verification record under /sellerPayoutAccounts/{sellerUid}.",
+      "type": "object",
+      "properties": {
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "defaultMethod": { "type": "string", "enum": ["gcash", "bank_transfer"] },
+        "gcashNumber": { "type": "string", "maxLength": 24 },
+        "gcashAccountName": { "type": "string", "maxLength": 100 },
+        "bankName": { "type": "string", "maxLength": 80 },
+        "bankAccountNumber": { "type": "string", "maxLength": 40 },
+        "bankAccountName": { "type": "string", "maxLength": 100 },
+        "kycStatus": { "type": "string", "enum": ["not_submitted", "pending", "verified", "rejected"] },
+        "kycDocumentType": { "type": "string", "maxLength": 60 },
+        "kycDocumentUrl": { "type": "string", "maxLength": 500 },
+        "kycRejectionReason": { "type": "string", "maxLength": 300 },
+        "kycSubmittedAt": { "type": "string", "format": "date-time" },
+        "kycReviewedAt": { "type": "string", "format": "date-time" },
+        "kycReviewedByAdminUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "sellerUid", "storeId", "storeName", "defaultMethod", "gcashNumber",
+        "gcashAccountName", "bankName", "bankAccountNumber", "bankAccountName",
+        "kycStatus", "kycDocumentType", "kycDocumentUrl", "kycRejectionReason",
+        "kycReviewedByAdminUid", "createdAt", "updatedAt"
+      ]
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Immutable financial ledger record tracking every seller wallet credit, commission deduction, withdrawal reservation, refund, payment, or admin adjustment.",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "withdrawalRequestId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["order_earnings", "commission_deduction", "commission_refund", "withdrawal_reservation", "withdrawal_refund", "withdrawal_payment", "admin_adjustment", "featured_menu_fee", "cash_in_credit", "earning_to_topup_out", "earning_to_topup_in", "topup_adjustment"] },
+        "amount": { "type": "number" },
+        "grossAmount": { "type": "number" },
+        "commissionDeduction": { "type": "number" },
+        "previousBalance": { "type": "number" },
+        "newBalance": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed", "reserved", "refunded", "reversed"] },
+        "authorizedSource": { "type": "string", "enum": ["rider_cod_collection", "rider_remittance_reconciliation", "admin_withdrawal_approval", "admin_withdrawal_payment", "admin_withdrawal_rejection", "admin_manual_adjustment", "admin_commission_reversal", "featured_menu_payment", "admin_cashin_approval", "seller_earning_transfer", "cloud_function"] },
+        "authorizedByUid": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "payoutReference": { "type": "string", "maxLength": 120 },
+        "walletBucket": { "type": "string", "enum": ["earning", "topup"] },
+        "sourceWallet": { "type": "string", "maxLength": 40 },
+        "destinationWallet": { "type": "string", "maxLength": 40 },
+        "cashInRequestId": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": [
+        "transactionId", "sellerUid", "storeId", "storeName", "orderId",
+        "orderNumber", "withdrawalRequestId", "type", "amount", "grossAmount",
+        "commissionDeduction", "previousBalance", "newBalance", "status",
+        "authorizedSource", "authorizedByUid", "description", "payoutReference",
+        "createdAt", "createdAtMs"
+      ]
+    },
+    "WithdrawalRequest": {
+      "title": "WithdrawalRequest",
+      "description": "Seller withdrawal request moving strictly through Pending -> Processing (Approved/Reserved) -> Paid or Rejected under Admin governance.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sellerEmail": { "type": "string", "maxLength": 160 },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "requestedAmount": { "type": "number" },
+        "withdrawalMethod": { "type": "string", "enum": ["gcash", "bank_transfer"] },
+        "accountNumber": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "accountHolderName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "bankName": { "type": "string", "maxLength": 80 },
+        "kycStatusSnapshot": { "type": "string", "enum": ["not_submitted", "pending", "verified", "rejected"] },
+        "status": { "type": "string", "enum": ["pending", "processing", "paid", "rejected"] },
+        "payoutReference": { "type": "string", "maxLength": 120 },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "adminNote": { "type": "string", "maxLength": 300 },
+        "processedByAdminUid": { "type": "string", "maxLength": 128 },
+        "paidByAdminUid": { "type": "string", "maxLength": 128 },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "paidAt": { "type": "string", "format": "date-time" },
+        "rejectedAt": { "type": "string", "format": "date-time" },
+        "requestedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "requestId", "sellerUid", "sellerName", "sellerEmail", "storeId", "storeName",
+        "requestedAmount", "withdrawalMethod", "accountNumber", "accountHolderName",
+        "bankName", "kycStatusSnapshot", "status", "payoutReference", "rejectionReason",
+        "adminNote", "processedByAdminUid", "paidByAdminUid", "requestedAtMs",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "WalletSettings": {
+      "title": "WalletSettings",
+      "description": "Platform-wide commission rate and seller withdrawal min/max limits configured by Admin.",
+      "type": "object",
+      "properties": {
+        "settingId": { "type": "string", "enum": ["default"] },
+        "commissionRatePercent": { "type": "number" },
+        "minWithdrawalAmount": { "type": "number" },
+        "maxWithdrawalAmount": { "type": "number" },
+        "requireKycForWithdrawal": { "type": "boolean" },
+        "updatedByAdminUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "settingId", "commissionRatePercent", "minWithdrawalAmount",
+        "maxWithdrawalAmount", "requireKycForWithdrawal", "updatedByAdminUid", "updatedAt"
+      ]
+    },
+    "WalletAuditLog": {
+      "title": "WalletAuditLog",
+      "description": "Immutable admin financial audit trail recording every manual adjustment, suspension, approval, payment, rejection, and KYC decision.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "enum": ["wallet_created", "wallet_suspended", "wallet_reactivated", "remittance_settled", "withdrawal_approved", "withdrawal_paid", "withdrawal_rejected", "manual_adjustment", "kyc_verified", "kyc_rejected", "settings_updated", "commission_settings_updated", "commission_reversed", "featured_menu_settings_updated", "featured_dish_moderated", "cashin_approved", "cashin_rejected", "gcash_settings_updated", "reconciliation_run", "security_alert"] },
+        "adminUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sellerUid": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "relatedId": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "previousBalance": { "type": "number" },
+        "newBalance": { "type": "number" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": [
+        "logId", "action", "adminUid", "sellerUid", "storeId", "relatedId",
+        "amount", "previousBalance", "newBalance", "reason", "createdAt", "createdAtMs"
+      ]
+    },
+    "SellerCommissionConfig": {
+      "title": "SellerCommissionConfig",
+      "description": "Per-seller admin commission percentage override and enable/disable toggle under /sellerCommissionSettings/{sellerUid}. Strictly Admin-writable.",
+      "type": "object",
+      "properties": {
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sellerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "commissionEnabled": { "type": "boolean" },
+        "useDefaultRate": { "type": "boolean" },
+        "customCommissionRatePercent": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 240 },
+        "updatedByAdminUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "sellerUid", "storeId", "storeName", "sellerName", "commissionEnabled",
+        "useDefaultRate", "customCommissionRatePercent", "notes", "updatedByAdminUid",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "CommissionTransaction": {
+      "title": "CommissionTransaction",
+      "description": "Immutable admin commission ledger entry recording every commission deduction or cancellation/refund reversal linked to its order and seller.",
+      "type": "object",
+      "properties": {
+        "commissionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sellerName": { "type": "string", "maxLength": 100 },
+        "entryType": { "type": "string", "enum": ["deduction", "reversal"] },
+        "grossFoodSubtotal": { "type": "number" },
+        "deliveryFeeExcluded": { "type": "number" },
+        "commissionRatePercent": { "type": "number" },
+        "commissionAmount": { "type": "number" },
+        "sellerNetEarnings": { "type": "number" },
+        "status": { "type": "string", "enum": ["paid", "pending", "reversed"] },
+        "walletTransactionId": { "type": "string", "maxLength": 128 },
+        "authorizedSource": { "type": "string", "enum": ["rider_cod_collection", "rider_remittance_reconciliation", "admin_withdrawal_approval", "admin_withdrawal_payment", "admin_withdrawal_rejection", "admin_manual_adjustment", "admin_commission_reversal", "cloud_function"] },
+        "authorizedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": [
+        "commissionId", "orderId", "orderNumber", "sellerUid", "storeId", "storeName",
+        "sellerName", "entryType", "grossFoodSubtotal", "deliveryFeeExcluded",
+        "commissionRatePercent", "commissionAmount", "sellerNetEarnings", "status",
+        "walletTransactionId", "authorizedSource", "authorizedByUid", "reason",
+        "createdAt", "createdAtMs"
+      ]
+    },
+    "FeaturedMenuSettings": {
+      "title": "FeaturedMenuSettings",
+      "description": "Admin-managed Featured Menu configuration controlling paid featured dish slot price, enablement toggle, and maximum featured dishes per seller.",
+      "type": "object",
+      "properties": {
+        "settingId": { "type": "string", "enum": ["default"] },
+        "freeSlotsPerSeller": { "type": "integer" },
+        "paidSlotPrice": { "type": "number" },
+        "paidSlotsEnabled": { "type": "boolean" },
+        "maxFeaturedPerSeller": { "type": "integer" },
+        "maxPaidFeaturedPerSeller": { "type": "integer" },
+        "plans": { "type": "object" },
+        "updatedByAdminUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "settingId", "freeSlotsPerSeller", "paidSlotPrice", "paidSlotsEnabled",
+        "maxFeaturedPerSeller", "updatedByAdminUid", "updatedAt"
+      ]
+    },
+    "FeaturedDish": {
+      "title": "FeaturedDish",
+      "description": "Seller featured dish listing displayed in the Customer App Featured Menu. One permanent free slot (free_{sellerUid}) plus independent paid subscription slots (paid_{sellerUid}_{productId}).",
+      "type": "object",
+      "properties": {
+        "featuredId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dishName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "price": { "type": "number" },
+        "servingSize": { "type": "string", "maxLength": 80 },
+        "imageUrl": { "type": "string", "maxLength": 2000 },
+        "isAvailable": { "type": "boolean" },
+        "slotType": { "type": "string", "enum": ["free", "paid"] },
+        "status": { "type": "string", "enum": ["approved", "suspended", "removed"] },
+        "feePaid": { "type": "number" },
+        "paymentId": { "type": "string", "maxLength": 128 },
+        "moderationReason": { "type": "string", "maxLength": 300 },
+        "moderatedByAdminUid": { "type": "string", "maxLength": 128 },
+        "activeSubscriptionId": { "type": "string", "maxLength": 128 },
+        "planKey": { "type": "string", "enum": ["", "1d", "3d", "7d", "14d", "15d", "30d"] },
+        "durationDays": { "type": "integer" },
+        "planLabel": { "type": "string", "maxLength": 60 },
+        "purchasedAtMs": { "type": "number" },
+        "activatedAtMs": { "type": "number" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "expiresAtMs": { "type": "number" },
+        "subscriptionStatus": { "type": "string", "enum": ["free", "active", "expired", "renewed"] },
+        "isRenewed": { "type": "boolean" },
+        "renewalCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": [
+        "featuredId", "sellerUid", "storeId", "storeName", "productId", "dishName",
+        "category", "description", "price", "servingSize", "imageUrl", "isAvailable",
+        "slotType", "status", "feePaid", "paymentId", "moderationReason",
+        "moderatedByAdminUid", "createdAt", "updatedAt", "createdAtMs"
+      ]
+    },
+    "FeaturedDishSubscription": {
+      "title": "FeaturedDishSubscription",
+      "description": "Independent permanent subscription record for every individual paid featured dish purchase or renewal with its own expiration timer and notification deduplication flags.",
+      "type": "object",
+      "properties": {
+        "subscriptionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "featuredId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dishName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "planKey": { "type": "string", "enum": ["1d", "3d", "7d", "14d", "15d", "30d"] },
+        "durationDays": { "type": "integer" },
+        "planLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "amountPaid": { "type": "number" },
+        "paymentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "walletTransactionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "isRenewal": { "type": "boolean" },
+        "previousSubscriptionId": { "type": "string", "maxLength": 128 },
+        "purchasedAt": { "type": "string", "format": "date-time" },
+        "activatedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "purchasedAtMs": { "type": "number" },
+        "activatedAtMs": { "type": "number" },
+        "expiresAtMs": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "expired", "renewed", "cancelled"] },
+        "notified24hSent": { "type": "boolean" },
+        "notified1hSent": { "type": "boolean" },
+        "notifiedExpiredSent": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "subscriptionId", "featuredId", "sellerUid", "sellerName", "storeId", "storeName",
+        "productId", "dishName", "planKey", "durationDays", "planLabel", "amountPaid",
+        "paymentId", "walletTransactionId", "idempotencyKey", "isRenewal",
+        "previousSubscriptionId", "purchasedAt", "activatedAt", "expiresAt",
+        "purchasedAtMs", "activatedAtMs", "expiresAtMs", "status",
+        "notified24hSent", "notified1hSent", "notifiedExpiredSent", "createdAt", "updatedAt"
+      ]
+    },
+    "FeaturedMenuPayment": {
+      "title": "FeaturedMenuPayment",
+      "description": "Immutable payment ledger entry recording every Seller Wallet deduction for initial purchase or renewal of a paid Featured Menu dish subscription.",
+      "type": "object",
+      "properties": {
+        "paymentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "featuredId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subscriptionId": { "type": "string", "maxLength": 128 },
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerName": { "type": "string", "maxLength": 100 },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dishName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "planKey": { "type": "string", "enum": ["", "1d", "3d", "7d", "14d", "15d", "30d"] },
+        "durationDays": { "type": "integer" },
+        "planLabel": { "type": "string", "maxLength": 60 },
+        "paymentType": { "type": "string", "enum": ["initial", "renewal"] },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "previousBalance": { "type": "number" },
+        "newBalance": { "type": "number" },
+        "walletTransactionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["completed"] },
+        "authorizedSource": { "type": "string", "enum": ["featured_menu_payment", "cloud_function"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": [
+        "paymentId", "featuredId", "sellerUid", "sellerName", "storeId", "storeName",
+        "productId", "dishName", "amount", "previousBalance", "newBalance",
+        "walletTransactionId", "status", "authorizedSource", "createdAt", "createdAtMs"
+      ]
+    },
+    "GcashPaymentSettings": {
+      "title": "GcashPaymentSettings",
+      "description": "Admin-managed official GCash receiving account details, optional QR code, payment instructions, and cash-in min/max limits under /gcashPaymentSettings/default.",
+      "type": "object",
+      "properties": {
+        "settingId": { "type": "string", "enum": ["default"] },
+        "gcashAccountName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "gcashNumber": { "type": "string", "minLength": 7, "maxLength": 24 },
+        "gcashQrImageUrl": { "type": "string", "maxLength": 1000 },
+        "paymentInstructions": { "type": "string", "maxLength": 800 },
+        "minCashInAmount": { "type": "number" },
+        "maxCashInAmount": { "type": "number" },
+        "enabled": { "type": "boolean" },
+        "updatedByAdminUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "settingId", "gcashAccountName", "gcashNumber", "gcashQrImageUrl",
+        "paymentInstructions", "minCashInAmount", "maxCashInAmount",
+        "enabled", "updatedByAdminUid", "updatedAt"
+      ]
+    },
+    "CashInRequest": {
+      "title": "CashInRequest",
+      "description": "Manual GCash wallet top-up submission by an approved seller awaiting Admin proof verification before crediting Top-Up Balance.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referenceNumber": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "sellerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sellerEmail": { "type": "string", "maxLength": 160 },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "requestedAmount": { "type": "number" },
+        "gcashReferenceNumber": { "type": "string", "minLength": 4, "maxLength": 80 },
+        "paymentDate": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "proofImageUrl": { "type": "string", "minLength": 4, "maxLength": 1000 },
+        "gcashRecipientNameSnapshot": { "type": "string", "maxLength": 120 },
+        "gcashRecipientNumberSnapshot": { "type": "string", "maxLength": 30 },
+        "status": { "type": "string", "enum": ["pending_verification", "approved", "rejected"] },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "adminNote": { "type": "string", "maxLength": 300 },
+        "verifiedByAdminUid": { "type": "string", "maxLength": 128 },
+        "walletTransactionId": { "type": "string", "maxLength": 128 },
+        "verifiedAt": { "type": "string", "format": "date-time" },
+        "verifiedAtMs": { "type": "number" },
+        "submittedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "requestId", "referenceNumber", "sellerUid", "sellerName", "sellerEmail",
+        "storeId", "storeName", "requestedAmount", "gcashReferenceNumber",
+        "paymentDate", "proofImageUrl", "gcashRecipientNameSnapshot",
+        "gcashRecipientNumberSnapshot", "status", "rejectionReason", "adminNote",
+        "verifiedByAdminUid", "walletTransactionId", "submittedAtMs",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "WalletReconciliationReport": {
+      "title": "WalletReconciliationReport",
+      "description": "Immutable balance reconciliation report comparing seller wallet balances against immutable walletTransactions without auto-overwriting balances.",
+      "type": "object",
+      "properties": {
+        "reportId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "triggeredByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "triggerSource": { "type": "string", "enum": ["admin_manual", "scheduled_function"] },
+        "walletsChecked": { "type": "integer" },
+        "transactionsChecked": { "type": "integer" },
+        "discrepancyCount": { "type": "integer" },
+        "status": { "type": "string", "enum": ["healthy", "discrepancies_found"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "discrepancies": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": [
+        "reportId", "triggeredByUid", "triggerSource", "walletsChecked",
+        "transactionsChecked", "discrepancyCount", "status", "summary",
+        "discrepancies", "createdAt", "createdAtMs"
+      ]
+    },
+    "WalletSecurityLog": {
+      "title": "WalletSecurityLog",
+      "description": "Immutable security monitoring and fraud audit log tracking wallet transfers, cash-in reviews, blocked duplicates, and reconciliation alerts.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventType": { "type": "string", "enum": ["unauthorized_attempt", "suspicious_transfer", "duplicate_cashin_blocked", "cashin_submitted", "cashin_approved", "cashin_rejected", "earning_to_topup_transfer", "featured_promo_debit", "reconciliation_alert"] },
+        "severity": { "type": "string", "enum": ["info", "warning", "critical"] },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sellerUid": { "type": "string", "maxLength": 128 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "relatedId": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "message": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": [
+        "logId", "eventType", "severity", "actorUid", "sellerUid",
+        "storeId", "relatedId", "amount", "message", "createdAt", "createdAtMs"
+      ]
+    },
+    "RiderCommissionSetting": {
+      "title": "RiderCommissionSetting",
+      "description": "Admin-managed default and per-rider delivery fee commission configuration supporting percentage or fixed-amount commission per delivery.",
+      "type": "object",
+      "properties": {
+        "settingId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scope": { "type": "string", "enum": ["default", "rider"] },
+        "riderDocId": { "type": "string", "maxLength": 128 },
+        "riderId": { "type": "string", "maxLength": 40 },
+        "riderName": { "type": "string", "maxLength": 100 },
+        "useDefault": { "type": "boolean" },
+        "commissionMethod": { "type": "string", "enum": ["percentage", "fixed"] },
+        "riderCommissionPercent": { "type": "number" },
+        "platformCommissionPercent": { "type": "number" },
+        "fixedRiderCommission": { "type": "number" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "settingId", "scope", "riderDocId", "riderId", "riderName", "useDefault",
+        "commissionMethod", "riderCommissionPercent", "platformCommissionPercent",
+        "fixedRiderCommission", "updatedByUid", "createdAt", "updatedAt"
+      ]
+    },
+    "RiderDeliveryFeeTransaction": {
+      "title": "RiderDeliveryFeeTransaction",
+      "description": "Immutable delivery fee collection and commission split record keyed 1-to-1 by orderId, preventing duplicates and preserving historical commission snapshots.",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "riderDocId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "riderId": { "type": "string", "maxLength": 40 },
+        "riderAuthUid": { "type": "string", "maxLength": 128 },
+        "riderName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "barangay": { "type": "string", "maxLength": 80 },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "deliveryFee": { "type": "number" },
+        "totalOrderAmount": { "type": "number" },
+        "totalAmountCollected": { "type": "number" },
+        "commissionMethod": { "type": "string", "enum": ["percentage", "fixed"] },
+        "rateSource": { "type": "string", "enum": ["default", "rider_override"] },
+        "riderCommissionPercent": { "type": "number" },
+        "platformCommissionPercent": { "type": "number" },
+        "fixedRiderCommission": { "type": "number" },
+        "riderEarnings": { "type": "number" },
+        "platformCommission": { "type": "number" },
+        "netDeliveryFeeAfterCommission": { "type": "number" },
+        "calculationDetails": { "type": "string", "minLength": 4, "maxLength": 320 },
+        "collectionStatus": { "type": "string", "enum": ["collected"] },
+        "orderStatus": { "type": "string", "enum": ["delivered"] },
+        "deliveredAtMs": { "type": "number" },
+        "collectedAtMs": { "type": "number" },
+        "collectedAt": { "type": "string", "format": "date-time" },
+        "calculatedBy": { "type": "string", "enum": ["backend", "verified_rules"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "transactionId", "orderId", "orderNumber", "riderDocId", "riderId", "riderAuthUid",
+        "riderName", "customerName", "barangay", "storeName", "deliveryFee", "totalOrderAmount",
+        "totalAmountCollected", "commissionMethod", "rateSource", "riderCommissionPercent",
+        "platformCommissionPercent", "fixedRiderCommission", "riderEarnings", "platformCommission",
+        "netDeliveryFeeAfterCommission", "calculationDetails", "collectionStatus", "orderStatus",
+        "deliveredAtMs", "collectedAtMs", "collectedAt", "calculatedBy", "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1333,7 +2231,119 @@
     },
     "/customer_fcm_tokens/{tokenId}": {
       "schema": { "$ref": "#/entities/CustomerFcmToken" },
-      "description": "Customer FCM device tokens for multi-device background push delivery when the Customer App is closed."
+      "description": "Customer and seller FCM device tokens for multi-device background push delivery when the app is closed."
+    },
+    "/stores/{storeId}": {
+      "schema": { "$ref": "#/entities/MarketplaceStore" },
+      "description": "Registered local food stores in Bailen, Cavite with admin-controlled approval, active, and featured status."
+    },
+    "/storeApplications/{applicationId}": {
+      "schema": { "$ref": "#/entities/StoreApplication" },
+      "description": "Store owner registration applications with permit uploads, status tracking, and admin review history."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/VendorProduct" },
+      "description": "Food products managed by individual approved store sellers."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/VendorCategory" },
+      "description": "Food categories created and managed by individual approved store sellers."
+    },
+    "/storeReviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/StoreReview" },
+      "description": "Customer reviews and ratings for approved marketplace stores."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/SellerNotification" },
+      "description": "Real-time notifications for sellers and customers covering new orders, cancellations, customer-to-seller messages, seller replies, store status changes, and admin announcements."
+    },
+    "/storeMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/StoreCustomerMessage" },
+      "description": "Legacy store messages preserved for backward compatibility."
+    },
+    "/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/StoreConversation" },
+      "description": "Real-time 1-to-1 conversations between authenticated customers and approved, active partner stores."
+    },
+    "/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/StoreMessage" },
+      "description": "Individual real-time chat messages with sender/recipient UIDs, store ID, timestamps, delivery and read receipts."
+    },
+    "/messageParticipants/{participantId}": {
+      "schema": { "$ref": "#/entities/MessageParticipant" },
+      "description": "Participant membership and unread state records linking users to their customer-to-seller conversations."
+    },
+    "/sellerWallets/{sellerUid}": {
+      "schema": { "$ref": "#/entities/SellerWallet" },
+      "description": "Approved seller wallet balances linked to Firebase Auth UID and store ID. Strictly read-only to sellers; updated only by verified Admin / Cloud Functions."
+    },
+    "/sellerPayoutAccounts/{sellerUid}": {
+      "schema": { "$ref": "#/entities/SellerPayoutAccount" },
+      "description": "Protected seller GCash/Bank payout account details and KYC verification documents."
+    },
+    "/walletTransactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/WalletTransaction" },
+      "description": "Immutable seller financial ledger entries for order earnings, commissions, withdrawal reservations/payments/refunds, and admin adjustments."
+    },
+    "/withdrawalRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/WithdrawalRequest" },
+      "description": "Seller payout withdrawal requests governed by Admin approval, reservation, payout reference recording, and rejection refunds."
+    },
+    "/walletSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/WalletSettings" },
+      "description": "Admin-configured Buhkari House commission percentage and withdrawal min/max limits."
+    },
+    "/walletAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/WalletAuditLog" },
+      "description": "Immutable administrative audit logs for all wallet adjustments, approvals, payouts, and suspensions."
+    },
+    "/sellerCommissionSettings/{sellerUid}": {
+      "schema": { "$ref": "#/entities/SellerCommissionConfig" },
+      "description": "Admin-managed per-seller commission rate override and enable/disable flag."
+    },
+    "/commissionTransactions/{commissionId}": {
+      "schema": { "$ref": "#/entities/CommissionTransaction" },
+      "description": "Immutable admin commission deduction and cancellation/refund reversal ledger."
+    },
+    "/featuredMenuSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/FeaturedMenuSettings" },
+      "description": "Admin-controlled Featured Menu pricing, paid slot enablement, and maximum slots per seller."
+    },
+    "/featuredDishes/{featuredId}": {
+      "schema": { "$ref": "#/entities/FeaturedDish" },
+      "description": "Approved seller permanent free slot and independent paid subscription Featured Menu dish listings displayed in the Customer App."
+    },
+    "/featuredDishSubscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/FeaturedDishSubscription" },
+      "description": "Permanent independent per-dish subscription records with individual expiration timestamps, renewal chain links, and once-only reminder notification flags."
+    },
+    "/featuredMenuPayments/{paymentId}": {
+      "schema": { "$ref": "#/entities/FeaturedMenuPayment" },
+      "description": "Immutable ledger of Seller Wallet payments for initial purchases and renewals of paid Featured Menu dish subscriptions."
+    },
+    "/gcashPaymentSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/GcashPaymentSettings" },
+      "description": "Admin-managed official GCash receiving account details, QR code, instructions, and min/max cash-in limits."
+    },
+    "/cashInRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/CashInRequest" },
+      "description": "Seller manual GCash top-up requests with payment proof images requiring Admin verification before crediting Top-Up Balance."
+    },
+    "/walletReconciliationReports/{reportId}": {
+      "schema": { "$ref": "#/entities/WalletReconciliationReport" },
+      "description": "Immutable automated and manual balance reconciliation reports comparing Seller Wallets against the immutable walletTransactions ledger."
+    },
+    "/walletSecurityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/WalletSecurityLog" },
+      "description": "Immutable security monitoring and fraud audit log for Seller Wallet operations."
+    },
+    "/rider_commission_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/RiderCommissionSetting" },
+      "description": "Admin-only default and individual rider delivery fee commission rate settings."
+    },
+    "/rider_delivery_fee_transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/RiderDeliveryFeeTransaction" },
+      "description": "Immutable 1-to-1 per-order delivery fee collection and commission split ledger."
     }
   }
 }

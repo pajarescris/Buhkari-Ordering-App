@@ -4,7 +4,7 @@ import type { RiderRoute } from '../types';
 export interface ParsedRoute {
   pathname: string;
   search: string;
-  section: 'customer' | 'admin' | 'rider';
+  section: 'customer' | 'admin' | 'rider' | 'seller';
   riderRoute: RiderRoute | null;
   orderIdParam: string | null;
 }
@@ -86,6 +86,16 @@ export function parseLocation(pathname: string, search: string): ParsedRoute {
       pathname: cleanPath,
       search: search || '',
       section: 'admin',
+      riderRoute: null,
+      orderIdParam,
+    };
+  }
+
+  if (cleanPath === '/seller' || cleanPath.startsWith('/seller/')) {
+    return {
+      pathname: cleanPath,
+      search: search || '',
+      section: 'seller',
       riderRoute: null,
       orderIdParam,
     };

@@ -37,7 +37,18 @@ import {
   linkRiderAuthUidInFirestore,
   subscribeToOwnRiderProfile,
 } from '../lib/riderService';
-import { FIELD_LIMITS, type Rider, type UserProfile } from '../types';
+import {
+  isStoreEligibleForMarketplace,
+  subscribeToOwnerStore,
+  subscribeToOwnerStoreApplications,
+} from '../lib/marketplace';
+import {
+  FIELD_LIMITS,
+  type MarketplaceStore,
+  type Rider,
+  type StoreApplication,
+  type UserProfile,
+} from '../types';
 
 interface SessionResponse {
   profile: UserProfile;
@@ -63,8 +74,12 @@ interface AuthContextValue {
   profile: UserProfile | null;
   riderProfile: Rider | null;
   riderProfileLoading: boolean;
+  sellerStore: MarketplaceStore | null;
+  sellerApplications: StoreApplication[];
+  sellerLoading: boolean;
   isAdmin: boolean;
   isRider: boolean;
+  isApprovedSeller: boolean;
   isInactiveRider: boolean;
   hasPasswordProvider: boolean;
   isLegacyPhoneOnlyUser: boolean;
@@ -163,6 +178,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [sqlRiderProfile, setSqlRiderProfile] = useState<Rider | null>(null);
   const [firestoreRiderProfile, setFirestoreRiderProfile] = useState<Rider | null>(null);
   const [riderProfileLoading, setRiderProfileLoading] = useState(false);
+  const [sellerStore, setSellerStore] = useState<MarketplaceStore | null>(null);
+  const [sellerApplications, setSellerApplications] = useState<StoreApplication[]>([]);
+  const [sellerLoading, setSellerLoading] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -355,6 +373,54 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     return () => unsub();
   }, [user?.email, user?.uid]);
+
+  // Real-time Firestore listener for the authenticated user's own store & store applications
+  useEffect(() => {
+    if (!user?.uid) {
+      setSellerStore(null);
+      setSellerApplications([]);
+      setSellerLoading(false);
+      return;
+    }
+
+    setSellerLoading(true);
+    let storeLoaded = false;
+    let appsLoaded = false;
+    const markLoaded = () => {
+      if (storeLoaded && appsLoaded) setSellerLoading(false);
+    };
+
+    const unsubStore = subscribeToOwnerStore(
+      user.uid,
+      (store) => {
+        setSellerStore(store);
+        storeLoaded = true;
+        markLoaded();
+      },
+      () => {
+        storeLoaded = true;
+        markLoaded();
+      }
+    );
+
+    const unsubApps = subscribeToOwnerStoreApplications(
+      user.uid,
+      (apps) => {
+        setSellerApplications(apps);
+        appsLoaded = true;
+        markLoaded();
+      },
+      () => {
+        appsLoaded = true;
+        markLoaded();
+      }
+    );
+
+    return () => {
+      unsubStore();
+      unsubApps();
+    };
+  }, [user?.uid]);
 
   const signInWithGoogle = async () => {
     setAuthError(null);
@@ -875,6 +941,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     riderProfile &&
       (!riderProfile.isActive || riderProfile.accountStatus === 'inactive')
   );
+  const isApprovedSeller = Boolean(sellerStore && isStoreEligibleForMarketplace(sellerStore));
   const hasPasswordProvider = Boolean(
     user?.providerData?.some((p) => p.providerId === 'password')
   );
@@ -891,8 +958,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         profile,
         riderProfile,
         riderProfileLoading,
+        sellerStore,
+        sellerApplications,
+        sellerLoading,
         isAdmin,
         isRider,
+        isApprovedSeller,
         isInactiveRider,
         hasPasswordProvider,
         isLegacyPhoneOnlyUser,

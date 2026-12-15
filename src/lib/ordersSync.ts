@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -13,7 +14,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, firebaseConfig, handleFirestoreError, OperationType } from './firebase';
 import {
   BAILEN_MUNICIPALITY,
   BAILEN_PROVINCE,
@@ -29,9 +30,12 @@ import {
 import { normalizeOrderLineItem } from './customization';
 import {
   FIELD_LIMITS,
+  FLAGSHIP_STORE_ID,
+  FLAGSHIP_STORE_NAME,
   type Order,
   type OrderStatus,
   type Rider,
+  type RiderDeliveryStage,
   type StatusHistoryEntry,
 } from '../types';
 
@@ -114,7 +118,10 @@ function sanitizeHistory(entries: StatusHistoryEntry[] | undefined, fallbackStat
               ? Math.floor(e.timestampMs)
               : createdMs || Date.now(),
           actorRole:
-            e.actorRole === 'admin' || e.actorRole === 'rider' || e.actorRole === 'customer'
+            e.actorRole === 'admin' ||
+            e.actorRole === 'rider' ||
+            e.actorRole === 'customer' ||
+            e.actorRole === 'seller'
               ? e.actorRole
               : ('admin' as const),
         }))
@@ -194,6 +201,9 @@ export function normalizeFirestoreOrder(docId: string, raw: Record<string, unkno
     orderId: String(raw.orderId || raw.id || docId),
     orderNumber: String(raw.orderNumber || ''),
     idempotencyKey: String(raw.idempotencyKey || docId),
+    storeId: String(raw.storeId || FLAGSHIP_STORE_ID),
+    storeName: String(raw.storeName || FLAGSHIP_STORE_NAME),
+    storeOwnerUid: String(raw.storeOwnerUid || ''),
     customerId: String(raw.customerId || ''),
     customerName: String(raw.customerName || deliveryAddress.fullName || 'Customer'),
     customerPhone,
@@ -242,6 +252,15 @@ export function normalizeFirestoreOrder(docId: string, raw: Record<string, unkno
     riderName: String(raw.riderName || ''),
     riderPhone: String(raw.riderPhone || ''),
     riderAcknowledged: Boolean(raw.riderAcknowledged),
+    riderDeliveryStage:
+      raw.riderDeliveryStage === 'assigned' ||
+      raw.riderDeliveryStage === 'arrived_at_store' ||
+      raw.riderDeliveryStage === 'picked_up' ||
+      raw.riderDeliveryStage === 'on_the_way' ||
+      raw.riderDeliveryStage === 'arrived_at_customer' ||
+      raw.riderDeliveryStage === 'delivered'
+        ? (raw.riderDeliveryStage as RiderDeliveryStage)
+        : '',
     statusHistory: Array.isArray(raw.statusHistory)
       ? (raw.statusHistory as StatusHistoryEntry[])
       : [],
@@ -279,7 +298,10 @@ export function normalizeFirestoreOrder(docId: string, raw: Record<string, unkno
     confirmedAt: (raw.confirmedAt as Order['confirmedAt']) ?? null,
     preparingAt: (raw.preparingAt as Order['preparingAt']) ?? null,
     readyForDeliveryAt: (raw.readyForDeliveryAt as Order['readyForDeliveryAt']) ?? null,
+    arrivedAtStoreAt: (raw.arrivedAtStoreAt as Order['arrivedAtStoreAt']) ?? null,
     pickedUpAt: (raw.pickedUpAt as Order['pickedUpAt']) ?? null,
+    onTheWayAt: (raw.onTheWayAt as Order['onTheWayAt']) ?? null,
+    arrivedAtCustomerAt: (raw.arrivedAtCustomerAt as Order['arrivedAtCustomerAt']) ?? null,
     deliveredAt: (raw.deliveredAt as Order['deliveredAt']) ?? null,
     cancelledAt: (raw.cancelledAt as Order['cancelledAt']) ?? null,
   };
@@ -328,20 +350,22 @@ function buildCanonicalOrderDoc(order: Order, mode: 'customer_create' | 'admin_b
     FIELD_LIMITS.mobileNumber
   );
 
-  const pinLat =
+  const rawPinLat =
     typeof order.deliveryAddress.latitude === 'number' &&
     Number.isFinite(order.deliveryAddress.latitude)
       ? Number(order.deliveryAddress.latitude.toFixed(6))
       : typeof order.latitude === 'number' && Number.isFinite(order.latitude)
         ? Number(order.latitude.toFixed(6))
         : null;
-  const pinLng =
+  const rawPinLng =
     typeof order.deliveryAddress.longitude === 'number' &&
     Number.isFinite(order.deliveryAddress.longitude)
       ? Number(order.deliveryAddress.longitude.toFixed(6))
       : typeof order.longitude === 'number' && Number.isFinite(order.longitude)
         ? Number(order.longitude.toFixed(6))
         : null;
+  const pinLat = rawPinLat !== null && rawPinLat >= -90 && rawPinLat <= 90 ? rawPinLat : null;
+  const pinLng = rawPinLng !== null && rawPinLng >= -180 && rawPinLng <= 180 ? rawPinLng : null;
   const hasPin = pinLat !== null && pinLng !== null;
   const pinMapAddress = hasPin
     ? sanitizeStr(
@@ -390,11 +414,68 @@ function buildCanonicalOrderDoc(order: Order, mode: 'customer_create' | 'admin_b
     pinFields.locationUpdatedAt = pinUpdatedAtIso;
   }
 
+  const safeOrderNumber =
+    sanitizeStr(order.orderNumber || '', 40).length >= 4
+      ? sanitizeStr(order.orderNumber, 40)
+      : `BH-${order.id.replace(/[^a-zA-Z0-9]/g, '').slice(-8).toUpperCase().padEnd(4, 'X')}`;
+  const safeStoreId =
+    sanitizeStr(order.storeId || FLAGSHIP_STORE_ID, FIELD_LIMITS.id) || FLAGSHIP_STORE_ID;
+  const rawStoreName = sanitizeStr(order.storeName || FLAGSHIP_STORE_NAME, FIELD_LIMITS.displayName);
+  const safeStoreName = rawStoreName.length >= 2 ? rawStoreName : FLAGSHIP_STORE_NAME;
+  const safeStoreOwnerUid =
+    safeStoreId === FLAGSHIP_STORE_ID
+      ? ''
+      : sanitizeStr(order.storeOwnerUid || '', FIELD_LIMITS.id);
+
+  const normalizedItems = order.items.map((it) => {
+    const normalized = normalizeOrderLineItem(it);
+    const unitPrice = normalized ? normalized.unitPrice : Number(it.unitPrice);
+    const quantity = normalized ? normalized.quantity : Math.max(1, Math.floor(Number(it.quantity)));
+    const lineTotal = Number((unitPrice * quantity).toFixed(2));
+    const basePrice = normalized ? normalized.basePrice : unitPrice;
+    const selectedOptions = normalized?.selectedOptions ?? [];
+    const addOns = normalized?.addOns ?? [];
+    const addOnPrices = normalized?.addOnPrices ?? {};
+    const addOnTotal = normalized?.addOnTotal ?? 0;
+    const specialInstructions = normalized?.specialInstructions;
+
+    return {
+      menuItemId: it.menuItemId,
+      productId: it.menuItemId,
+      name: sanitizeStr(it.name, FIELD_LIMITS.menuName) || 'Dish',
+      productName: sanitizeStr(it.name, FIELD_LIMITS.menuName) || 'Dish',
+      basePrice,
+      unitPrice,
+      customizedUnitPrice: unitPrice,
+      addOnTotal,
+      selectedOptions,
+      addOns,
+      addOnPrices,
+      ...(specialInstructions ? { specialInstructions } : {}),
+      quantity,
+      lineTotal,
+    };
+  });
+
+  const safeSubtotal = Number(
+    (Number.isFinite(Number(order.subtotal)) && Number(order.subtotal) > 0
+      ? Number(order.subtotal)
+      : normalizedItems.reduce((sum, item) => sum + item.lineTotal, 0)
+    ).toFixed(2)
+  );
+  const safeDeliveryFee = Number(
+    Math.max(0, Number.isFinite(Number(order.deliveryFee)) ? Number(order.deliveryFee) : 0).toFixed(2)
+  );
+  const safeTotalAmount = Number((safeSubtotal + safeDeliveryFee).toFixed(2));
+
   return {
     id: order.id,
     orderId: order.id,
-    orderNumber: order.orderNumber,
+    orderNumber: safeOrderNumber,
     idempotencyKey: order.id,
+    storeId: safeStoreId,
+    storeName: safeStoreName,
+    storeOwnerUid: safeStoreOwnerUid,
     customerId: safeCustomerId,
     customerName:
       sanitizeStr(
@@ -411,38 +492,10 @@ function buildCanonicalOrderDoc(order: Order, mode: 'customer_create' | 'admin_b
       order.estimatedDeliveryTime || '30-45 mins',
       FIELD_LIMITS.estimatedTime
     ),
-    items: order.items.map((it) => {
-      const normalized = normalizeOrderLineItem(it);
-      const unitPrice = normalized ? normalized.unitPrice : Number(it.unitPrice);
-      const quantity = normalized ? normalized.quantity : Math.max(1, Math.floor(Number(it.quantity)));
-      const lineTotal = Number((unitPrice * quantity).toFixed(2));
-      const basePrice = normalized ? normalized.basePrice : unitPrice;
-      const selectedOptions = normalized?.selectedOptions ?? [];
-      const addOns = normalized?.addOns ?? [];
-      const addOnPrices = normalized?.addOnPrices ?? {};
-      const addOnTotal = normalized?.addOnTotal ?? 0;
-      const specialInstructions = normalized?.specialInstructions;
-
-      return {
-        menuItemId: it.menuItemId,
-        productId: it.menuItemId,
-        name: sanitizeStr(it.name, FIELD_LIMITS.menuName),
-        productName: sanitizeStr(it.name, FIELD_LIMITS.menuName),
-        basePrice,
-        unitPrice,
-        customizedUnitPrice: unitPrice,
-        addOnTotal,
-        selectedOptions,
-        addOns,
-        addOnPrices,
-        ...(specialInstructions ? { specialInstructions } : {}),
-        quantity,
-        lineTotal,
-      };
-    }),
-    subtotal: Number(order.subtotal),
-    deliveryFee: Number(order.deliveryFee),
-    totalAmount: Number((Number(order.subtotal) + Number(order.deliveryFee)).toFixed(2)),
+    items: normalizedItems,
+    subtotal: safeSubtotal,
+    deliveryFee: safeDeliveryFee,
+    totalAmount: safeTotalAmount,
     fulfillmentType: 'delivery' as const,
     paymentMethod: 'COD' as const,
     paymentStatus: mode === 'customer_create' ? ('pending_collection' as const) : order.paymentStatus,
@@ -463,15 +516,368 @@ function buildCanonicalOrderDoc(order: Order, mode: 'customer_create' | 'admin_b
   };
 }
 
+type FirestoreRestVal =
+  | { stringValue: string }
+  | { booleanValue: boolean }
+  | { integerValue: string }
+  | { doubleValue: number }
+  | { nullValue: null }
+  | { arrayValue: { values?: FirestoreRestVal[] } }
+  | { mapValue: { fields?: Record<string, FirestoreRestVal> } };
+
+function toRestValue(val: unknown): FirestoreRestVal {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { integerValue: '0' };
+    if (Number.isInteger(val)) return { integerValue: String(val) };
+    return { doubleValue: val };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map((item) => toRestValue(item)) } };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, FirestoreRestVal> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        fields[k] = toRestValue(v);
+      }
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+async function writeOrderViaFirestoreRestCommit(
+  orderId: string,
+  payload: Record<string, unknown>,
+  idToken: string
+): Promise<{ ok: boolean; status: number; errorText: string }> {
+  const projectId = firebaseConfig.projectId;
+  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const docName = `projects/${projectId}/databases/${databaseId}/documents/orders/${orderId}`;
+  const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    projectId
+  )}/databases/${encodeURIComponent(databaseId)}/documents:commit?key=${encodeURIComponent(
+    firebaseConfig.apiKey
+  )}`;
+
+  const fields: Record<string, FirestoreRestVal> = {};
+  for (const [key, val] of Object.entries(payload)) {
+    if (key === 'createdAt' || key === 'updatedAt' || val === undefined) continue;
+    fields[key] = toRestValue(val);
+  }
+
+  const res = await fetch(commitUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      writes: [
+        {
+          update: {
+            name: docName,
+            fields,
+          },
+          currentDocument: { exists: false },
+          updateTransforms: [
+            { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+            { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+          ],
+        },
+      ],
+    }),
+  });
+
+  if (res.ok) {
+    return { ok: true, status: res.status, errorText: '' };
+  }
+  const errorText = await res.text().catch(() => '');
+  const lower = errorText.toLowerCase();
+  if (
+    res.status === 409 ||
+    lower.includes('already_exists') ||
+    lower.includes('already exists') ||
+    (res.status === 400 && lower.includes('failed_precondition'))
+  ) {
+    return { ok: true, status: res.status, errorText: '' };
+  }
+  return { ok: false, status: res.status, errorText };
+}
+
+async function readDocFresh(pathSegments: [string, string]) {
+  const ref = doc(db, pathSegments[0], pathSegments[1]);
+  try {
+    return await getDocFromServer(ref);
+  } catch {
+    return await getDoc(ref);
+  }
+}
+
+const ALLOWED_CUSTOMER_ORDER_CREATE_KEYS = new Set([
+  'id', 'orderId', 'orderNumber', 'idempotencyKey',
+  'storeId', 'storeName', 'storeOwnerUid',
+  'customerId', 'customerName',
+  'customerPhone', 'customerEmail', 'deliveryAddress', 'barangay',
+  'latitude', 'longitude', 'mapAddress', 'locationConfirmed', 'locationUpdatedAt',
+  'deliveryAreaId', 'estimatedDeliveryTime', 'items', 'subtotal', 'deliveryFee', 'totalAmount',
+  'fulfillmentType', 'paymentMethod', 'paymentStatus', 'status', 'orderStatus',
+  'riderId', 'assignedRiderId', 'riderName', 'riderPhone',
+  'riderAcknowledged', 'statusHistory', 'cancelReason',
+  'codCollectedAtMs', 'codCollectedBy', 'createdAt', 'updatedAt',
+]);
+
+async function diagnoseCustomerOrderRuleParity(
+  payload: Record<string, unknown>,
+  orderId: string
+): Promise<string[]> {
+  const issues: string[] = [];
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    issues.push('No signed-in Firebase user session.');
+    return issues;
+  }
+
+  try {
+    const tokenResult = await currentUser.getIdTokenResult(false);
+    const emailClaim = typeof tokenResult.claims.email === 'string' ? tokenResult.claims.email : '';
+    const phoneClaim =
+      typeof tokenResult.claims.phone_number === 'string' ? tokenResult.claims.phone_number : '';
+    if (emailClaim.length < 3 && phoneClaim.length < 10) {
+      issues.push(
+        'Your account token is missing a verified email or phone claim. Please sign out and sign back in.'
+      );
+    }
+  } catch {
+    issues.push('Could not verify your authentication token. Please sign out and sign back in.');
+  }
+
+  const extraKeys = Object.keys(payload).filter((k) => !ALLOWED_CUSTOMER_ORDER_CREATE_KEYS.has(k));
+  if (extraKeys.length > 0) {
+    issues.push(`Unexpected order fields (${extraKeys.join(', ')}).`);
+  }
+
+  const idRegex = /^[a-zA-Z0-9_-]{1,128}$/;
+  if (!idRegex.test(orderId) || payload.id !== orderId) {
+    issues.push(`Invalid order identifier (${orderId}).`);
+  }
+  const orderNum = typeof payload.orderNumber === 'string' ? payload.orderNumber : '';
+  if (orderNum.length < 4 || orderNum.length > 40) {
+    issues.push('Invalid order number length.');
+  }
+  if (payload.customerId !== currentUser.uid) {
+    issues.push('Account session changed during checkout. Please tap Confirm COD Order again.');
+  }
+  const storeId = String(payload.storeId || '');
+  const storeOwnerUid = String(payload.storeOwnerUid || '');
+  const storeName = String(payload.storeName || '');
+  if (storeId && storeId !== FLAGSHIP_STORE_ID) {
+    if (!idRegex.test(storeId) || !idRegex.test(storeOwnerUid) || storeName.length < 2) {
+      issues.push('Partner store details are incomplete. Please refresh the menu and try again.');
+    }
+  }
+  const addr = (payload.deliveryAddress || null) as Record<string, unknown> | null;
+  if (
+    !addr ||
+    addr.province !== BAILEN_PROVINCE ||
+    (addr.city !== BAILEN_MUNICIPALITY && addr.city !== 'General Emilio Aguinaldo') ||
+    !normalizeBailenBarangay(addr.barangay)
+  ) {
+    issues.push('Delivery address must be within General Emilio Aguinaldo (Bailen), Cavite.');
+  }
+  const areaId = String(payload.deliveryAreaId || '');
+  if (!idRegex.test(areaId)) {
+    issues.push('Selected Bailen delivery barangay is invalid. Please re-select your delivery address.');
+  }
+  const subtotal = Number(payload.subtotal);
+  const deliveryFee = Number(payload.deliveryFee);
+  const totalAmount = Number(payload.totalAmount);
+  if (
+    !Number.isFinite(subtotal) ||
+    subtotal <= 0 ||
+    !Number.isFinite(deliveryFee) ||
+    deliveryFee < 0 ||
+    !Number.isFinite(totalAmount) ||
+    Math.abs(totalAmount - (subtotal + deliveryFee)) > 1
+  ) {
+    issues.push('Order total calculation mismatch. Please review your bag and try again.');
+  }
+  const items = Array.isArray(payload.items) ? (payload.items as Record<string, unknown>[]) : [];
+  if (items.length < 1 || items.length > 20) {
+    issues.push('Order must contain between 1 and 20 items.');
+  } else {
+    const first = items[0];
+    const firstUnit = Number(first?.unitPrice);
+    const firstQty = Number(first?.quantity);
+    const firstLine = Number(first?.lineTotal);
+    if (
+      !first ||
+      typeof first.menuItemId !== 'string' ||
+      first.menuItemId.length < 1 ||
+      typeof first.name !== 'string' ||
+      first.name.length < 1 ||
+      !Number.isFinite(firstUnit) ||
+      firstUnit <= 0 ||
+      !Number.isFinite(firstQty) ||
+      firstQty < 1 ||
+      !Number.isFinite(firstLine) ||
+      Math.abs(firstLine - firstUnit * firstQty) > 1
+    ) {
+      issues.push('First cart item has invalid pricing or quantity. Please refresh your bag.');
+    }
+  }
+  return issues;
+}
+
 /**
  * Customer checkout writes the newly validated order into the shared Firestore `/orders/{orderId}`
  * collection so Admin, Rider, and Customer dashboards all immediately share one source of truth.
  */
 export async function syncNewCustomerOrderToFirestore(order: Order): Promise<void> {
-  const ref = doc(db, 'orders', order.id);
-  const payload = buildCanonicalOrderDoc(order, 'customer_create');
+  if (!auth.currentUser) {
+    throw new Error('Please sign in to your customer account before placing your order.');
+  }
+
+  let orderToWrite: Order = order;
+  const targetStoreId = sanitizeStr(order.storeId || FLAGSHIP_STORE_ID, FIELD_LIMITS.id) || FLAGSHIP_STORE_ID;
+  const canonicalBarangay =
+    normalizeBailenBarangay(order.barangay || order.deliveryAddress.barangay) ||
+    order.deliveryAddress.barangay;
+  const canonicalAreaId = resolveBailenBarangayId(canonicalBarangay) || order.deliveryAreaId;
+
+  // Live pre-flight verification & self-healing against Firestore so stale cart/store/area
+  // snapshots never fail silently with a raw Firestore permission error.
+  if (targetStoreId !== FLAGSHIP_STORE_ID) {
+    try {
+      const storeSnap = await readDocFresh(['stores', targetStoreId]);
+      if (!storeSnap.exists()) {
+        throw new Error(
+          `${order.storeName || 'This partner store'} is currently unavailable and cannot accept orders right now.`
+        );
+      }
+      const storeData = storeSnap.data() as Record<string, unknown>;
+      const liveStoreName = sanitizeStr(String(storeData.name || order.storeName || ''), 100);
+      const liveOwnerUid = sanitizeStr(String(storeData.ownerUid || ''), FIELD_LIMITS.id);
+      if (
+        String(storeData.approvalStatus || '') !== 'APPROVED' ||
+        storeData.isActive !== true ||
+        storeData.isOpen !== true ||
+        storeData.temporaryClosure === true
+      ) {
+        throw new Error(
+          `${liveStoreName || 'This partner store'} is currently closed or temporarily paused and cannot accept new orders right now.`
+        );
+      }
+      if (!liveOwnerUid) {
+        throw new Error(
+          `${liveStoreName || 'This partner store'} cannot accept orders right now. Please try again shortly.`
+        );
+      }
+      orderToWrite = {
+        ...orderToWrite,
+        storeId: targetStoreId,
+        storeName: liveStoreName.length >= 2 ? liveStoreName : orderToWrite.storeName,
+        storeOwnerUid: liveOwnerUid,
+      };
+    } catch (preErr) {
+      const msg = preErr instanceof Error ? preErr.message : String(preErr);
+      if (!msg.toLowerCase().includes('permission') && !msg.toLowerCase().includes('unavailable')) {
+        throw preErr;
+      }
+      if (msg.includes('currently closed') || msg.includes('currently unavailable') || msg.includes('cannot accept')) {
+        throw preErr;
+      }
+    }
+
+    const firstItem = orderToWrite.items[0];
+    if (firstItem?.menuItemId) {
+      try {
+        const prodSnap = await readDocFresh(['products', firstItem.menuItemId]);
+        if (!prodSnap.exists()) {
+          throw new Error(
+            `"${firstItem.name}" is no longer available on the menu. Please remove it from your bag.`
+          );
+        }
+        const prodData = prodSnap.data() as Record<string, unknown>;
+        if (String(prodData.storeId || '') !== targetStoreId) {
+          throw new Error(
+            `"${firstItem.name}" belongs to a different store. Please refresh your bag and try again.`
+          );
+        }
+        if (prodData.isAvailable !== true) {
+          throw new Error(
+            `"${firstItem.name}" was just marked SOLD OUT. Please remove it from your bag to continue.`
+          );
+        }
+        const livePrice = Number(prodData.price);
+        const customizationEnabled = prodData.customizationEnabled === true;
+        const unitPrice = Number(firstItem.unitPrice);
+        if (
+          Number.isFinite(livePrice) &&
+          livePrice > 0 &&
+          (unitPrice < livePrice - 1 ||
+            (!customizationEnabled && unitPrice > livePrice + 1) ||
+            (customizationEnabled && unitPrice > livePrice + 50000))
+        ) {
+          throw new Error(
+            `The price of "${firstItem.name}" was just updated to ₱${livePrice.toFixed(2)}. Please refresh your bag and try again.`
+          );
+        }
+      } catch (prodErr) {
+        const msg = prodErr instanceof Error ? prodErr.message : String(prodErr);
+        if (
+          msg.includes('no longer available') ||
+          msg.includes('different store') ||
+          msg.includes('SOLD OUT') ||
+          msg.includes('was just updated')
+        ) {
+          throw prodErr;
+        }
+      }
+    }
+  }
+
+  if (canonicalAreaId) {
+    try {
+      const areaSnap = await readDocFresh(['deliveryAreas', canonicalAreaId]);
+      if (areaSnap.exists()) {
+        const areaData = areaSnap.data() as Record<string, unknown>;
+        if (areaData.isActive !== true) {
+          throw new Error(
+            `Brgy. ${canonicalBarangay} is currently not available for delivery. Please select another available barangay.`
+          );
+        }
+        const liveFee = Number(areaData.deliveryFee);
+        if (Number.isFinite(liveFee) && liveFee >= 0 && Math.abs(orderToWrite.deliveryFee - liveFee) > 0.5) {
+          orderToWrite = {
+            ...orderToWrite,
+            deliveryFee: liveFee,
+            totalAmount: Number((Number(orderToWrite.subtotal) + liveFee).toFixed(2)),
+          };
+        }
+        const minOrder = Number(areaData.minOrderAmount ?? 0);
+        if (Number.isFinite(minOrder) && minOrder > 0 && Number(orderToWrite.subtotal) < minOrder) {
+          throw new Error(
+            `Brgy. ${canonicalBarangay} requires a minimum food order of ₱${minOrder.toFixed(2)}.`
+          );
+        }
+      }
+    } catch (areaErr) {
+      const msg = areaErr instanceof Error ? areaErr.message : String(areaErr);
+      if (msg.includes('not available for delivery') || msg.includes('minimum food order')) {
+        throw areaErr;
+      }
+    }
+  }
+
+  const ref = doc(db, 'orders', orderToWrite.id);
+  const payload = buildCanonicalOrderDoc(orderToWrite, 'customer_create');
   let lastError: unknown;
   let refreshedAuthOnce = false;
+  let freshIdToken = '';
 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
@@ -497,16 +903,16 @@ export async function syncNewCustomerOrderToFirestore(order: Order): Promise<voi
             // Doc does not exist yet or unreadable — continue to token refresh retry
           }
         }
-        // Right after sign-in/sign-up, Firestore SDK may briefly hold a stale/unauthenticated token.
-        // Force-refresh the ID token once and retry before treating permission-denied as deterministic.
+        // Right after sign-in/sign-up or switching accounts on the same phone, Firestore Web SDK's
+        // WebChannel may briefly hold a stale auth context. Force-refresh the ID token and retry.
         if (!refreshedAuthOnce && auth.currentUser) {
           refreshedAuthOnce = true;
           try {
-            await auth.currentUser.getIdToken(true);
+            freshIdToken = await auth.currentUser.getIdToken(true);
             await new Promise((resolve) => setTimeout(resolve, 350));
             continue;
           } catch {
-            // Fall through and fail cleanly
+            // Fall through to REST fallback / error handling
           }
         }
         break;
@@ -517,8 +923,49 @@ export async function syncNewCustomerOrderToFirestore(order: Order): Promise<voi
     }
   }
 
-  console.error('Firestore order creation sync failed:', lastError);
-  handleFirestoreError(lastError, OperationType.CREATE, `orders/${order.id}`);
+  // Fallback: if the Firestore Web SDK channel rejected with permission-denied (e.g. stale
+  // WebChannel auth after switching accounts on the same device), attempt one direct Firestore
+  // REST `:commit` using a freshly minted Firebase ID token (100% enforced by firestore.rules).
+  if (auth.currentUser) {
+    try {
+      const tokenToUse = freshIdToken || (await auth.currentUser.getIdToken(true));
+      const restResult = await writeOrderViaFirestoreRestCommit(
+        orderToWrite.id,
+        payload as unknown as Record<string, unknown>,
+        tokenToUse
+      );
+      if (restResult.ok) {
+        return;
+      }
+      console.error('Firestore REST order commit fallback failed:', {
+        status: restResult.status,
+        errorText: restResult.errorText.slice(0, 400),
+      });
+    } catch (restErr) {
+      console.error('Firestore REST order commit fallback exception:', restErr);
+    }
+  }
+
+  const parityIssues = await diagnoseCustomerOrderRuleParity(
+    payload as unknown as Record<string, unknown>,
+    orderToWrite.id
+  );
+
+  console.error('Firestore order creation sync failed:', lastError, {
+    orderId: payload.id,
+    storeId: payload.storeId,
+    storeOwnerUid: payload.storeOwnerUid,
+    deliveryAreaId: payload.deliveryAreaId,
+    deliveryFee: payload.deliveryFee,
+    subtotal: payload.subtotal,
+    firstItemId: payload.items[0]?.menuItemId,
+    parityIssues,
+  });
+
+  if (parityIssues.length > 0) {
+    throw new Error(parityIssues[0]);
+  }
+  handleFirestoreError(lastError, OperationType.CREATE, `orders/${orderToWrite.id}`);
 }
 
 /**
@@ -851,6 +1298,7 @@ export async function adminUpdateOrderInFirestore(params: {
         riderName: nextRiderName,
         riderPhone: nextRiderPhone,
         riderAcknowledged: nextRiderAcknowledged,
+        ...(action === 'assign_rider' ? { riderDeliveryStage: 'assigned' } : {}),
         cancelReason: nextCancelReason,
         paymentStatus: nextPaymentStatus,
         codCollectedAtMs: nextCodCollectedAtMs,
@@ -911,7 +1359,15 @@ export async function riderUpdateOrderInFirestore(params: {
   order: Order;
   rider: Rider;
   riderUid: string;
-  action: 'acknowledge' | 'pickup' | 'deliver' | 'collect_cod' | 'report_issue';
+  action:
+    | 'acknowledge'
+    | 'arrive_store'
+    | 'pickup'
+    | 'start_delivery'
+    | 'arrive_customer'
+    | 'deliver'
+    | 'collect_cod'
+    | 'report_issue';
   collectedAmount?: number;
   issueReason?: 'customer_unavailable' | 'incorrect_address' | 'reschedule_requested' | 'other';
   issueNote?: string;
@@ -932,9 +1388,14 @@ export async function riderUpdateOrderInFirestore(params: {
     );
     const previousStatus = current.status;
     const createdMs = getTimestampMs(current.createdAt) || nowMs;
+    const isPrePickupStatus =
+      previousStatus === 'confirmed' ||
+      previousStatus === 'preparing' ||
+      previousStatus === 'ready_for_delivery' ||
+      previousStatus === 'rider_assigned';
 
     if (action === 'acknowledge') {
-      if (previousStatus !== 'ready_for_delivery' && previousStatus !== 'rider_assigned') {
+      if (!isPrePickupStatus) {
         throw new Error('Order is not awaiting assignment acknowledgment.');
       }
       const nextHistory = sanitizeHistory(
@@ -955,6 +1416,7 @@ export async function riderUpdateOrderInFirestore(params: {
       );
       await updateDoc(ref, {
         riderAcknowledged: true,
+        riderDeliveryStage: current.riderDeliveryStage || 'assigned',
         statusHistory: nextHistory,
         updatedAt: serverTimestamp(),
       });
@@ -962,6 +1424,48 @@ export async function riderUpdateOrderInFirestore(params: {
         updatedOrder: {
           ...current,
           riderAcknowledged: true,
+          riderDeliveryStage: current.riderDeliveryStage || 'assigned',
+          statusHistory: nextHistory,
+          updatedAt: nowMs,
+        },
+        previousStatus,
+        statusChanged: false,
+      };
+    }
+
+    if (action === 'arrive_store') {
+      if (!isPrePickupStatus) {
+        throw new Error('Order must be awaiting pickup before confirming arrival at store.');
+      }
+      const nextHistory = sanitizeHistory(
+        [
+          ...(current.statusHistory || []),
+          {
+            status: previousStatus,
+            note: sanitizeStr(
+              `Rider ${rider.fullName} arrived at ${current.storeName || 'store'} for pickup`,
+              FIELD_LIMITS.historyNote
+            ),
+            timestampMs: nowMs,
+            actorRole: 'rider',
+          },
+        ],
+        previousStatus,
+        createdMs
+      );
+      await updateDoc(ref, {
+        riderAcknowledged: true,
+        riderDeliveryStage: 'arrived_at_store',
+        arrivedAtStoreAt: nowMs,
+        statusHistory: nextHistory,
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        updatedOrder: {
+          ...current,
+          riderAcknowledged: true,
+          riderDeliveryStage: 'arrived_at_store',
+          arrivedAtStoreAt: nowMs,
           statusHistory: nextHistory,
           updatedAt: nowMs,
         },
@@ -971,8 +1475,8 @@ export async function riderUpdateOrderInFirestore(params: {
     }
 
     if (action === 'pickup') {
-      if (previousStatus !== 'ready_for_delivery' && previousStatus !== 'rider_assigned') {
-        throw new Error('Order must be Ready for Delivery before marking picked up.');
+      if (!isPrePickupStatus) {
+        throw new Error('Order must be ready or awaiting pickup before confirming order pickup.');
       }
       const nextHistory = sanitizeHistory(
         [
@@ -980,7 +1484,7 @@ export async function riderUpdateOrderInFirestore(params: {
           {
             status: 'out_for_delivery',
             note: sanitizeStr(
-              `Rider ${rider.fullName} picked up food — Out for Delivery`,
+              `Rider ${rider.fullName} picked up order from ${current.storeName || 'store'}`,
               FIELD_LIMITS.historyNote
             ),
             timestampMs: nowMs,
@@ -994,6 +1498,7 @@ export async function riderUpdateOrderInFirestore(params: {
         status: 'out_for_delivery',
         orderStatus: 'out_for_delivery',
         riderAcknowledged: true,
+        riderDeliveryStage: 'picked_up',
         pickedUpAt: nowMs,
         statusHistory: nextHistory,
         updatedAt: serverTimestamp(),
@@ -1004,12 +1509,91 @@ export async function riderUpdateOrderInFirestore(params: {
           status: 'out_for_delivery',
           orderStatus: 'out_for_delivery',
           riderAcknowledged: true,
+          riderDeliveryStage: 'picked_up',
           pickedUpAt: nowMs,
           statusHistory: nextHistory,
           updatedAt: nowMs,
         },
         previousStatus,
         statusChanged: true,
+      };
+    }
+
+    if (action === 'start_delivery') {
+      if (previousStatus !== 'out_for_delivery') {
+        throw new Error('Order must be picked up before starting navigation to the customer.');
+      }
+      const nextHistory = sanitizeHistory(
+        [
+          ...(current.statusHistory || []),
+          {
+            status: 'out_for_delivery',
+            note: sanitizeStr(
+              `Rider ${rider.fullName} is now on the way to customer`,
+              FIELD_LIMITS.historyNote
+            ),
+            timestampMs: nowMs,
+            actorRole: 'rider',
+          },
+        ],
+        'out_for_delivery',
+        createdMs
+      );
+      await updateDoc(ref, {
+        riderDeliveryStage: 'on_the_way',
+        onTheWayAt: nowMs,
+        statusHistory: nextHistory,
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        updatedOrder: {
+          ...current,
+          riderDeliveryStage: 'on_the_way',
+          onTheWayAt: nowMs,
+          statusHistory: nextHistory,
+          updatedAt: nowMs,
+        },
+        previousStatus,
+        statusChanged: false,
+      };
+    }
+
+    if (action === 'arrive_customer') {
+      if (previousStatus !== 'out_for_delivery') {
+        throw new Error('Order must be out for delivery before confirming arrival at customer location.');
+      }
+      const nextHistory = sanitizeHistory(
+        [
+          ...(current.statusHistory || []),
+          {
+            status: 'out_for_delivery',
+            note: sanitizeStr(
+              `Rider ${rider.fullName} arrived at customer delivery location`,
+              FIELD_LIMITS.historyNote
+            ),
+            timestampMs: nowMs,
+            actorRole: 'rider',
+          },
+        ],
+        'out_for_delivery',
+        createdMs
+      );
+      await updateDoc(ref, {
+        riderDeliveryStage: 'arrived_at_customer',
+        arrivedAtCustomerAt: nowMs,
+        statusHistory: nextHistory,
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        updatedOrder: {
+          ...current,
+          riderDeliveryStage: 'arrived_at_customer',
+          arrivedAtCustomerAt: nowMs,
+          statusHistory: nextHistory,
+          updatedAt: nowMs,
+        },
+        previousStatus,
+        statusChanged: false,
       };
     }
 
@@ -1023,7 +1607,7 @@ export async function riderUpdateOrderInFirestore(params: {
           {
             status: 'delivered',
             note: sanitizeStr(
-              `Order delivered to customer by ${rider.fullName}`,
+              `Order successfully delivered to customer by ${rider.fullName}`,
               FIELD_LIMITS.historyNote
             ),
             timestampMs: nowMs,
@@ -1036,6 +1620,7 @@ export async function riderUpdateOrderInFirestore(params: {
       await updateDoc(ref, {
         status: 'delivered',
         orderStatus: 'delivered',
+        riderDeliveryStage: 'delivered',
         deliveredAt: nowMs,
         statusHistory: nextHistory,
         updatedAt: serverTimestamp(),
@@ -1045,6 +1630,7 @@ export async function riderUpdateOrderInFirestore(params: {
           ...current,
           status: 'delivered',
           orderStatus: 'delivered',
+          riderDeliveryStage: 'delivered',
           deliveredAt: nowMs,
           statusHistory: nextHistory,
           updatedAt: nowMs,
@@ -1055,11 +1641,7 @@ export async function riderUpdateOrderInFirestore(params: {
     }
 
     if (action === 'report_issue') {
-      if (
-        previousStatus !== 'ready_for_delivery' &&
-        previousStatus !== 'rider_assigned' &&
-        previousStatus !== 'out_for_delivery'
-      ) {
+      if (!isPrePickupStatus && previousStatus !== 'out_for_delivery') {
         throw new Error('Delivery issues can only be reported on active delivery orders.');
       }
       const reason = params.issueReason || 'other';
@@ -1267,6 +1849,155 @@ export function subscribeToRiderOrders(
       else console.warn('Rider orders listener note:', err);
     }
   );
+}
+
+/**
+ * Real-time subscription for an approved Seller's own store orders (`where('storeOwnerUid', '==', ownerUid)`).
+ * Strictly enforces store isolation in both Firestore queries and security rules.
+ */
+export function subscribeToSellerOrders(
+  ownerUid: string,
+  storeId: string,
+  onOrders: (orders: Order[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(
+    collection(db, 'orders'),
+    where('storeOwnerUid', '==', ownerUid),
+    limit(200)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => normalizeFirestoreOrder(d.id, d.data() as Record<string, unknown>))
+        .filter((ord) => ord.storeId === storeId)
+        .sort((a, b) => getOrderSortMs(b) - getOrderSortMs(a));
+      onOrders(list);
+    },
+    (err) => {
+      if (onError) onError(err);
+      else console.warn('Seller orders listener note:', err);
+    }
+  );
+}
+
+/**
+ * Approved store seller updates their own store order through permitted preparation states:
+ * accept (placed -> confirmed), preparing (confirmed -> preparing), ready (preparing/confirmed -> ready_for_delivery),
+ * or reject/cancel (placed/confirmed -> cancelled with reason).
+ */
+export async function sellerUpdateOrderInFirestore(params: {
+  order: Order;
+  sellerUid: string;
+  storeName: string;
+  action: 'accept' | 'preparing' | 'ready' | 'reject';
+  cancelReason?: string;
+}): Promise<OrderUpdateResult> {
+  const { order, storeName, action } = params;
+  const ref = doc(db, 'orders', order.id);
+  const nowMs = Date.now();
+
+  try {
+    const existingSnap = await getDoc(ref);
+    if (!existingSnap.exists()) {
+      throw new Error('Order could not be found.');
+    }
+    const current = normalizeFirestoreOrder(
+      existingSnap.id,
+      existingSnap.data() as Record<string, unknown>
+    );
+    const previousStatus = current.status;
+    const createdMs = getTimestampMs(current.createdAt) || nowMs;
+
+    let nextStatus: OrderStatus = previousStatus;
+    let historyNote = '';
+    const patch: Record<string, unknown> = {
+      updatedAt: serverTimestamp(),
+    };
+
+    if (action === 'accept') {
+      if (previousStatus !== 'placed') {
+        throw new Error('Only newly placed orders can be accepted.');
+      }
+      nextStatus = 'confirmed';
+      historyNote = sanitizeStr(`Order accepted by ${storeName}`, FIELD_LIMITS.historyNote);
+      patch.confirmedAt = nowMs;
+    } else if (action === 'preparing') {
+      if (previousStatus !== 'confirmed' && previousStatus !== 'placed') {
+        throw new Error('Order must be placed or confirmed before moving to Preparing.');
+      }
+      nextStatus = 'preparing';
+      historyNote = sanitizeStr(`${storeName} is preparing your food`, FIELD_LIMITS.historyNote);
+      patch.preparingAt = nowMs;
+    } else if (action === 'ready') {
+      if (previousStatus !== 'preparing' && previousStatus !== 'confirmed') {
+        throw new Error('Order must be confirmed or preparing before marking Ready for Pickup.');
+      }
+      nextStatus = 'ready_for_delivery';
+      historyNote = sanitizeStr(
+        `Order is packed and ready for rider pickup at ${storeName}`,
+        FIELD_LIMITS.historyNote
+      );
+      patch.readyForDeliveryAt = nowMs;
+    } else {
+      if (previousStatus !== 'placed' && previousStatus !== 'confirmed') {
+        throw new Error('Only pending or newly confirmed orders can be rejected by the store.');
+      }
+      nextStatus = 'cancelled';
+      const cleanReason = sanitizeStr(
+        params.cancelReason?.trim() || `Rejected by ${storeName}`,
+        FIELD_LIMITS.cancelReason
+      );
+      historyNote = sanitizeStr(`Order rejected by ${storeName}: ${cleanReason}`, FIELD_LIMITS.historyNote);
+      patch.cancelReason = cleanReason;
+      patch.cancelledAt = nowMs;
+    }
+
+    const nextHistory = sanitizeHistory(
+      [
+        ...(current.statusHistory || []),
+        {
+          status: nextStatus,
+          note: historyNote,
+          timestampMs: nowMs,
+          actorRole: 'seller',
+        },
+      ],
+      nextStatus,
+      createdMs
+    );
+
+    patch.status = nextStatus;
+    patch.orderStatus = nextStatus;
+    patch.statusHistory = nextHistory;
+
+    await updateDoc(ref, patch);
+
+    return {
+      updatedOrder: {
+        ...current,
+        status: nextStatus,
+        orderStatus: nextStatus,
+        cancelReason:
+          typeof patch.cancelReason === 'string' ? patch.cancelReason : current.cancelReason,
+        statusHistory: nextHistory,
+        updatedAt: nowMs,
+      },
+      previousStatus,
+      statusChanged: previousStatus !== nextStatus,
+    };
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('Only ') ||
+        error.message.includes('Order must be') ||
+        error.message.includes('could not be found'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
+  }
 }
 
 /**

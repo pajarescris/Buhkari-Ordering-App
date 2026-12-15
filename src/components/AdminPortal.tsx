@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Banknote,
   BarChart3,
   Check,
@@ -9,6 +11,8 @@ import {
   Download,
   Edit3,
   Eye,
+  EyeOff,
+  Globe,
   Loader2,
   LogOut,
   MapPin,
@@ -16,7 +20,9 @@ import {
   Plus,
   Receipt,
   RefreshCw,
+  Search,
   Smartphone,
+  Star,
   Store,
   Tag,
   Trash2,
@@ -53,10 +59,12 @@ import {
   deleteCategoryFromFirestore,
   deleteMenuItemFromFirestore,
   migrateLegacyUploadedDishPhotos,
+  reorderAdminFeaturedDishes,
   saveCategoryToFirestore,
   saveMenuItemToFirestore,
   seedDefaultCategoriesIfEmpty,
   syncMenuItemsToFirestoreIfNeeded,
+  updateAdminMenuItemFields,
   uploadMenuDishPhoto,
 } from '../lib/catalogSync';
 import {
@@ -87,6 +95,7 @@ import {
   subscribeToAllCodCollections,
   subscribeToAllRiders,
 } from '../lib/riderService';
+import { recordRiderDeliveryFeeTransaction } from '../lib/riderCommissionService';
 import {
   buildCustomerMessageAdminAlert,
   buildNewOrderAdminAlert,
@@ -112,6 +121,8 @@ import {
   type Conversation,
   type DeliveryArea,
   FIELD_LIMITS,
+  FLAGSHIP_STORE_ID,
+  FLAGSHIP_STORE_NAME,
   MENU_CATEGORIES,
   type MenuCategory,
   type MenuCategoryItem,
@@ -136,9 +147,33 @@ import { AdminAdsManager } from './AdminAdsManager';
 import { AdminRiderManagementPanel } from './AdminRiderManagementPanel';
 import { OrderReceiptModal } from './OrderReceiptModal';
 import { AdminReceiptHistory } from './AdminReceiptHistory';
+import { AdminStoreManagementPanel } from './AdminStoreManagementPanel';
+import { AdminSellerWalletPanel, type AdminWalletSubTab } from './AdminSellerWalletPanel';
+import { AdminCommissionPanel } from './AdminCommissionPanel';
+import { AdminFeaturedMenuPanel } from './AdminFeaturedMenuPanel';
+import {
+  createSellerNotification,
+  subscribeToAllStoreApplicationsAdmin,
+} from '../lib/marketplace';
+import {
+  adminReverseAllCommissionsForOrder,
+  creditCodOrderToSellerWallets,
+  subscribeToAllWithdrawalsAdmin,
+} from '../lib/sellerWallet';
+import {
+  subscribeToAllCashInRequestsAdmin,
+  subscribeToWalletReconciliationReportsAdmin,
+} from '../lib/walletCashIn';
 
 type AdminTab =
   | 'orders'
+  | 'stores'
+  | 'withdrawals'
+  | 'cashin'
+  | 'gcash_settings'
+  | 'security_audit'
+  | 'commissions'
+  | 'featured_menu'
   | 'receipts'
   | 'ads'
   | 'messages'
@@ -183,6 +218,10 @@ export function AdminPortal({
   const { user, isRider, signOut } = useAuth();
   const adminOnlyApp = isAdminOnlyBuild();
   const [activeTab, setActiveTab] = useState<AdminTab>('orders');
+  const [pendingStoreAppsCount, setPendingStoreAppsCount] = useState(0);
+  const [pendingWithdrawalsCount, setPendingWithdrawalsCount] = useState(0);
+  const [pendingCashInCount, setPendingCashInCount] = useState(0);
+  const [reconciliationAlertsCount, setReconciliationAlertsCount] = useState(0);
   const [firestoreOrders, setFirestoreOrders] = useState<Order[]>([]);
   const [sqlOrders, setSqlOrders] = useState<Order[]>([]);
   const orders = useMemo(
@@ -239,7 +278,8 @@ export function AdminPortal({
     isActive: true,
   });
 
-  // Menu item form state
+  // Menu item form state (Official BUHKARI HOUSE admin dishes)
+  const menuFormRef = useRef<HTMLElement | null>(null);
   const [editingMenu, setEditingMenu] = useState<MenuItem | null>(null);
   const [menuForm, setMenuForm] = useState({
     name: '',
@@ -249,11 +289,20 @@ export function AdminPortal({
     servingSize: 'Good for 1',
     imageUrl: IMAGE_PRESETS[0].url,
     isAvailable: true,
+    isPublished: true,
     isFeatured: false,
+    featuredVisible: true,
+    featuredSortOrder: '10',
     sortOrder: '10',
     customizationEnabled: false,
     customizationGroups: [] as ProductCustomizationGroup[],
   });
+  const [menuSearch, setMenuSearch] = useState('');
+  const [menuStatusFilter, setMenuStatusFilter] = useState<
+    'all' | 'published' | 'unpublished' | 'featured' | 'unavailable'
+  >('all');
+  const [menuCategoryFilter, setMenuCategoryFilter] = useState<string>('All');
+  const [confirmDeleteMenuId, setConfirmDeleteMenuId] = useState<string | null>(null);
   const [uploadingDishPhoto, setUploadingDishPhoto] = useState(false);
   const dishPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const [newCategoryName, setNewCategoryName] = useState('');
@@ -293,6 +342,24 @@ export function AdminPortal({
   useEffect(() => {
     convBaselineLoadedRef.current = false;
     prevUnreadByConvRef.current = {};
+
+    const unsubStoreApps = subscribeToAllStoreApplicationsAdmin((apps) => {
+      setPendingStoreAppsCount(
+        apps.filter((a) => a.status === 'PENDING' || a.status === 'DOCS_REQUESTED').length
+      );
+    });
+
+    const unsubWithdrawalsBadge = subscribeToAllWithdrawalsAdmin((reqs) => {
+      setPendingWithdrawalsCount(reqs.filter((r) => r.status === 'pending').length);
+    });
+
+    const unsubCashInBadge = subscribeToAllCashInRequestsAdmin((reqs) => {
+      setPendingCashInCount(reqs.filter((r) => r.status === 'pending_verification').length);
+    });
+
+    const unsubReconBadge = subscribeToWalletReconciliationReportsAdmin((reps) => {
+      setReconciliationAlertsCount(reps[0]?.discrepancyCount ?? 0);
+    });
 
     const unsubConvs = onSnapshot(
       query(collection(db, 'CONVERSATIONS'), limit(100)),
@@ -362,6 +429,10 @@ export function AdminPortal({
     );
 
     return () => {
+      unsubStoreApps();
+      unsubWithdrawalsBadge();
+      unsubCashInBadge();
+      unsubReconBadge();
       unsubConvs();
       unsubPromos();
     };
@@ -1084,6 +1155,23 @@ export function AdminPortal({
         });
       }
 
+      if (order.storeOwnerUid) {
+        void createSellerNotification({
+          recipientUid: order.storeOwnerUid,
+          storeId: order.storeId || '',
+          storeName: order.storeName || FLAGSHIP_STORE_NAME,
+          type: 'order_status',
+          title: `Rider Assigned · ${order.orderNumber}`,
+          message: `Delivery rider ${rider.fullName}${rider.phone ? ` (${rider.phone})` : ''} has been assigned to pick up order ${order.orderNumber}.`,
+          relatedOrderId: order.id,
+          orderNumber: order.orderNumber,
+          senderUid: user?.uid || '',
+          senderName: 'BUHKARI HOUSE Dispatch',
+          senderRole: 'admin',
+          actionTarget: 'orders',
+        }).catch(() => {});
+      }
+
       if (result.statusChanged) {
         await ensureOrderNotification(
           result.updatedOrder,
@@ -1168,7 +1256,18 @@ export function AdminPortal({
         void triggerOrderStatusPush(result.updatedOrder, 'cancelled', result.previousStatus);
       }
 
-      notify(`Order ${cancelTarget.orderNumber} cancelled`);
+      // Automatically and idempotently reverse any previously deducted partner-seller commission
+      const revRes = await adminReverseAllCommissionsForOrder({
+        order: cancelTarget,
+        adminUid: user.uid,
+        reason: `Order #${cancelTarget.orderNumber} cancelled: ${reason}`,
+      });
+
+      notify(
+        revRes.reversedCount > 0
+          ? `Order ${cancelTarget.orderNumber} cancelled & ₱${revRes.totalRefunded.toFixed(2)} commission refunded to seller wallet.`
+          : `Order ${cancelTarget.orderNumber} cancelled`
+      );
       setCancelTarget(null);
       setCancelReason('');
     } catch (err) {
@@ -1188,6 +1287,30 @@ export function AdminPortal({
         action: 'collect_cod',
       });
 
+      const creditResult = await creditCodOrderToSellerWallets({
+        order,
+        collectedAmount: order.totalAmount,
+        actorUid: user.uid,
+        source: 'rider_remittance_reconciliation',
+        writeAdminAuditLog: true,
+      });
+
+      if (order.status === 'delivered' && order.riderId) {
+        const matchedRider = riders.find((r) => r.id === order.riderId);
+        void recordRiderDeliveryFeeTransaction({
+          order: { ...order, paymentStatus: 'collected' },
+          riderDocId: order.riderId,
+          riderId: matchedRider?.riderId || order.riderId,
+          riderAuthUid: matchedRider?.uid || '',
+          riderName: matchedRider?.fullName || order.riderName || 'Rider',
+          collectedAmount: order.totalAmount,
+          collectedAtMs: Date.now(),
+          confirmedCollected: true,
+        }).catch((feeErr) => {
+          console.warn('Admin COD rider delivery fee auto-record note:', feeErr);
+        });
+      }
+
       if (!isNativeBundledApp()) {
         void apiRequest<Order>(`/api/admin/orders/${order.id}`, {
           method: 'PATCH',
@@ -1198,7 +1321,11 @@ export function AdminPortal({
         }).catch(() => {});
       }
 
-      notify(`COD collection recorded for ${order.orderNumber}`);
+      notify(
+        creditResult.settledSellers > 0
+          ? `COD collected for ${order.orderNumber} — Seller wallet credited ${formatPHP(creditResult.totalNetCredited)} net earnings.`
+          : `COD collection recorded for ${order.orderNumber}.`
+      );
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
@@ -1460,6 +1587,113 @@ export function AdminPortal({
     }
   };
 
+  const adminMenuStats = useMemo(() => {
+    let published = 0;
+    let unpublished = 0;
+    let available = 0;
+    let unavailable = 0;
+    let featured = 0;
+    let featuredLive = 0;
+    for (const item of menuItems) {
+      const isPub = item.isPublished !== false;
+      const isFeatVis = item.featuredVisible !== false;
+      if (isPub) published += 1;
+      else unpublished += 1;
+      if (item.isAvailable) available += 1;
+      else unavailable += 1;
+      if (item.isFeatured) {
+        featured += 1;
+        if (isPub && item.isAvailable && isFeatVis) featuredLive += 1;
+      }
+    }
+    return {
+      total: menuItems.length,
+      published,
+      unpublished,
+      available,
+      unavailable,
+      featured,
+      featuredLive,
+    };
+  }, [menuItems]);
+
+  const adminFeaturedDishes = useMemo(() => {
+    return menuItems
+      .filter((item) => item.isFeatured)
+      .sort(
+        (a, b) =>
+          (a.featuredSortOrder ?? a.sortOrder ?? 10) -
+            (b.featuredSortOrder ?? b.sortOrder ?? 10) || a.name.localeCompare(b.name)
+      );
+  }, [menuItems]);
+
+  const filteredAdminMenuItems = useMemo(() => {
+    const q = menuSearch.trim().toLowerCase();
+    return menuItems.filter((item) => {
+      const isPub = item.isPublished !== false;
+      if (menuStatusFilter === 'published' && !isPub) return false;
+      if (menuStatusFilter === 'unpublished' && isPub) return false;
+      if (menuStatusFilter === 'featured' && !item.isFeatured) return false;
+      if (menuStatusFilter === 'unavailable' && item.isAvailable) return false;
+      if (menuCategoryFilter !== 'All' && item.category !== menuCategoryFilter) return false;
+      if (q) {
+        return (
+          item.name.toLowerCase().includes(q) ||
+          item.category.toLowerCase().includes(q) ||
+          item.description.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [menuItems, menuSearch, menuStatusFilter, menuCategoryFilter]);
+
+  const resetMenuForm = useCallback(() => {
+    setEditingMenu(null);
+    if (dishPhotoInputRef.current) {
+      dishPhotoInputRef.current.value = '';
+    }
+    setMenuForm({
+      name: '',
+      category: categoryOptions[0] || 'Bukhari',
+      description: '',
+      price: '',
+      servingSize: 'Good for 1',
+      imageUrl: IMAGE_PRESETS[0].url,
+      isAvailable: true,
+      isPublished: true,
+      isFeatured: false,
+      featuredVisible: true,
+      featuredSortOrder: String((adminFeaturedDishes.length + 1) * 10),
+      sortOrder: String((menuItems.length + 1) * 10),
+      customizationEnabled: false,
+      customizationGroups: [],
+    });
+  }, [adminFeaturedDishes.length, categoryOptions, menuItems.length]);
+
+  const startEditMenuItem = useCallback((item: MenuItem) => {
+    setEditingMenu(item);
+    setConfirmDeleteMenuId(null);
+    setMenuForm({
+      name: item.name,
+      category: item.category,
+      description: item.description,
+      price: String(item.price),
+      servingSize: item.servingSize,
+      imageUrl: item.imageUrl || IMAGE_PRESETS[0].url,
+      isAvailable: item.isAvailable,
+      isPublished: item.isPublished !== false,
+      isFeatured: Boolean(item.isFeatured),
+      featuredVisible: item.featuredVisible !== false,
+      featuredSortOrder: String(item.featuredSortOrder ?? item.sortOrder ?? 10),
+      sortOrder: String(item.sortOrder ?? 10),
+      customizationEnabled: Boolean(item.customizationEnabled),
+      customizationGroups: normalizeCustomizationGroups(item.customizationGroups),
+    });
+    if (menuFormRef.current) {
+      menuFormRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, []);
+
   const handleLoadSignatureMenu = async () => {
     setSeedingMenu(true);
     try {
@@ -1468,6 +1702,12 @@ export function AdminPortal({
       for (const seed of SIGNATURE_MENU_SEEDS) {
         await saveMenuItemToFirestore({
           ...seed,
+          createdBy: 'admin',
+          storeId: FLAGSHIP_STORE_ID,
+          storeName: FLAGSHIP_STORE_NAME,
+          isPublished: true,
+          featuredVisible: true,
+          featuredSortOrder: seed.sortOrder,
           customizationEnabled: false,
           customizationGroups: [],
           createdAt: nowIso,
@@ -1498,13 +1738,30 @@ export function AdminPortal({
     e.preventDefault();
     const price = Number(menuForm.price);
     const sortOrder = Number(menuForm.sortOrder || 10);
+    const featuredSortOrder = Number(menuForm.featuredSortOrder || sortOrder || 10);
+    const cleanedName = sanitizeStr(menuForm.name, FIELD_LIMITS.menuName);
+
     if (
-      menuForm.name.trim().length < 2 ||
+      cleanedName.length < 2 ||
       menuForm.description.trim().length < 4 ||
       Number.isNaN(price) ||
       price <= 0
     ) {
       notify('Please enter a valid dish name, description, and positive price.', 'error');
+      return;
+    }
+
+    // Prevent accidental duplicate official dishes with the same name
+    const duplicate = menuItems.find(
+      (existing) =>
+        existing.id !== editingMenu?.id &&
+        existing.name.trim().toLowerCase() === cleanedName.toLowerCase()
+    );
+    if (duplicate) {
+      notify(
+        `An official dish named "${duplicate.name}" already exists. Edit the existing dish instead of creating a duplicate.`,
+        'error'
+      );
       return;
     }
 
@@ -1526,7 +1783,10 @@ export function AdminPortal({
     try {
       const rawCategory = sanitizeStr(menuForm.category, 40) || categoryOptions[0] || 'Bukhari';
       const cleaned = {
-        name: sanitizeStr(menuForm.name, FIELD_LIMITS.menuName),
+        createdBy: 'admin' as const,
+        storeId: FLAGSHIP_STORE_ID,
+        storeName: FLAGSHIP_STORE_NAME,
+        name: cleanedName,
         category: rawCategory.length >= 2 ? rawCategory : 'Bukhari',
         description: sanitizeStr(menuForm.description, FIELD_LIMITS.menuDescription),
         price: Number(price.toFixed(2)),
@@ -1535,8 +1795,15 @@ export function AdminPortal({
           'Good for 1',
         imageUrl: sanitizeStr(menuForm.imageUrl, FIELD_LIMITS.imageUrl),
         isAvailable: menuForm.isAvailable,
+        isPublished: menuForm.isPublished,
         isFeatured: menuForm.isFeatured,
-        sortOrder: Number.isNaN(sortOrder) ? 10 : Math.max(0, Math.floor(sortOrder)),
+        featuredVisible: menuForm.isFeatured ? menuForm.featuredVisible : true,
+        featuredSortOrder: Number.isNaN(featuredSortOrder)
+          ? 10
+          : Math.max(0, Math.min(10000, Math.floor(featuredSortOrder))),
+        sortOrder: Number.isNaN(sortOrder)
+          ? 10
+          : Math.max(0, Math.min(10000, Math.floor(sortOrder))),
         customizationEnabled: Boolean(menuForm.customizationEnabled),
         customizationGroups: normalizedGroups,
       };
@@ -1576,29 +1843,37 @@ export function AdminPortal({
         }
       }
 
+      const featureNote = cleaned.isFeatured
+        ? cleaned.featuredVisible
+          ? ' and added to Featured Dishes'
+          : ' (in Featured Dishes, currently hidden)'
+        : '';
+      const publishNote = cleaned.isPublished ? 'live for customers' : 'saved as unpublished draft';
       notify(
         editingMenu
-          ? `Updated "${cleaned.name}" — synced live to Customer Page.`
-          : `Added "${cleaned.name}" — synced live to Customer Page.`
+          ? `Updated "${cleaned.name}" (${publishNote}${featureNote}).`
+          : `Added "${cleaned.name}" (${publishNote}${featureNote}).`
       );
       await onRefreshCatalog();
-      setEditingMenu(null);
-      if (dishPhotoInputRef.current) {
-        dishPhotoInputRef.current.value = '';
-      }
-      setMenuForm({
-        name: '',
-        category: categoryOptions[0] || 'Bukhari',
-        description: '',
-        price: '',
-        servingSize: 'Good for 1',
-        imageUrl: IMAGE_PRESETS[0].url,
-        isAvailable: true,
-        isFeatured: false,
-        sortOrder: '10',
-        customizationEnabled: false,
-        customizationGroups: [],
-      });
+      resetMenuForm();
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const toggleMenuPublish = async (item: MenuItem) => {
+    const nextPublished = item.isPublished === false;
+    setBusyId(item.id);
+    try {
+      await updateAdminMenuItemFields(item.id, { isPublished: nextPublished });
+      await onRefreshCatalog();
+      notify(
+        nextPublished
+          ? `Published "${item.name}" — now visible on Customer App.`
+          : `Unpublished "${item.name}" — hidden from Customer App.`
+      );
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
@@ -1607,19 +1882,14 @@ export function AdminPortal({
   };
 
   const toggleMenuAvailability = async (item: MenuItem) => {
+    const nextAvailable = !item.isAvailable;
     setBusyId(item.id);
     try {
-      const normalizedGroups = normalizeCustomizationGroups(item.customizationGroups);
-      const updatedItem: MenuItem = {
-        ...item,
-        isAvailable: !item.isAvailable,
-        customizationEnabled: Boolean(item.customizationEnabled),
-        customizationGroups: normalizedGroups,
-      };
-      await saveMenuItemToFirestore(updatedItem);
+      await updateAdminMenuItemFields(item.id, { isAvailable: nextAvailable });
 
       if (!isNativeBundledApp()) {
         try {
+          const normalizedGroups = normalizeCustomizationGroups(item.customizationGroups);
           await apiRequest<MenuItem>(`/api/admin/menu/${item.id}`, {
             method: 'PUT',
             body: {
@@ -1629,7 +1899,7 @@ export function AdminPortal({
               price: item.price,
               servingSize: item.servingSize,
               imageUrl: item.imageUrl,
-              isAvailable: !item.isAvailable,
+              isAvailable: nextAvailable,
               isFeatured: item.isFeatured,
               sortOrder: item.sortOrder,
               customizationEnabled: Boolean(item.customizationEnabled),
@@ -1644,10 +1914,75 @@ export function AdminPortal({
 
       await onRefreshCatalog();
       notify(
-        !item.isAvailable
-          ? `${item.name} is now Available on Customer Page.`
-          : `${item.name} marked Sold Out and hidden from Customer Page.`
+        nextAvailable
+          ? `"${item.name}" is now Available for customer ordering.`
+          : `"${item.name}" marked Unavailable and hidden from customer ordering.`
       );
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const toggleMenuFeatured = async (item: MenuItem) => {
+    const nextFeatured = !item.isFeatured;
+    setBusyId(item.id);
+    try {
+      const nextOrder =
+        item.featuredSortOrder && item.featuredSortOrder > 0
+          ? item.featuredSortOrder
+          : (adminFeaturedDishes.length + 1) * 10;
+      await updateAdminMenuItemFields(item.id, {
+        isFeatured: nextFeatured,
+        ...(nextFeatured ? { featuredVisible: true, featuredSortOrder: nextOrder } : {}),
+      });
+      await onRefreshCatalog();
+      notify(
+        nextFeatured
+          ? `Added "${item.name}" to Featured Dishes.`
+          : `Removed "${item.name}" from Featured Dishes (dish kept in Menu Management).`
+      );
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const toggleFeaturedVisibility = async (item: MenuItem) => {
+    const nextVisible = item.featuredVisible === false;
+    setBusyId(item.id);
+    try {
+      await updateAdminMenuItemFields(item.id, { featuredVisible: nextVisible });
+      await onRefreshCatalog();
+      notify(
+        nextVisible
+          ? `"${item.name}" is now visible in Customer Featured Dishes.`
+          : `"${item.name}" hidden from Customer Featured Dishes.`
+      );
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const moveFeaturedDish = async (itemId: string, direction: 'up' | 'down') => {
+    const index = adminFeaturedDishes.findIndex((d) => d.id === itemId);
+    if (index === -1) return;
+    const swapIndex = direction === 'up' ? index - 1 : index + 1;
+    if (swapIndex < 0 || swapIndex >= adminFeaturedDishes.length) return;
+
+    const reordered = [...adminFeaturedDishes];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(swapIndex, 0, moved);
+
+    setBusyId(itemId);
+    try {
+      await reorderAdminFeaturedDishes(reordered.map((d) => d.id));
+      await onRefreshCatalog();
+      notify(`Updated Featured Dishes order for "${moved.name}".`);
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
@@ -1670,10 +2005,11 @@ export function AdminPortal({
         }
       }
       if (editingMenu?.id === item.id) {
-        setEditingMenu(null);
+        resetMenuForm();
       }
+      setConfirmDeleteMenuId(null);
       await onRefreshCatalog();
-      notify(`Deleted ${item.name} — removed live from Customer Page.`);
+      notify(`Deleted "${item.name}" from Official Menu.`);
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
@@ -1750,6 +2086,13 @@ export function AdminPortal({
             {(
               [
                 ['orders', 'Orders'],
+                ['stores', 'Stores'],
+                ['withdrawals', 'Withdrawals'],
+                ['cashin', 'Cash-In'],
+                ['gcash_settings', 'GCash'],
+                ['security_audit', 'Wallet Audit'],
+                ['commissions', 'Commissions'],
+                ['featured_menu', 'Featured Menu'],
                 ['receipts', 'Receipts'],
                 ['ads', 'Ads'],
                 ['messages', 'Messages'],
@@ -1765,6 +2108,21 @@ export function AdminPortal({
               <button
                 key={key}
                 type="button"
+                title={
+                  key === 'withdrawals'
+                    ? 'Seller Withdrawal Requests & Wallets'
+                    : key === 'cashin'
+                      ? 'Seller Cash-In Verification'
+                      : key === 'gcash_settings'
+                        ? 'Official GCash Payment Settings'
+                        : key === 'security_audit'
+                          ? 'Wallet Balance Reconciliation & Security Audit Logs'
+                          : key === 'commissions'
+                            ? 'Seller Commission Management'
+                            : key === 'featured_menu'
+                              ? 'Featured Menu Management'
+                              : label
+                }
                 onClick={() => setActiveTab(key)}
                 className={`py-1 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
                   activeTab === key
@@ -1773,6 +2131,26 @@ export function AdminPortal({
                 }`}
               >
                 <span>{label}</span>
+                {key === 'stores' && pendingStoreAppsCount > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
+                    {pendingStoreAppsCount > 99 ? '99+' : pendingStoreAppsCount}
+                  </span>
+                )}
+                {key === 'withdrawals' && pendingWithdrawalsCount > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
+                    {pendingWithdrawalsCount > 99 ? '99+' : pendingWithdrawalsCount}
+                  </span>
+                )}
+                {key === 'cashin' && pendingCashInCount > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
+                    {pendingCashInCount > 99 ? '99+' : pendingCashInCount}
+                  </span>
+                )}
+                {key === 'security_audit' && reconciliationAlertsCount > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                    {reconciliationAlertsCount > 99 ? '99+' : reconciliationAlertsCount}
+                  </span>
+                )}
                 {key === 'messages' && totalUnreadCustomerMessages > 0 && (
                   <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
                     {totalUnreadCustomerMessages > 99 ? '99+' : totalUnreadCustomerMessages}
@@ -1826,6 +2204,13 @@ export function AdminPortal({
           {(
             [
               ['orders', 'Orders'],
+              ['stores', 'Stores'],
+              ['withdrawals', 'Seller Withdrawals'],
+              ['cashin', 'Cash-In Verification'],
+              ['gcash_settings', 'GCash Settings'],
+              ['security_audit', 'Wallet Security & Audit'],
+              ['commissions', 'Seller Commission Management'],
+              ['featured_menu', 'Featured Menu Management'],
               ['receipts', 'Receipts'],
               ['ads', 'Ads'],
               ['messages', 'Messages'],
@@ -1849,6 +2234,26 @@ export function AdminPortal({
               }`}
             >
               <span>{label}</span>
+              {key === 'stores' && pendingStoreAppsCount > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
+                  {pendingStoreAppsCount > 99 ? '99+' : pendingStoreAppsCount}
+                </span>
+              )}
+              {key === 'withdrawals' && pendingWithdrawalsCount > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
+                  {pendingWithdrawalsCount > 99 ? '99+' : pendingWithdrawalsCount}
+                </span>
+              )}
+              {key === 'cashin' && pendingCashInCount > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
+                  {pendingCashInCount > 99 ? '99+' : pendingCashInCount}
+                </span>
+              )}
+              {key === 'security_audit' && reconciliationAlertsCount > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                  {reconciliationAlertsCount > 99 ? '99+' : reconciliationAlertsCount}
+                </span>
+              )}
               {key === 'messages' && totalUnreadCustomerMessages > 0 && (
                 <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
                   {totalUnreadCustomerMessages > 99 ? '99+' : totalUnreadCustomerMessages}
@@ -2132,6 +2537,11 @@ export function AdminPortal({
                               <span className="font-mono-num font-normal text-zinc-600">
                                 {customerPhone}
                               </span>
+                              {order.storeName && (
+                                <span className="ml-2 text-xs font-semibold text-amber-800">
+                                  · Store: {order.storeName}
+                                </span>
+                              )}
                             </p>
                             <p className="text-xs text-zinc-700 leading-relaxed">
                               <strong className="text-zinc-900">
@@ -2420,6 +2830,59 @@ export function AdminPortal({
                 </div>
               )}
             </section>
+          </div>
+        )}
+
+        {/* ================= MULTI-VENDOR STORE MANAGEMENT ================= */}
+        {activeTab === 'stores' && user && (
+          <div className="rounded-2xl bg-[#141416] border border-zinc-800 p-5 sm:p-6 text-zinc-100">
+            <AdminStoreManagementPanel
+              adminUid={user.uid}
+              onPendingCountChange={setPendingStoreAppsCount}
+            />
+          </div>
+        )}
+
+        {/* ================= SELLER WITHDRAWALS, CASH-IN VERIFICATION, GCASH SETTINGS & WALLET AUDIT ================= */}
+        {(activeTab === 'withdrawals' ||
+          activeTab === 'cashin' ||
+          activeTab === 'gcash_settings' ||
+          activeTab === 'security_audit') &&
+          user && (
+            <div className="rounded-2xl bg-[#141416] border border-zinc-800 p-5 sm:p-6 text-zinc-100">
+              <AdminSellerWalletPanel
+                adminUid={user.uid}
+                codCollections={codCollections}
+                orders={orders}
+                initialSubTab={
+                  (activeTab === 'withdrawals' ? 'requests' : activeTab) as AdminWalletSubTab
+                }
+                onNotify={notify}
+                onPendingCountChange={setPendingWithdrawalsCount}
+                onPendingCashInCountChange={setPendingCashInCount}
+                onReconciliationAlertChange={setReconciliationAlertsCount}
+              />
+            </div>
+          )}
+
+        {/* ================= SELLER COMMISSION MANAGEMENT ================= */}
+        {activeTab === 'commissions' && user && (
+          <div className="rounded-2xl bg-[#141416] border border-zinc-800 p-5 sm:p-6 text-zinc-100">
+            <AdminCommissionPanel
+              adminUid={user.uid}
+              orders={orders}
+              onNotify={notify}
+            />
+          </div>
+        )}
+
+        {/* ================= FEATURED MENU MANAGEMENT ================= */}
+        {activeTab === 'featured_menu' && user && (
+          <div className="rounded-2xl bg-[#141416] border border-zinc-800 p-5 sm:p-6 text-zinc-100">
+            <AdminFeaturedMenuPanel
+              adminUid={user.uid}
+              onNotify={notify}
+            />
           </div>
         )}
 
@@ -2725,396 +3188,866 @@ export function AdminPortal({
 
         {/* ================= MENU CATALOG MANAGER ================= */}
         {activeTab === 'menu' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <section className="lg:col-span-5 bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h1 className="font-display text-xl font-bold text-zinc-900">
-                    {editingMenu ? 'Edit Menu Dish' : 'Add Menu Dish'}
-                  </h1>
-                  <p className="text-xs text-zinc-500 mt-1">
-                    Prices set here are strictly validated on the server during checkout.
-                  </p>
-                </div>
+          <div className="space-y-6">
+            {/* Header & Compact KPI Strip */}
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-zinc-900">
+                  Official Menu &amp; Featured Dishes
+                </h1>
+                <p className="text-sm text-zinc-500 mt-0.5">
+                  Manage official BUHKARI HOUSE dishes, control publishing &amp; availability, and curate admin Featured Dishes independently of seller slots.
+                </p>
               </div>
-
-              {menuItems.length === 0 && (
-                <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-2.5">
-                  <p className="text-xs font-semibold text-amber-950">
-                    Quick Start: Publish BUHKARI HOUSE Signature Menu
-                  </p>
-                  <p className="text-xs text-amber-800">
-                    Loads 8 authentic Bukhari, Biryani, Kabsa, Mandi, and Sides dishes with photography into the live menu. You can edit any price or dish afterward.
-                  </p>
-                  <button
-                    type="button"
-                    disabled={seedingMenu}
-                    onClick={handleLoadSignatureMenu}
-                    className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-amber-900 text-white text-xs font-bold hover:bg-amber-950 disabled:opacity-50"
-                  >
-                    {seedingMenu ? 'Publishing Signature Menu...' : 'Publish Signature Menu (8 Dishes)'}
-                  </button>
-                </div>
+              {editingMenu && (
+                <button
+                  type="button"
+                  onClick={resetMenuForm}
+                  className="min-h-[40px] px-4 py-2 rounded-xl border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-50 self-start sm:self-auto"
+                >
+                  + Create New Dish
+                </button>
               )}
+            </div>
 
-              <form onSubmit={handleSaveMenuItem} className="space-y-3.5">
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-zinc-700">Dish Name *</span>
-                  <input
-                    required
-                    minLength={2}
-                    maxLength={FIELD_LIMITS.menuName}
-                    placeholder="Signature Chicken Bukhari"
-                    value={menuForm.name}
-                    onChange={(e) => setMenuForm((f) => ({ ...f, name: e.target.value }))}
-                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
-                  />
-                </label>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+              <div className="bg-white border border-zinc-200 rounded-2xl p-4">
+                <p className="text-xs font-medium text-zinc-500">Official Dishes</p>
+                <p className="font-mono-num text-2xl font-bold text-zinc-900 mt-1">
+                  {adminMenuStats.total}
+                </p>
+                <p className="text-[11px] text-zinc-500 mt-0.5">Admin-owned catalog</p>
+              </div>
+              <div className="bg-white border border-zinc-200 rounded-2xl p-4">
+                <p className="text-xs font-medium text-zinc-500">Published</p>
+                <p className="font-mono-num text-2xl font-bold text-emerald-700 mt-1">
+                  {adminMenuStats.published}
+                </p>
+                <p className="text-[11px] text-zinc-500 mt-0.5">
+                  {adminMenuStats.unpublished} draft{adminMenuStats.unpublished === 1 ? '' : 's'} hidden
+                </p>
+              </div>
+              <div className="bg-white border border-zinc-200 rounded-2xl p-4">
+                <p className="text-xs font-medium text-zinc-500">Available</p>
+                <p className="font-mono-num text-2xl font-bold text-zinc-900 mt-1">
+                  {adminMenuStats.available}
+                </p>
+                <p className="text-[11px] text-zinc-500 mt-0.5">
+                  {adminMenuStats.unavailable} unavailable
+                </p>
+              </div>
+              <div className="bg-white border border-zinc-200 rounded-2xl p-4">
+                <p className="text-xs font-medium text-zinc-500">Featured Dishes</p>
+                <p className="font-mono-num text-2xl font-bold text-[#991B1B] mt-1">
+                  {adminMenuStats.featured}
+                </p>
+                <p className="text-[11px] text-zinc-500 mt-0.5">
+                  {adminMenuStats.featuredLive} live on Customer App
+                </p>
+              </div>
+            </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="block space-y-1">
-                    <span className="text-xs font-medium text-zinc-700">Category *</span>
-                    <select
-                      value={menuForm.category}
-                      onChange={(e) =>
-                        setMenuForm((f) => ({ ...f, category: e.target.value as MenuCategory }))
-                      }
-                      className="w-full min-h-[44px] px-3 py-2.5 rounded-xl border border-zinc-200 bg-white text-sm focus:outline-none focus:border-[#991B1B]"
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              {/* LEFT: Add / Edit Official Dish Form + Categories */}
+              <section
+                ref={menuFormRef}
+                className="lg:col-span-5 bg-white border border-zinc-200 rounded-2xl p-6 space-y-5"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-xl font-bold text-zinc-900">
+                      {editingMenu ? 'Edit Official Dish' : 'Add Official Dish'}
+                    </h2>
+                    <p className="text-xs text-zinc-500 mt-1">
+                      Official dishes belong exclusively to BUHKARI HOUSE and sync in real time to customers.
+                    </p>
+                  </div>
+                  {editingMenu && (
+                    <span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800 shrink-0">
+                      Editing
+                    </span>
+                  )}
+                </div>
+
+                {menuItems.length === 0 && (
+                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-2.5">
+                    <p className="text-xs font-semibold text-amber-950">
+                      Quick Start: Publish BUHKARI HOUSE Signature Menu
+                    </p>
+                    <p className="text-xs text-amber-800">
+                      Loads 8 authentic Bukhari, Biryani, Kabsa, Mandi, and Sides dishes with photography into the official menu. You can edit prices, visibility, or featured placement anytime.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={seedingMenu}
+                      onClick={handleLoadSignatureMenu}
+                      className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-amber-900 text-white text-xs font-bold hover:bg-amber-950 disabled:opacity-50"
                     >
-                      {Array.from(new Set([...categoryOptions, menuForm.category].filter(Boolean))).map(
-                        (c) => (
+                      {seedingMenu
+                        ? 'Publishing Signature Menu...'
+                        : 'Publish Signature Menu (8 Dishes)'}
+                    </button>
+                  </div>
+                )}
+
+                <form onSubmit={handleSaveMenuItem} className="space-y-4">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-zinc-700">Dish Name *</span>
+                    <input
+                      required
+                      minLength={2}
+                      maxLength={FIELD_LIMITS.menuName}
+                      placeholder="Signature Chicken Bukhari"
+                      value={menuForm.name}
+                      onChange={(e) => setMenuForm((f) => ({ ...f, name: e.target.value }))}
+                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-zinc-700">Category *</span>
+                      <select
+                        value={menuForm.category}
+                        onChange={(e) =>
+                          setMenuForm((f) => ({ ...f, category: e.target.value as MenuCategory }))
+                        }
+                        className="w-full min-h-[44px] px-3 py-2.5 rounded-xl border border-zinc-200 bg-white text-sm focus:outline-none focus:border-[#991B1B]"
+                      >
+                        {Array.from(
+                          new Set([...categoryOptions, menuForm.category].filter(Boolean))
+                        ).map((c) => (
                           <option key={c} value={c}>
                             {c}
                           </option>
-                        )
-                      )}
-                    </select>
-                  </label>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-zinc-700">Price (PHP) *</span>
+                      <input
+                        required
+                        type="number"
+                        min={1}
+                        max={100000}
+                        step="0.01"
+                        placeholder="265"
+                        value={menuForm.price}
+                        onChange={(e) => setMenuForm((f) => ({ ...f, price: e.target.value }))}
+                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm font-mono-num focus:outline-none focus:border-[#991B1B]"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-zinc-700">Serving Size *</span>
+                      <input
+                        required
+                        maxLength={FIELD_LIMITS.servingSize}
+                        placeholder="Good for 1"
+                        value={menuForm.servingSize}
+                        onChange={(e) => setMenuForm((f) => ({ ...f, servingSize: e.target.value }))}
+                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
+                      />
+                    </label>
+
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-zinc-700">Menu Order</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={10000}
+                        step="1"
+                        placeholder="10"
+                        value={menuForm.sortOrder}
+                        onChange={(e) => setMenuForm((f) => ({ ...f, sortOrder: e.target.value }))}
+                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm font-mono-num focus:outline-none focus:border-[#991B1B]"
+                      />
+                    </label>
+                  </div>
 
                   <label className="block space-y-1">
-                    <span className="text-xs font-medium text-zinc-700">Price (PHP) *</span>
-                    <input
+                    <span className="text-xs font-medium text-zinc-700">Description *</span>
+                    <textarea
                       required
-                      type="number"
-                      min={1}
-                      max={100000}
-                      step="1"
-                      placeholder="265"
-                      value={menuForm.price}
-                      onChange={(e) => setMenuForm((f) => ({ ...f, price: e.target.value }))}
-                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm font-mono-num focus:outline-none focus:border-[#991B1B]"
+                      rows={3}
+                      minLength={4}
+                      maxLength={FIELD_LIMITS.menuDescription}
+                      placeholder="Describe spices, rice, and accompaniments..."
+                      value={menuForm.description}
+                      onChange={(e) => setMenuForm((f) => ({ ...f, description: e.target.value }))}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
                     />
                   </label>
-                </div>
 
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-zinc-700">Serving Size *</span>
-                  <input
-                    required
-                    maxLength={FIELD_LIMITS.servingSize}
-                    placeholder="Good for 1"
-                    value={menuForm.servingSize}
-                    onChange={(e) => setMenuForm((f) => ({ ...f, servingSize: e.target.value }))}
-                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
-                  />
-                </label>
+                  {/* Dish Photo Upload & Presets */}
+                  <div className="space-y-2.5">
+                    <span className="text-xs font-medium text-zinc-700 block">Dish Image</span>
 
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-zinc-700">Description *</span>
-                  <textarea
-                    required
-                    rows={3}
-                    minLength={4}
-                    maxLength={FIELD_LIMITS.menuDescription}
-                    placeholder="Describe spices, rice, and accompaniments..."
-                    value={menuForm.description}
-                    onChange={(e) => setMenuForm((f) => ({ ...f, description: e.target.value }))}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
-                  />
-                </label>
+                    <input
+                      ref={dishPhotoInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      onChange={handleDishPhotoSelected}
+                      className="hidden"
+                    />
 
-                <div className="space-y-2.5">
-                  <span className="text-xs font-medium text-zinc-700 block">Dish Photo</span>
-
-                  <input
-                    ref={dishPhotoInputRef}
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp"
-                    onChange={handleDishPhotoSelected}
-                    className="hidden"
-                  />
-
-                  <button
-                    type="button"
-                    disabled={uploadingDishPhoto}
-                    onClick={() => dishPhotoInputRef.current?.click()}
-                    className="w-full min-h-[46px] px-4 py-2.5 rounded-xl border border-dashed border-zinc-300 hover:border-[#991B1B] bg-zinc-50 hover:bg-red-50/40 text-xs font-semibold text-zinc-700 flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-                  >
-                    {uploadingDishPhoto ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin text-[#991B1B]" />
-                        <span>Uploading dish photo...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Upload className="w-4 h-4 text-[#991B1B]" />
-                        <span>Upload Dish Photo (JPG, PNG, WebP · max 5 MB)</span>
-                      </>
-                    )}
-                  </button>
-
-                  {menuForm.imageUrl && (
-                    <div className="rounded-xl overflow-hidden border border-zinc-200 bg-zinc-50 p-2 flex items-center gap-3">
-                      <FoodImage
-                        src={menuForm.imageUrl}
-                        alt={menuForm.name || 'Dish preview'}
-                        aspectClass="w-16 h-16 rounded-lg shrink-0"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-semibold text-zinc-800">Selected Dish Photo</p>
-                        <p className="text-[11px] text-zinc-500 truncate">
-                          {menuForm.imageUrl.startsWith('fsmedia://')
-                            ? 'Uploaded to shared cloud photo library'
-                            : menuForm.imageUrl}
-                        </p>
-                      </div>
-                    </div>
-                  )}
-
-                  <label className="block space-y-1">
-                    <span className="text-[11px] font-medium text-zinc-500">
-                      Or choose a kitchen photo preset
-                    </span>
-                    <select
-                      value={
-                        IMAGE_PRESETS.some((p) => p.url === menuForm.imageUrl)
-                          ? menuForm.imageUrl
-                          : ''
-                      }
-                      onChange={(e) => {
-                        if (e.target.value) {
-                          setMenuForm((f) => ({ ...f, imageUrl: e.target.value }));
-                        }
-                      }}
-                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-zinc-200 bg-white text-xs text-zinc-700 focus:outline-none focus:border-[#991B1B]"
-                    >
-                      <option value="">Custom uploaded photo / URL</option>
-                      {IMAGE_PRESETS.map((p) => (
-                        <option key={p.url} value={p.url}>
-                          {p.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-
-                <label className="flex items-center gap-2 cursor-pointer text-sm text-zinc-700">
-                  <input
-                    type="checkbox"
-                    checked={menuForm.isAvailable}
-                    onChange={(e) => setMenuForm((f) => ({ ...f, isAvailable: e.target.checked }))}
-                    className="w-4 h-4 accent-[#991B1B]"
-                  />
-                  <span>Available for ordering (visible on Customer Page)</span>
-                </label>
-
-                <ProductCustomizationEditor
-                  enabled={menuForm.customizationEnabled}
-                  groups={menuForm.customizationGroups}
-                  onEnabledChange={(enabled) =>
-                    setMenuForm((f) => ({ ...f, customizationEnabled: enabled }))
-                  }
-                  onGroupsChange={(groups) =>
-                    setMenuForm((f) => ({ ...f, customizationGroups: groups }))
-                  }
-                />
-
-                <div className="flex items-center gap-2 pt-1">
-                  <button
-                    type="submit"
-                    disabled={Boolean(busyId) || uploadingDishPhoto}
-                    className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#7F1D1D] flex items-center justify-center gap-1.5 disabled:opacity-50"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>{editingMenu ? 'Update Dish' : 'Add Dish to Menu'}</span>
-                  </button>
-                  {editingMenu && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setEditingMenu(null);
-                        setMenuForm({
-                          name: '',
-                          category: categoryOptions[0] || 'Bukhari',
-                          description: '',
-                          price: '',
-                          servingSize: 'Good for 1',
-                          imageUrl: IMAGE_PRESETS[0].url,
-                          isAvailable: true,
-                          isFeatured: false,
-                          sortOrder: '10',
-                          customizationEnabled: false,
-                          customizationGroups: [],
-                        });
-                      }}
-                      className="min-h-[46px] px-4 py-2.5 rounded-xl border border-zinc-200 text-sm font-semibold text-zinc-700"
+                      disabled={uploadingDishPhoto}
+                      onClick={() => dishPhotoInputRef.current?.click()}
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-dashed border-zinc-300 hover:border-[#991B1B] bg-zinc-50 hover:bg-red-50/40 text-xs font-semibold text-zinc-700 flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
                     >
-                      Cancel
+                      {uploadingDishPhoto ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin text-[#991B1B]" />
+                          <span>Uploading dish image...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Upload className="w-4 h-4 text-[#991B1B]" />
+                          <span>Upload / Change Dish Image (JPG, PNG, WebP)</span>
+                        </>
+                      )}
                     </button>
-                  )}
-                </div>
-              </form>
 
-              {/* Dynamic Menu Categories Manager */}
-              <div className="pt-5 border-t border-zinc-200 space-y-3">
-                <div className="flex items-center gap-2">
-                  <Tag className="w-4 h-4 text-[#991B1B]" />
-                  <h2 className="text-sm font-bold text-zinc-900">Menu Categories</h2>
-                </div>
-                <p className="text-[11px] text-zinc-500">
-                  Add or remove menu categories — customer category filter tabs update automatically.
-                </p>
-                <form onSubmit={handleAddCategory} className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    minLength={2}
-                    maxLength={40}
-                    placeholder="e.g., Grilled Specialties"
-                    value={newCategoryName}
-                    onChange={(e) => setNewCategoryName(e.target.value)}
-                    className="flex-1 min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 text-xs focus:outline-none focus:border-[#991B1B]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={savingCategory || newCategoryName.trim().length < 2}
-                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#141416] text-white text-xs font-semibold hover:bg-zinc-800 disabled:opacity-50"
-                  >
-                    {savingCategory ? 'Adding...' : 'Add'}
-                  </button>
-                </form>
-                <div className="flex flex-wrap gap-1.5">
-                  {categories.map((cat) => (
-                    <span
-                      key={cat.id}
-                      className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg bg-zinc-100 border border-zinc-200 text-xs font-medium text-zinc-800"
-                    >
-                      <span>{cat.name}</span>
-                      <button
-                        type="button"
-                        disabled={busyId === cat.id}
-                        onClick={() => handleDeleteCategory(cat)}
-                        aria-label={`Remove ${cat.name} category`}
-                        className="p-0.5 rounded text-zinc-400 hover:text-[#991B1B] hover:bg-white"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              </div>
-            </section>
-
-            <section className="lg:col-span-7 bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
-              <h2 className="font-display text-xl font-bold text-zinc-900">
-                Live Menu Items ({menuItems.length})
-              </h2>
-
-              {menuItems.length === 0 ? (
-                <p className="text-sm text-zinc-500 py-8 text-center">
-                  No menu items published yet. Publish the signature menu or add custom dishes on the left.
-                </p>
-              ) : (
-                <div className="divide-y divide-zinc-100">
-                  {menuItems.map((item) => (
-                    <div
-                      key={item.id}
-                      className="py-3.5 flex items-center justify-between gap-3"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
+                    {menuForm.imageUrl && (
+                      <div className="rounded-xl overflow-hidden border border-zinc-200 bg-zinc-50 p-2 flex items-center gap-3">
                         <FoodImage
-                          src={item.imageUrl}
-                          alt={item.name}
-                          aspectClass="w-14 h-14 rounded-xl shrink-0"
+                          src={menuForm.imageUrl}
+                          alt={menuForm.name || 'Dish preview'}
+                          aspectClass="w-16 h-16 rounded-lg shrink-0"
                         />
-                        <div className="min-w-0">
-                          <p className="text-sm font-bold text-zinc-900 truncate">{item.name}</p>
-                          <p className="text-xs text-zinc-500">
-                            {item.category} ·{' '}
-                            <span className="font-mono-num font-semibold text-zinc-900">
-                              {formatPHP(item.price)}
-                            </span>{' '}
-                            ·{' '}
-                            <span
-                              className={
-                                item.isAvailable
-                                  ? 'text-emerald-700 font-medium'
-                                  : 'text-[#991B1B] font-medium'
-                              }
-                            >
-                              {item.isAvailable ? 'Available' : 'Sold Out'}
-                            </span>
-                            {(() => {
-                              const activeGroups = getActiveCustomizationGroups(item);
-                              if (activeGroups.length === 0) return null;
-                              return (
-                                <span className="text-amber-700 font-semibold">
-                                  {' '}
-                                  · {activeGroups.length} add-on group
-                                  {activeGroups.length === 1 ? '' : 's'}
-                                </span>
-                              );
-                            })()}
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold text-zinc-800">Selected Dish Photo</p>
+                          <p className="text-[11px] text-zinc-500 truncate">
+                            {menuForm.imageUrl.startsWith('fsmedia://')
+                              ? 'Uploaded to shared cloud photo library'
+                              : menuForm.imageUrl}
                           </p>
                         </div>
                       </div>
+                    )}
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-zinc-500">
+                        Or choose a kitchen photo preset
+                      </span>
+                      <select
+                        value={
+                          IMAGE_PRESETS.some((p) => p.url === menuForm.imageUrl)
+                            ? menuForm.imageUrl
+                            : ''
+                        }
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            setMenuForm((f) => ({ ...f, imageUrl: e.target.value }));
+                          }
+                        }}
+                        className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 bg-white text-xs text-zinc-700 focus:outline-none focus:border-[#991B1B]"
+                      >
+                        <option value="">Custom uploaded photo / URL</option>
+                        {IMAGE_PRESETS.map((p) => (
+                          <option key={p.url} value={p.url}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  {/* Publishing & Availability Controls */}
+                  <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3.5 space-y-3">
+                    <p className="text-xs font-bold text-zinc-800">
+                      Publishing &amp; Availability
+                    </p>
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={menuForm.isPublished}
+                        onChange={(e) =>
+                          setMenuForm((f) => ({ ...f, isPublished: e.target.checked }))
+                        }
+                        className="mt-0.5 w-4 h-4 accent-[#991B1B]"
+                      />
+                      <span className="text-xs text-zinc-700 leading-snug">
+                        <strong className="text-zinc-900">Publish Dish</strong> — Make visible in
+                        the Customer App. Uncheck to save as an unpublished draft.
+                      </span>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={menuForm.isAvailable}
+                        onChange={(e) =>
+                          setMenuForm((f) => ({ ...f, isAvailable: e.target.checked }))
+                        }
+                        className="mt-0.5 w-4 h-4 accent-[#991B1B]"
+                      />
+                      <span className="text-xs text-zinc-700 leading-snug">
+                        <strong className="text-zinc-900">Available for Ordering</strong> — Uncheck
+                        to mark Unavailable and hide from customer ordering.
+                      </span>
+                    </label>
+                  </div>
+
+                  {/* Featured Dishes Controls */}
+                  <div className="rounded-xl border border-zinc-200 bg-white p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <Star className="w-4 h-4 text-[#991B1B]" />
+                        <p className="text-xs font-bold text-zinc-900">Featured Dishes Placement</p>
+                      </div>
+                      <span className="text-[11px] font-medium text-zinc-500">Admin Official</span>
+                    </div>
+
+                    <label className="flex items-start gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={menuForm.isFeatured}
+                        onChange={(e) =>
+                          setMenuForm((f) => ({
+                            ...f,
+                            isFeatured: e.target.checked,
+                            featuredVisible: e.target.checked ? f.featuredVisible : true,
+                          }))
+                        }
+                        className="mt-0.5 w-4 h-4 accent-[#991B1B]"
+                      />
+                      <span className="text-xs text-zinc-700 leading-snug">
+                        <strong className="text-zinc-900">Add to Featured Dishes</strong> — Showcase
+                        this official dish in the Customer Featured Menu without using seller slots
+                        or wallet payments.
+                      </span>
+                    </label>
+
+                    {menuForm.isFeatured && (
+                      <div className="pt-2.5 border-t border-zinc-100 space-y-3 pl-1">
+                        <label className="flex items-center gap-2.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={menuForm.featuredVisible}
+                            onChange={(e) =>
+                              setMenuForm((f) => ({ ...f, featuredVisible: e.target.checked }))
+                            }
+                            className="w-4 h-4 accent-[#991B1B]"
+                          />
+                          <span className="text-xs text-zinc-700">
+                            Visible in Customer Featured Dishes
+                          </span>
+                        </label>
+
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-zinc-600">
+                            Featured Display Order (lower number shows first)
+                          </span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={10000}
+                            step="1"
+                            value={menuForm.featuredSortOrder}
+                            onChange={(e) =>
+                              setMenuForm((f) => ({ ...f, featuredSortOrder: e.target.value }))
+                            }
+                            className="w-36 min-h-[38px] px-3 py-1.5 rounded-xl border border-zinc-200 text-xs font-mono-num focus:outline-none focus:border-[#991B1B]"
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </div>
+
+                  <ProductCustomizationEditor
+                    enabled={menuForm.customizationEnabled}
+                    groups={menuForm.customizationGroups}
+                    onEnabledChange={(enabled) =>
+                      setMenuForm((f) => ({ ...f, customizationEnabled: enabled }))
+                    }
+                    onGroupsChange={(groups) =>
+                      setMenuForm((f) => ({ ...f, customizationGroups: groups }))
+                    }
+                  />
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="submit"
+                      disabled={Boolean(busyId) || uploadingDishPhoto}
+                      className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#7F1D1D] flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>{editingMenu ? 'Save Dish Changes' : 'Add Official Dish'}</span>
+                    </button>
+                    {editingMenu && (
+                      <button
+                        type="button"
+                        onClick={resetMenuForm}
+                        className="min-h-[46px] px-4 py-2.5 rounded-xl border border-zinc-200 text-sm font-semibold text-zinc-700 hover:bg-zinc-50"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                {/* Dynamic Menu Categories Manager */}
+                <div className="pt-5 border-t border-zinc-200 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Tag className="w-4 h-4 text-[#991B1B]" />
+                    <h3 className="text-sm font-bold text-zinc-900">Menu Categories</h3>
+                  </div>
+                  <p className="text-[11px] text-zinc-500">
+                    Add or remove food categories — customer menu filters update automatically.
+                  </p>
+                  <form onSubmit={handleAddCategory} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      minLength={2}
+                      maxLength={40}
+                      placeholder="e.g., Grilled Specialties"
+                      value={newCategoryName}
+                      onChange={(e) => setNewCategoryName(e.target.value)}
+                      className="flex-1 min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 text-xs focus:outline-none focus:border-[#991B1B]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingCategory || newCategoryName.trim().length < 2}
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#141416] text-white text-xs font-semibold hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      {savingCategory ? 'Adding...' : 'Add'}
+                    </button>
+                  </form>
+                  <div className="flex flex-wrap gap-1.5">
+                    {categories.map((cat) => (
+                      <span
+                        key={cat.id}
+                        className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg bg-zinc-100 border border-zinc-200 text-xs font-medium text-zinc-800"
+                      >
+                        <span>{cat.name}</span>
                         <button
                           type="button"
-                          onClick={() => toggleMenuAvailability(item)}
-                          className="min-h-[36px] px-2.5 py-1 rounded-lg border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                          disabled={busyId === cat.id}
+                          onClick={() => handleDeleteCategory(cat)}
+                          aria-label={`Remove ${cat.name} category`}
+                          className="p-0.5 rounded text-zinc-400 hover:text-[#991B1B] hover:bg-white"
                         >
-                          {item.isAvailable ? 'Mark Sold Out' : 'Restock'}
+                          <X className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          aria-label="Edit dish"
-                          onClick={() => {
-                            setEditingMenu(item);
-                            setMenuForm({
-                              name: item.name,
-                              category: item.category,
-                              description: item.description,
-                              price: String(item.price),
-                              servingSize: item.servingSize,
-                              imageUrl: item.imageUrl || IMAGE_PRESETS[0].url,
-                              isAvailable: item.isAvailable,
-                              isFeatured: item.isFeatured,
-                              sortOrder: String(item.sortOrder),
-                              customizationEnabled: Boolean(item.customizationEnabled),
-                              customizationGroups: normalizeCustomizationGroups(
-                                item.customizationGroups
-                              ),
-                            });
-                          }}
-                          className="min-w-[36px] min-h-[36px] rounded-lg border border-zinc-200 flex items-center justify-center text-zinc-600 hover:bg-zinc-50"
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </section>
+
+              {/* RIGHT: Featured Dishes Organizer + All Official Dishes */}
+              <div className="lg:col-span-7 space-y-6">
+                {/* Admin Featured Dishes Display Order & Visibility Panel */}
+                <section className="bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <Star className="w-4 h-4 text-[#991B1B] fill-[#991B1B]" />
+                        <h2 className="font-display text-lg font-bold text-zinc-900">
+                          Admin Featured Dishes ({adminFeaturedDishes.length})
+                        </h2>
+                      </div>
+                      <p className="text-xs text-zinc-500 mt-0.5">
+                        Arrange display order, show or hide featured dishes, or remove them from Featured Dishes without deleting the dish.
+                      </p>
+                    </div>
+                  </div>
+
+                  {adminFeaturedDishes.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-zinc-200 bg-zinc-50/70 p-5 text-center space-y-1">
+                      <p className="text-sm font-semibold text-zinc-800">
+                        No official dishes featured yet
+                      </p>
+                      <p className="text-xs text-zinc-500">
+                        Check &ldquo;Add to Featured Dishes&rdquo; when creating a dish or click the Feature button on any dish below.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-zinc-100">
+                      {adminFeaturedDishes.map((item, idx) => {
+                        const isPub = item.isPublished !== false;
+                        const isFeatVis = item.featuredVisible !== false;
+                        const isLiveNow = isPub && item.isAvailable && isFeatVis;
+                        return (
+                          <div
+                            key={item.id}
+                            className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div className="flex flex-col items-center gap-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={idx === 0 || busyId === item.id}
+                                  onClick={() => moveFeaturedDish(item.id, 'up')}
+                                  aria-label={`Move ${item.name} up`}
+                                  className="w-7 h-6 rounded border border-zinc-200 bg-white flex items-center justify-center text-zinc-600 hover:bg-zinc-50 disabled:opacity-30"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <span className="font-mono-num text-[10px] font-bold text-zinc-500">
+                                  #{idx + 1}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    idx === adminFeaturedDishes.length - 1 || busyId === item.id
+                                  }
+                                  onClick={() => moveFeaturedDish(item.id, 'down')}
+                                  aria-label={`Move ${item.name} down`}
+                                  className="w-7 h-6 rounded border border-zinc-200 bg-white flex items-center justify-center text-zinc-600 hover:bg-zinc-50 disabled:opacity-30"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+
+                              <FoodImage
+                                src={item.imageUrl}
+                                alt={item.name}
+                                aspectClass="w-12 h-12 rounded-xl shrink-0"
+                              />
+
+                              <div className="min-w-0">
+                                <p className="text-sm font-bold text-zinc-900 truncate">
+                                  {item.name}
+                                </p>
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500 mt-0.5">
+                                  <span>{item.category}</span>
+                                  <span>·</span>
+                                  <span className="font-mono-num font-semibold text-zinc-900">
+                                    {formatPHP(item.price)}
+                                  </span>
+                                  <span>·</span>
+                                  <span
+                                    className={
+                                      isLiveNow
+                                        ? 'text-emerald-700 font-semibold'
+                                        : 'text-amber-700 font-semibold'
+                                    }
+                                  >
+                                    {isLiveNow
+                                      ? 'Live in Featured Menu'
+                                      : !isPub
+                                        ? 'Draft — Publish to show'
+                                        : !item.isAvailable
+                                          ? 'Unavailable — Restock to show'
+                                          : 'Hidden from Featured'}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0 pl-10 sm:pl-0">
+                              <button
+                                type="button"
+                                disabled={busyId === item.id}
+                                onClick={() => toggleFeaturedVisibility(item)}
+                                className="min-h-[34px] px-2.5 py-1 rounded-lg border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5 disabled:opacity-50"
+                              >
+                                {isFeatVis ? (
+                                  <>
+                                    <EyeOff className="w-3.5 h-3.5 text-zinc-500" />
+                                    <span>Hide</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Eye className="w-3.5 h-3.5 text-emerald-700" />
+                                    <span>Show</span>
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === item.id}
+                                onClick={() => toggleMenuFeatured(item)}
+                                className="min-h-[34px] px-2.5 py-1 rounded-lg border border-zinc-200 bg-white text-xs font-semibold text-[#991B1B] hover:bg-red-50 disabled:opacity-50"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+
+                {/* All Official Dishes List & Filters */}
+                <section className="bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-lg font-bold text-zinc-900">
+                        All Official Dishes ({filteredAdminMenuItems.length}
+                        {filteredAdminMenuItems.length !== menuItems.length
+                          ? ` of ${menuItems.length}`
+                          : ''}
+                        )
+                      </h2>
+                      <p className="text-xs text-zinc-500 mt-0.5">
+                        Customers only see dishes that are both Published and Available.
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Search & Filter Controls */}
+                  {menuItems.length > 0 && (
+                    <div className="space-y-3">
+                      <div className="flex flex-col sm:flex-row gap-2.5">
+                        <div className="relative flex-1">
+                          <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="search"
+                            value={menuSearch}
+                            onChange={(e) => setMenuSearch(e.target.value)}
+                            placeholder="Search official dishes by name or category..."
+                            className="w-full min-h-[40px] pl-9 pr-3 py-2 rounded-xl border border-zinc-200 text-xs text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-[#991B1B]"
+                          />
+                        </div>
+                        <select
+                          value={menuCategoryFilter}
+                          onChange={(e) => setMenuCategoryFilter(e.target.value)}
+                          aria-label="Filter official dishes by category"
+                          className="min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 bg-white text-xs font-medium text-zinc-700 focus:outline-none focus:border-[#991B1B]"
                         >
-                          <Edit3 className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label="Delete dish"
-                          onClick={() => deleteMenuItem(item)}
-                          className="min-w-[36px] min-h-[36px] rounded-lg border border-zinc-200 flex items-center justify-center text-zinc-500 hover:text-[#991B1B]"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                          <option value="All">All Categories</option>
+                          {Array.from(
+                            new Set([...categoryOptions, ...menuItems.map((m) => m.category)])
+                          ).map((cat) => (
+                            <option key={cat} value={cat}>
+                              {cat}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                        {(
+                          [
+                            ['all', `All (${adminMenuStats.total})`],
+                            ['published', `Published (${adminMenuStats.published})`],
+                            ['unpublished', `Drafts (${adminMenuStats.unpublished})`],
+                            ['featured', `Featured (${adminMenuStats.featured})`],
+                            ['unavailable', `Unavailable (${adminMenuStats.unavailable})`],
+                          ] as const
+                        ).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => setMenuStatusFilter(key)}
+                            className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
+                              menuStatusFilter === key
+                                ? 'bg-[#141416] text-white'
+                                : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
-            </section>
+                  )}
+
+                  {menuItems.length === 0 ? (
+                    <p className="text-sm text-zinc-500 py-8 text-center">
+                      No official dishes added yet. Use the form on the left or load the signature menu to get started.
+                    </p>
+                  ) : filteredAdminMenuItems.length === 0 ? (
+                    <div className="py-8 text-center space-y-2">
+                      <p className="text-sm font-medium text-zinc-700">
+                        No official dishes match your current filters.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuSearch('');
+                          setMenuCategoryFilter('All');
+                          setMenuStatusFilter('all');
+                        }}
+                        className="min-h-[36px] px-3.5 py-1.5 rounded-lg border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+                      >
+                        Clear Filters
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-zinc-100">
+                      {filteredAdminMenuItems.map((item) => {
+                        const isPub = item.isPublished !== false;
+                        const isFeatVis = item.featuredVisible !== false;
+                        const activeGroups = getActiveCustomizationGroups(item);
+                        const confirmingDelete = confirmDeleteMenuId === item.id;
+
+                        return (
+                          <div key={item.id} className="py-4 space-y-3">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-start gap-3 min-w-0">
+                                <FoodImage
+                                  src={item.imageUrl}
+                                  alt={item.name}
+                                  aspectClass="w-16 h-16 rounded-xl shrink-0"
+                                  className={
+                                    !item.isAvailable || !isPub
+                                      ? 'opacity-70 grayscale-[30%]'
+                                      : ''
+                                  }
+                                />
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <p className="text-sm font-bold text-zinc-900 truncate">
+                                      {item.name}
+                                    </p>
+                                    {item.isFeatured && (
+                                      <span
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider border ${
+                                          isFeatVis
+                                            ? 'bg-red-50 text-[#991B1B] border-red-200'
+                                            : 'bg-zinc-100 text-zinc-600 border-zinc-200'
+                                        }`}
+                                      >
+                                        <Star className="w-2.5 h-2.5 fill-current" />
+                                        {isFeatVis ? 'Featured' : 'Featured · Hidden'}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <p className="text-xs text-zinc-500 line-clamp-1">
+                                    {item.description}
+                                  </p>
+
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500">
+                                    <span>{item.category}</span>
+                                    <span>·</span>
+                                    <span className="font-mono-num font-semibold text-zinc-900">
+                                      {formatPHP(item.price)}
+                                    </span>
+                                    <span>·</span>
+                                    <span>{item.servingSize}</span>
+                                    <span>·</span>
+                                    <span
+                                      className={
+                                        isPub
+                                          ? 'text-emerald-700 font-semibold'
+                                          : 'text-amber-700 font-semibold'
+                                      }
+                                    >
+                                      {isPub ? 'Published' : 'Unpublished Draft'}
+                                    </span>
+                                    <span>·</span>
+                                    <span
+                                      className={
+                                        item.isAvailable
+                                          ? 'text-emerald-700 font-medium'
+                                          : 'text-[#991B1B] font-medium'
+                                      }
+                                    >
+                                      {item.isAvailable ? 'Available' : 'Unavailable'}
+                                    </span>
+                                    {activeGroups.length > 0 && (
+                                      <span className="text-amber-700 font-semibold">
+                                        · {activeGroups.length} add-on group
+                                        {activeGroups.length === 1 ? '' : 's'}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Organized Action Bar */}
+                            <div className="flex flex-wrap items-center justify-between gap-2 pl-0 sm:pl-[76px]">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={busyId === item.id}
+                                  onClick={() => toggleMenuFeatured(item)}
+                                  className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
+                                    item.isFeatured
+                                      ? 'border-red-200 bg-red-50 text-[#991B1B] hover:bg-red-100/70'
+                                      : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+                                  }`}
+                                >
+                                  <Star
+                                    className={`w-3.5 h-3.5 ${
+                                      item.isFeatured ? 'fill-current' : ''
+                                    }`}
+                                  />
+                                  <span>
+                                    {item.isFeatured ? 'Remove Featured' : 'Add to Featured'}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={busyId === item.id}
+                                  onClick={() => toggleMenuPublish(item)}
+                                  className="min-h-[34px] px-2.5 py-1 rounded-lg border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5 disabled:opacity-50"
+                                >
+                                  <Globe className="w-3.5 h-3.5 text-zinc-500" />
+                                  <span>{isPub ? 'Unpublish' : 'Publish'}</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={busyId === item.id}
+                                  onClick={() => toggleMenuAvailability(item)}
+                                  className="min-h-[34px] px-2.5 py-1 rounded-lg border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+                                >
+                                  {item.isAvailable ? 'Mark Unavailable' : 'Set Available'}
+                                </button>
+                              </div>
+
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => startEditMenuItem(item)}
+                                  className="min-h-[34px] px-2.5 py-1 rounded-lg border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                  <span>Edit</span>
+                                </button>
+
+                                {confirmingDelete ? (
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={busyId === item.id}
+                                      onClick={() => deleteMenuItem(item)}
+                                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] disabled:opacity-50"
+                                    >
+                                      Confirm Delete
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteMenuId(null)}
+                                      className="min-h-[34px] px-2 py-1 rounded-lg border border-zinc-200 bg-white text-xs font-medium text-zinc-600 hover:bg-zinc-50"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    aria-label={`Delete ${item.name}`}
+                                    onClick={() => setConfirmDeleteMenuId(item.id)}
+                                    className="min-w-[34px] min-h-[34px] rounded-lg border border-zinc-200 bg-white flex items-center justify-center text-zinc-500 hover:text-[#991B1B] hover:border-red-200"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              </div>
+            </div>
           </div>
         )}
 

@@ -30,11 +30,22 @@ export type OrderStatus =
   | 'delivered'
   | 'cancelled';
 
+export type RiderDeliveryStage =
+  | 'assigned'
+  | 'arrived_at_store'
+  | 'picked_up'
+  | 'on_the_way'
+  | 'arrived_at_customer'
+  | 'delivered';
+
 export type PaymentStatus = 'pending_collection' | 'collected';
 
-export type ActorRole = 'customer' | 'admin' | 'rider';
+export type ActorRole = 'customer' | 'admin' | 'rider' | 'seller';
 
-export type AppPortal = 'customer' | 'admin' | 'rider';
+export type AppPortal = 'customer' | 'admin' | 'rider' | 'seller';
+
+export const FLAGSHIP_STORE_ID = 'buhkari_house';
+export const FLAGSHIP_STORE_NAME = 'BUHKARI HOUSE';
 
 // Synced verbatim with firebase-blueprint.json maxLength boundaries
 export const FIELD_LIMITS = {
@@ -137,6 +148,8 @@ export interface UserProfile {
   mobileNumber: string;
   role?: ActorRole;
   accountStatus?: 'active' | 'suspended';
+  storeId?: string;
+  sellerStatus?: StoreApprovalStatus | '';
   photoURL?: string;
   defaultAddressId?: string;
   welcome_message_shown?: boolean;
@@ -172,6 +185,10 @@ export interface SavedDeliveryAddress extends DeliveryAddressFields {
 
 export interface MenuItem {
   id: string;
+  createdBy?: 'admin';
+  storeId?: string;
+  storeName?: string;
+  ownerUid?: string;
   name: string;
   category: MenuCategory;
   description: string;
@@ -179,7 +196,10 @@ export interface MenuItem {
   servingSize: string;
   imageUrl: string;
   isAvailable: boolean;
+  isPublished?: boolean;
   isFeatured: boolean;
+  featuredVisible?: boolean;
+  featuredSortOrder?: number;
   sortOrder: number;
   customizationEnabled?: boolean;
   customizationGroups?: ProductCustomizationGroup[];
@@ -267,6 +287,16 @@ export interface RiderNotification {
 
 export type CodReconciliationStatus = 'pending_verification' | 'verified' | 'discrepancy';
 
+export interface RiderCollectionSellerAllocation {
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  grossSubtotal: number;
+  commissionRatePercent: number;
+  commissionAmount: number;
+  netEarnings: number;
+}
+
 export interface RiderCodCollection {
   collectionId: string;
   orderId: string;
@@ -277,6 +307,11 @@ export interface RiderCodCollection {
   riderName: string;
   customerName: string;
   barangay: string;
+  storeId?: string;
+  storeName?: string;
+  sellerUid?: string;
+  paymentMethod?: string;
+  foodSubtotal?: number;
   expectedAmount: number;
   collectedAmount: number;
   deliveryFee: number;
@@ -287,6 +322,77 @@ export interface RiderCodCollection {
   collectedAtMs: number;
   verifiedAt?: TimestampLike;
   verifiedByAdminUid?: string;
+  walletSettled?: boolean;
+  walletSettledAtMs?: number;
+  commissionRatePercent?: number;
+  commissionAmount?: number;
+  netSellerAmount?: number;
+  sellerAllocations?: RiderCollectionSellerAllocation[];
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export type RiderCommissionMethod = 'percentage' | 'fixed';
+
+export interface RiderCommissionSetting {
+  settingId: string; // 'default' or riderDocId
+  scope: 'default' | 'rider';
+  riderDocId: string; // '' for default, riderDocId for individual override
+  riderId: string;
+  riderName: string;
+  useDefault: boolean; // false for default doc or active individual override; true to inherit default
+  commissionMethod: RiderCommissionMethod;
+  riderCommissionPercent: number; // 0..100
+  platformCommissionPercent: number; // 0..100
+  fixedRiderCommission: number; // >= 0 PHP per delivery
+  updatedByUid: string;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface RiderCommissionCalculationResult {
+  deliveryFee: number;
+  commissionMethod: RiderCommissionMethod;
+  rateSource: 'default' | 'rider_override';
+  riderCommissionPercent: number;
+  platformCommissionPercent: number;
+  fixedRiderCommission: number;
+  riderEarnings: number;
+  platformCommission: number;
+  netDeliveryFeeAfterCommission: number;
+  calculationDetails: string;
+  calculatedBy: 'backend' | 'verified_rules';
+}
+
+export interface RiderDeliveryFeeTransaction {
+  transactionId: string; // equals orderId (1-to-1 idempotency)
+  orderId: string;
+  orderNumber: string;
+  riderDocId: string;
+  riderId: string;
+  riderAuthUid: string;
+  riderName: string;
+  customerName: string;
+  barangay: string;
+  storeName: string;
+  deliveryFee: number;
+  totalOrderAmount: number;
+  totalAmountCollected: number;
+  commissionMethod: RiderCommissionMethod;
+  rateSource: 'default' | 'rider_override';
+  riderCommissionPercent: number;
+  platformCommissionPercent: number;
+  fixedRiderCommission: number;
+  riderEarnings: number;
+  platformCommission: number;
+  netDeliveryFeeAfterCommission: number;
+  calculationDetails: string;
+  collectionStatus: 'collected';
+  orderStatus: 'delivered';
+  deliveredAtMs: number;
+  collectedAtMs: number;
+  collectedAt: TimestampLike;
+  calculatedBy: 'backend' | 'verified_rules';
   createdAt: TimestampLike;
   updatedAt: TimestampLike;
 }
@@ -320,6 +426,9 @@ export interface Order {
   orderId?: string;
   orderNumber: string;
   idempotencyKey: string;
+  storeId?: string;
+  storeName?: string;
+  storeOwnerUid?: string;
   customerId: string;
   customerName?: string;
   customerPhone?: string;
@@ -347,6 +456,7 @@ export interface Order {
   riderName: string;
   riderPhone: string;
   riderAcknowledged: boolean;
+  riderDeliveryStage?: RiderDeliveryStage | '';
   statusHistory: StatusHistoryEntry[];
   cancelReason: string;
   codCollectedAtMs: number;
@@ -365,13 +475,19 @@ export interface Order {
   confirmedAt?: TimestampLike;
   preparingAt?: TimestampLike;
   readyForDeliveryAt?: TimestampLike;
+  arrivedAtStoreAt?: TimestampLike;
   pickedUpAt?: TimestampLike;
+  onTheWayAt?: TimestampLike;
+  arrivedAtCustomerAt?: TimestampLike;
   deliveredAt?: TimestampLike;
   cancelledAt?: TimestampLike;
 }
 
 export interface CartItem {
   cartItemId: string;
+  storeId?: string;
+  storeName?: string;
+  storeOwnerUid?: string;
   menuItem: MenuItem;
   quantity: number;
   selectedOptions: SelectedCustomizationOptionSnapshot[];
@@ -597,4 +713,710 @@ export interface OrderReceipt {
   updatedAt: TimestampLike;
 }
 
+// === Multi-Vendor Marketplace System (General Emilio Aguinaldo / Bailen, Cavite) ===
+
+export type StoreApprovalStatus =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'SUSPENDED'
+  | 'INACTIVE';
+
+export type StoreApplicationStatus =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'DOCS_REQUESTED';
+
+export const STORE_CATEGORIES: string[] = [
+  'Arabic & Biryani',
+  'Filipino Cuisine',
+  'Fast Food & Burgers',
+  'Milk Tea & Cafe',
+  'Bakery & Pastries',
+  'BBQ & Grill',
+  'Snacks & Street Food',
+  'Seafood & Silog',
+  'Desserts & Halo-Halo',
+  'Home-Cooked Meals',
+];
+
+export interface MarketplaceStore {
+  storeId: string;
+  ownerUid: string;
+  ownerName: string;
+  ownerEmail: string;
+  ownerPhone: string;
+  name: string;
+  description: string;
+  category: string;
+  specialties: string;
+  province: string;
+  city: string;
+  barangay: string;
+  streetAddress: string;
+  completeAddress: string;
+  latitude: number | null;
+  longitude: number | null;
+  mapAddress: string;
+  logoUrl: string;
+  coverPhotoUrl: string;
+  businessPermitUrl: string;
+  operatingHours: string;
+  pickupInstructions?: string;
+  approvalStatus: StoreApprovalStatus;
+  isActive: boolean;
+  isOpen: boolean;
+  temporaryClosure: boolean;
+  temporaryClosureReason: string;
+  isFeatured: boolean;
+  featuredActive: boolean;
+  featuredPriority: number;
+  ratingAverage: number;
+  ratingCount: number;
+  rejectionReason: string;
+  additionalDocsNote: string;
+  approvedAt?: TimestampLike;
+  approvedByAdminUid?: string;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface StoreApplication {
+  applicationId: string;
+  storeId: string;
+  ownerUid: string;
+  ownerName: string;
+  mobileNumber: string;
+  email: string;
+  storeName: string;
+  storeDescription: string;
+  storeCategory: string;
+  barangay: string;
+  streetAddress: string;
+  completeAddress: string;
+  latitude: number | null;
+  longitude: number | null;
+  mapAddress: string;
+  logoUrl: string;
+  coverPhotoUrl: string;
+  businessPermitUrl: string;
+  operatingHours: string;
+  specialties: string;
+  status: StoreApplicationStatus;
+  rejectionReason: string;
+  adminNotes: string;
+  additionalDocsRequest: string;
+  additionalDocsResponseNote: string;
+  reviewedByAdminUid: string;
+  reviewedAt?: TimestampLike;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface VendorProduct extends MenuItem {
+  storeId: string;
+  storeName: string;
+  ownerUid: string;
+  orderCount?: number;
+}
+
+export interface VendorCategory {
+  id: string;
+  storeId: string;
+  ownerUid: string;
+  name: string;
+  sortOrder: number;
+  isActive: boolean;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface StoreReview {
+  reviewId: string;
+  storeId: string;
+  customerId: string;
+  customerName: string;
+  orderId: string;
+  rating: number;
+  comment: string;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export type SellerNotificationType =
+  | 'new_order'
+  | 'order_cancelled'
+  | 'order_status'
+  | 'customer_message'
+  | 'seller_message'
+  | 'store_status'
+  | 'admin_announcement'
+  | 'wallet_earnings'
+  | 'withdrawal_submitted'
+  | 'withdrawal_approved'
+  | 'withdrawal_rejected'
+  | 'withdrawal_paid'
+  | 'wallet_suspended'
+  | 'featured_activated'
+  | 'featured_expiring_24h'
+  | 'featured_expiring_1h'
+  | 'featured_expired'
+  | 'featured_renewed'
+  | 'cashin_submitted'
+  | 'cashin_approved'
+  | 'cashin_rejected'
+  | 'wallet_transfer_completed'
+  | 'insufficient_topup';
+
+export interface SellerNotification {
+  notificationId: string;
+  recipientUid: string;
+  storeId: string;
+  storeName: string;
+  type: SellerNotificationType;
+  title: string;
+  message: string;
+  relatedOrderId: string;
+  orderNumber: string;
+  conversationId?: string;
+  senderUid?: string;
+  senderName?: string;
+  senderRole?: 'customer' | 'seller' | 'admin' | 'rider' | '';
+  actionTarget?:
+    | 'seller'
+    | 'seller_messages'
+    | 'customer_messages'
+    | 'orders'
+    | 'wallet'
+    | 'featured_menu'
+    | '';
+  isRead: boolean;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface StoreCustomerMessage {
+  messageId: string;
+  storeId: string;
+  storeName: string;
+  storeOwnerUid: string;
+  customerId: string;
+  customerName: string;
+  senderRole: 'customer' | 'seller';
+  messageText: string;
+  relatedOrderId: string;
+  isRead: boolean;
+  createdAt: TimestampLike;
+}
+
+// === Customer-to-Seller Real-Time Messaging System ===
+
+export type StoreMessageTopic = 'general' | 'availability' | 'ingredients' | 'order' | 'menu';
+export type MessageDeliveryStatus = 'sent' | 'delivered' | 'read';
+
+export interface StoreConversation {
+  conversationId: string;
+  storeId: string;
+  storeName: string;
+  storeLogoUrl: string;
+  storeOwnerUid: string;
+  customerId: string;
+  customerName: string;
+  customerPhotoUrl: string;
+  lastMessage: string;
+  lastMessageSenderUid: string;
+  lastMessageSenderRole: 'customer' | 'seller';
+  lastMessageAt: TimestampLike;
+  unreadCustomerCount: number;
+  unreadSellerCount: number;
+  relatedOrderId: string;
+  status: 'open' | 'archived';
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface StoreMessage {
+  messageId: string;
+  conversationId: string;
+  storeId: string;
+  storeOwnerUid: string;
+  customerId: string;
+  senderUid: string;
+  recipientUid: string;
+  senderRole: 'customer' | 'seller';
+  senderName: string;
+  content: string;
+  topic: StoreMessageTopic;
+  relatedOrderId: string;
+  deliveryStatus: MessageDeliveryStatus;
+  isRead: boolean;
+  deliveredAtMs: number;
+  readAtMs: number;
+  createdAt: TimestampLike;
+}
+
+export interface MessageParticipant {
+  participantId: string;
+  conversationId: string;
+  storeId: string;
+  storeOwnerUid: string;
+  customerId: string;
+  userUid: string;
+  role: 'customer' | 'seller';
+  displayName: string;
+  avatarUrl: string;
+  unreadCount: number;
+  lastReadAtMs: number;
+  joinedAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+// === Seller Wallet & Withdrawal Management System ===
+
+export type SellerWalletStatus = 'active' | 'suspended' | 'inactive';
+
+export type KycVerificationStatus = 'not_submitted' | 'pending' | 'verified' | 'rejected';
+
+export type WithdrawalMethod = 'gcash' | 'bank_transfer';
+
+export type WithdrawalStatus = 'pending' | 'processing' | 'paid' | 'rejected';
+
+export type WalletTransactionType =
+  | 'order_earnings'
+  | 'commission_deduction'
+  | 'commission_refund'
+  | 'withdrawal_reservation'
+  | 'withdrawal_refund'
+  | 'withdrawal_payment'
+  | 'admin_adjustment'
+  | 'featured_menu_fee'
+  | 'cash_in_credit'
+  | 'earning_to_topup_out'
+  | 'earning_to_topup_in'
+  | 'topup_adjustment';
+
+export type WalletTransactionStatus = 'completed' | 'reserved' | 'refunded' | 'reversed';
+
+export type WalletAuthorizedSource =
+  | 'rider_cod_collection'
+  | 'rider_remittance_reconciliation'
+  | 'admin_withdrawal_approval'
+  | 'admin_withdrawal_payment'
+  | 'admin_withdrawal_rejection'
+  | 'admin_manual_adjustment'
+  | 'admin_commission_reversal'
+  | 'featured_menu_payment'
+  | 'admin_cashin_approval'
+  | 'seller_earning_transfer'
+  | 'cloud_function';
+
+export interface WalletSettings {
+  settingId: 'default';
+  commissionRatePercent: number;
+  minWithdrawalAmount: number;
+  maxWithdrawalAmount: number;
+  requireKycForWithdrawal: boolean;
+  updatedByAdminUid: string;
+  updatedAt: TimestampLike;
+}
+
+export interface SellerCommissionConfig {
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  sellerName: string;
+  commissionEnabled: boolean;
+  useDefaultRate: boolean;
+  customCommissionRatePercent: number;
+  notes: string;
+  updatedByAdminUid: string;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export type CommissionEntryType = 'deduction' | 'reversal';
+export type CommissionTransactionStatus = 'paid' | 'pending' | 'reversed';
+
+export interface CommissionTransaction {
+  commissionId: string;
+  orderId: string;
+  orderNumber: string;
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  sellerName: string;
+  entryType: CommissionEntryType;
+  grossFoodSubtotal: number;
+  deliveryFeeExcluded: number;
+  commissionRatePercent: number;
+  commissionAmount: number;
+  sellerNetEarnings: number;
+  status: CommissionTransactionStatus;
+  walletTransactionId: string;
+  authorizedSource: WalletAuthorizedSource;
+  authorizedByUid: string;
+  reason: string;
+  createdAt: TimestampLike;
+  createdAtMs: number;
+}
+
+export interface SellerWallet {
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  sellerName: string;
+  sellerEmail: string;
+  /** Earning Balance — withdrawable via payout requests or transferable to Top-Up Balance */
+  availableBalance: number;
+  /** Top-Up Balance — non-withdrawable, strictly for Featured Menu promotions & authorized in-app promos */
+  topUpBalance: number;
+  /** Reserved Payout Balance — held for pending/processing withdrawal requests */
+  pendingBalance: number;
+  totalEarnings: number;
+  totalWithdrawals: number;
+  totalCommissionPaid: number;
+  totalTopUps: number;
+  totalPromoSpent: number;
+  walletStatus: SellerWalletStatus;
+  suspensionReason: string;
+  lastTransactionId: string;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface SellerPayoutAccount {
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  defaultMethod: WithdrawalMethod;
+  gcashNumber: string;
+  gcashAccountName: string;
+  bankName: string;
+  bankAccountNumber: string;
+  bankAccountName: string;
+  kycStatus: KycVerificationStatus;
+  kycDocumentType: string;
+  kycDocumentUrl: string;
+  kycRejectionReason: string;
+  kycSubmittedAt?: TimestampLike;
+  kycReviewedAt?: TimestampLike;
+  kycReviewedByAdminUid: string;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface WalletTransaction {
+  transactionId: string;
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  orderId: string;
+  orderNumber: string;
+  withdrawalRequestId: string;
+  type: WalletTransactionType;
+  amount: number;
+  grossAmount: number;
+  commissionDeduction: number;
+  previousBalance: number;
+  newBalance: number;
+  status: WalletTransactionStatus;
+  authorizedSource: WalletAuthorizedSource;
+  authorizedByUid: string;
+  description: string;
+  payoutReference: string;
+  walletBucket?: 'earning' | 'topup';
+  sourceWallet?: string;
+  destinationWallet?: string;
+  cashInRequestId?: string;
+  idempotencyKey?: string;
+  createdAt: TimestampLike;
+  createdAtMs: number;
+}
+
+export interface WithdrawalRequest {
+  requestId: string;
+  sellerUid: string;
+  sellerName: string;
+  sellerEmail: string;
+  storeId: string;
+  storeName: string;
+  requestedAmount: number;
+  withdrawalMethod: WithdrawalMethod;
+  accountNumber: string;
+  accountHolderName: string;
+  bankName: string;
+  kycStatusSnapshot: KycVerificationStatus;
+  status: WithdrawalStatus;
+  payoutReference: string;
+  rejectionReason: string;
+  adminNote: string;
+  processedByAdminUid: string;
+  paidByAdminUid: string;
+  approvedAt?: TimestampLike;
+  paidAt?: TimestampLike;
+  rejectedAt?: TimestampLike;
+  requestedAtMs: number;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface WalletAuditLog {
+  logId: string;
+  action:
+    | 'wallet_created'
+    | 'wallet_suspended'
+    | 'wallet_reactivated'
+    | 'remittance_settled'
+    | 'withdrawal_approved'
+    | 'withdrawal_paid'
+    | 'withdrawal_rejected'
+    | 'manual_adjustment'
+    | 'kyc_verified'
+    | 'kyc_rejected'
+    | 'settings_updated'
+    | 'commission_settings_updated'
+    | 'commission_reversed'
+    | 'featured_menu_settings_updated'
+    | 'featured_dish_moderated'
+    | 'cashin_approved'
+    | 'cashin_rejected'
+    | 'gcash_settings_updated'
+    | 'reconciliation_run'
+    | 'security_alert';
+  adminUid: string;
+  sellerUid: string;
+  storeId: string;
+  relatedId: string;
+  amount: number;
+  previousBalance: number;
+  newBalance: number;
+  reason: string;
+  createdAt: TimestampLike;
+  createdAtMs: number;
+}
+
+// === Featured Menu Subscription, Duration Plans & Auto-Notification System ===
+
+export type FeaturedDishSlotType = 'free' | 'paid';
+export type FeaturedDishStatus = 'approved' | 'suspended' | 'removed';
+export type FeaturedPlanKey = '1d' | '3d' | '7d' | '14d' | '15d' | '30d';
+export type FeaturedSubscriptionStatus = 'active' | 'expired' | 'renewed' | 'cancelled';
+export type FeaturedDishSubscriptionState = 'free' | 'active' | 'expired' | 'renewed';
+
+export interface FeaturedDurationPlan {
+  planKey: FeaturedPlanKey;
+  durationDays: 1 | 3 | 7 | 14 | 15 | 30;
+  label: string;
+  price: number;
+  enabled: boolean;
+}
+
+export type FeaturedDurationPlansMap = Record<FeaturedPlanKey, FeaturedDurationPlan>;
+
+export interface FeaturedMenuSettings {
+  settingId: 'default';
+  freeSlotsPerSeller: number;
+  paidSlotPrice: number;
+  paidSlotsEnabled: boolean;
+  maxFeaturedPerSeller: number;
+  maxPaidFeaturedPerSeller: number;
+  plans: FeaturedDurationPlansMap;
+  updatedByAdminUid: string;
+  updatedAt: TimestampLike;
+}
+
+export interface FeaturedDishListing {
+  featuredId: string;
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  productId: string;
+  dishName: string;
+  category: string;
+  description: string;
+  price: number;
+  servingSize: string;
+  imageUrl: string;
+  isAvailable: boolean;
+  slotType: FeaturedDishSlotType;
+  status: FeaturedDishStatus;
+  feePaid: number;
+  paymentId: string;
+  moderationReason: string;
+  moderatedByAdminUid: string;
+  // Independent per-dish subscription tracking (empty/zero for permanent free slot)
+  activeSubscriptionId?: string;
+  planKey?: FeaturedPlanKey | '';
+  durationDays?: number;
+  planLabel?: string;
+  purchasedAt?: TimestampLike | null;
+  purchasedAtMs?: number;
+  activatedAtMs?: number;
+  expiresAt?: TimestampLike | null;
+  expiresAtMs?: number;
+  subscriptionStatus?: FeaturedDishSubscriptionState;
+  isRenewed?: boolean;
+  renewalCount?: number;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+  createdAtMs: number;
+}
+
+export interface FeaturedDishSubscription {
+  subscriptionId: string;
+  featuredId: string;
+  sellerUid: string;
+  sellerName: string;
+  storeId: string;
+  storeName: string;
+  productId: string;
+  dishName: string;
+  planKey: FeaturedPlanKey;
+  durationDays: 1 | 3 | 7 | 14 | 15 | 30;
+  planLabel: string;
+  amountPaid: number;
+  paymentId: string;
+  walletTransactionId: string;
+  idempotencyKey: string;
+  isRenewal: boolean;
+  previousSubscriptionId: string;
+  purchasedAt: TimestampLike;
+  activatedAt: TimestampLike;
+  expiresAt: TimestampLike;
+  purchasedAtMs: number;
+  activatedAtMs: number;
+  expiresAtMs: number;
+  status: FeaturedSubscriptionStatus;
+  notified24hSent: boolean;
+  notified1hSent: boolean;
+  notifiedExpiredSent: boolean;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface FeaturedMenuPayment {
+  paymentId: string;
+  featuredId: string;
+  subscriptionId?: string;
+  sellerUid: string;
+  sellerName: string;
+  storeId: string;
+  storeName: string;
+  productId: string;
+  dishName: string;
+  planKey?: FeaturedPlanKey | '';
+  durationDays?: number;
+  planLabel?: string;
+  paymentType?: 'initial' | 'renewal';
+  isRenewal?: boolean;
+  extendedExisting?: boolean;
+  expiresAtMs?: number;
+  idempotencyKey?: string;
+  amount: number;
+  previousBalance: number;
+  newBalance: number;
+  walletTransactionId: string;
+  status: 'completed';
+  authorizedSource: 'featured_menu_payment' | 'cloud_function';
+  createdAt: TimestampLike;
+  createdAtMs: number;
+}
+
+// === Seller Wallet Manual Cash-In / Top-Up & Security Audit System ===
+
+export type CashInRequestStatus = 'pending_verification' | 'approved' | 'rejected';
+
+export interface GcashPaymentSettings {
+  settingId: 'default';
+  gcashAccountName: string;
+  gcashNumber: string;
+  gcashQrImageUrl: string;
+  paymentInstructions: string;
+  minCashInAmount: number;
+  maxCashInAmount: number;
+  enabled: boolean;
+  updatedByAdminUid: string;
+  updatedAt: TimestampLike;
+}
+
+export interface CashInRequest {
+  requestId: string;
+  referenceNumber: string;
+  sellerUid: string;
+  sellerName: string;
+  sellerEmail: string;
+  storeId: string;
+  storeName: string;
+  requestedAmount: number;
+  gcashReferenceNumber: string;
+  paymentDate: string;
+  proofImageUrl: string;
+  gcashRecipientNameSnapshot: string;
+  gcashRecipientNumberSnapshot: string;
+  status: CashInRequestStatus;
+  rejectionReason: string;
+  adminNote: string;
+  verifiedByAdminUid: string;
+  walletTransactionId: string;
+  verifiedAt?: TimestampLike | null;
+  verifiedAtMs?: number;
+  submittedAtMs: number;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface WalletReconciliationDiscrepancy {
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  sellerName: string;
+  walletBucket: 'earning' | 'topup';
+  recordedBalance: number;
+  ledgerExpectedBalance: number;
+  difference: number;
+  issueType:
+    | 'balance_mismatch'
+    | 'duplicate_credit'
+    | 'missing_transaction'
+    | 'negative_balance';
+  details: string;
+}
+
+export interface WalletReconciliationReport {
+  reportId: string;
+  triggeredByUid: string;
+  triggerSource: 'admin_manual' | 'scheduled_function';
+  walletsChecked: number;
+  transactionsChecked: number;
+  discrepancyCount: number;
+  status: 'healthy' | 'discrepancies_found';
+  summary: string;
+  discrepancies: WalletReconciliationDiscrepancy[];
+  createdAt: TimestampLike;
+  createdAtMs: number;
+}
+
+export interface WalletSecurityLog {
+  logId: string;
+  eventType:
+    | 'unauthorized_attempt'
+    | 'suspicious_transfer'
+    | 'duplicate_cashin_blocked'
+    | 'cashin_submitted'
+    | 'cashin_approved'
+    | 'cashin_rejected'
+    | 'earning_to_topup_transfer'
+    | 'featured_promo_debit'
+    | 'reconciliation_alert';
+  severity: 'info' | 'warning' | 'critical';
+  actorUid: string;
+  sellerUid: string;
+  storeId: string;
+  relatedId: string;
+  amount: number;
+  message: string;
+  createdAt: TimestampLike;
+  createdAtMs: number;
+}
 

@@ -26,13 +26,14 @@ import {
   ShoppingBag,
   SlidersHorizontal,
   Sparkles,
+  Store,
   Trash2,
   Truck,
   User as UserIcon,
   UserPlus,
   X,
 } from 'lucide-react';
-import { collection, doc, limit, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, getDoc, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
 import {
   BRAND_LOGO_URL,
@@ -47,6 +48,7 @@ import {
   TRACKING_STEPS,
 } from '../lib/catalog';
 import { apiRequest, isNativeBundledApp, isTransientNetworkError } from '../lib/api';
+import { normalizeFirestoreMenuItem } from '../lib/catalogSync';
 import {
   db,
   formatPhoneDisplay,
@@ -81,6 +83,7 @@ import {
   subscribeToCustomerOrders,
   syncNewCustomerOrderToFirestore,
 } from '../lib/ordersSync';
+import { resolveUnifiedOrderStage } from '../lib/riderWorkflow';
 import {
   BAILEN_BARANGAY_ITEMS,
   BAILEN_MUNICIPALITY,
@@ -111,8 +114,12 @@ import {
   type CustomerNotificationSettings,
   type DeliveryAddressFields,
   type DeliveryArea,
+  type FeaturedDishListing,
   FIELD_LIMITS,
+  FLAGSHIP_STORE_ID,
+  FLAGSHIP_STORE_NAME,
   MENU_CATEGORIES,
+  type MarketplaceStore,
   type MenuCategory,
   type MenuCategoryItem,
   type MenuItem,
@@ -122,7 +129,25 @@ import {
   type Promotion,
   type SavedDeliveryAddress,
   type StoreAnnouncement,
+  type StoreConversation,
+  type VendorProduct,
 } from '../types';
+import {
+  createSellerNotification,
+  normalizeFirestoreStore,
+  normalizeFirestoreVendorProduct,
+  subscribeToAllMarketplaceProducts,
+  subscribeToApprovedStores,
+} from '../lib/marketplace';
+import { isListingCurrentlyExpired, subscribeToAllFeaturedDishes } from '../lib/featuredMenu';
+import {
+  buildStoreConversationId,
+  computeTotalCustomerUnreadCount,
+  formatUnreadBadgeCount,
+  subscribeToCustomerConversations,
+  subscribeToCustomerStoreReplyNotifications,
+} from '../lib/storeMessaging';
+import { navigateToPath } from '../lib/router';
 import {
   deleteSavedAddressFromFirestore,
   formatCoordinates,
@@ -139,11 +164,14 @@ import {
   OrderLineItemRow,
 } from './OrderItemCustomizationSummary';
 import { ProductCustomizationModal } from './ProductCustomizationModal';
-import { CustomerMessagesView } from './CustomerMessagesView';
+import { CustomerMessagesView, type CustomerMessageTarget } from './CustomerMessagesView';
 import { CustomerNotificationsView } from './CustomerNotificationsView';
 import { CustomerAuthModal, type CustomerAuthMode } from './CustomerAuthModal';
 import { CustomerWelcomeModal } from './CustomerWelcomeModal';
 import { PWAInstallButton } from './PWAInstallButton';
+import { MarketplaceHome } from './MarketplaceHome';
+import { StorefrontPage } from './StorefrontPage';
+import { StoreRegistrationModal } from './StoreRegistrationModal';
 
 export type CustomerTab = 'menu' | 'cart' | 'orders' | 'messages' | 'notifications' | 'account';
 
@@ -205,6 +233,8 @@ export function CustomerPortal({
     profile,
     isAdmin,
     isRider,
+    isApprovedSeller,
+    sellerApplications,
     hasPasswordProvider,
     isLegacyPhoneOnlyUser,
     signInWithGoogle,
@@ -219,12 +249,179 @@ export function CustomerPortal({
   const [selectedCategory, setSelectedCategory] = useState<'All' | MenuCategory>('All');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Reset selectedCategory to All if Admin deletes the currently viewed category
+  // Multi-Vendor Bailen Marketplace state
+  const [approvedStores, setApprovedStores] = useState<MarketplaceStore[]>([]);
+  const [vendorProducts, setVendorProducts] = useState<VendorProduct[]>([]);
+  const [featuredDishes, setFeaturedDishes] = useState<FeaturedDishListing[]>([]);
+  const [featuredLoading, setFeaturedLoading] = useState(true);
+  const [featuredNowMs, setFeaturedNowMs] = useState<number>(() => Date.now());
+  type FeaturedCatalogEntry = {
+    key: string;
+    source: 'admin' | 'seller';
+    listing: FeaturedDishListing | null;
+    product: MenuItem | VendorProduct;
+    store: MarketplaceStore | null;
+    enrichedItem: MenuItem;
+    displayStoreName: string;
+    isStoreOpen: boolean;
+  };
+  const [selectedFeaturedDish, setSelectedFeaturedDish] = useState<FeaturedCatalogEntry | null>(
+    null
+  );
+  const [activeStorefrontId, setActiveStorefrontId] = useState<string | null>(null);
+  const [storeConversations, setStoreConversations] = useState<StoreConversation[]>([]);
+  const [activeStoreChatTarget, setActiveStoreChatTarget] = useState<CustomerMessageTarget | null>(
+    null
+  );
+  const storeReplyNotifsInitializedRef = useRef(false);
+  const [storeRegModalOpen, setStoreRegModalOpen] = useState(false);
+  const [storeRegInitialView, setStoreRegInitialView] = useState<'form' | 'tracking'>('form');
+  const [pendingStoreSwitch, setPendingStoreSwitch] = useState<{
+    nextStoreName: string;
+    currentStoreName: string;
+    onConfirm: () => void;
+  } | null>(null);
+
   useEffect(() => {
-    if (selectedCategory !== 'All' && !liveCategoryNames.includes(selectedCategory)) {
+    const unsubStores = subscribeToApprovedStores(setApprovedStores);
+    const unsubProds = subscribeToAllMarketplaceProducts(setVendorProducts);
+    const unsubFeatured = subscribeToAllFeaturedDishes(
+      (items) => {
+        setFeaturedDishes(items);
+        setFeaturedLoading(false);
+      },
+      () => {
+        setFeaturedLoading(false);
+      }
+    );
+    const readyFallback = setTimeout(() => setFeaturedLoading(false), 1800);
+    const expiryClock = setInterval(() => setFeaturedNowMs(Date.now()), 30000);
+    return () => {
+      clearTimeout(readyFallback);
+      clearInterval(expiryClock);
+      unsubStores();
+      unsubProds();
+      unsubFeatured();
+    };
+  }, []);
+
+  const activeStorefront = useMemo(
+    () => approvedStores.find((s) => s.storeId === activeStorefrontId) || null,
+    [approvedStores, activeStorefrontId]
+  );
+
+  // Official BUHKARI HOUSE admin dishes: strictly published & available only
+  const publishedAvailableAdminDishes = useMemo(() => {
+    return menuItems
+      .filter((item) => item.isPublished !== false && item.isAvailable === true)
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name))
+      .map(
+        (item): MenuItem => ({
+          ...item,
+          createdBy: 'admin',
+          storeId: FLAGSHIP_STORE_ID,
+          storeName: FLAGSHIP_STORE_NAME,
+          ownerUid: '',
+        })
+      );
+  }, [menuItems]);
+
+  // Live combined Featured Menu: Official Admin Featured Dishes (ordered by featuredSortOrder)
+  // + Approved Partner Store Featured Dishes (preserving existing free/paid slot & expiry rules)
+  const liveFeaturedCatalog = useMemo(() => {
+    const entries: FeaturedCatalogEntry[] = [];
+
+    // 1. Official Admin Featured Dishes (published, available, featured, and visible)
+    const adminFeatured = publishedAvailableAdminDishes
+      .filter((item) => item.isFeatured === true && item.featuredVisible !== false)
+      .sort(
+        (a, b) =>
+          (a.featuredSortOrder ?? a.sortOrder ?? 10) -
+            (b.featuredSortOrder ?? b.sortOrder ?? 10) || a.name.localeCompare(b.name)
+      );
+
+    for (const item of adminFeatured) {
+      entries.push({
+        key: `admin_featured_${item.id}`,
+        source: 'admin',
+        listing: null,
+        product: item,
+        store: null,
+        enrichedItem: item,
+        displayStoreName: FLAGSHIP_STORE_NAME,
+        isStoreOpen: true,
+      });
+    }
+
+    // 2. Approved Partner Store Featured Dishes (seller slots untouched)
+    const storeMap = new Map<string, MarketplaceStore>();
+    for (const s of approvedStores) {
+      if (s.approvalStatus === 'APPROVED' && s.isActive) {
+        storeMap.set(s.storeId, s);
+      }
+    }
+    const productMap = new Map<string, VendorProduct>();
+    for (const p of vendorProducts) {
+      productMap.set(p.id, p);
+    }
+
+    for (const listing of featuredDishes) {
+      if (listing.status !== 'approved') continue;
+      if (isListingCurrentlyExpired(listing, featuredNowMs)) continue;
+      const store = storeMap.get(listing.storeId);
+      if (!store) continue;
+      const product = productMap.get(listing.productId);
+      if (!product) continue;
+
+      const enrichedItem: MenuItem = {
+        ...product,
+        storeId: store.storeId,
+        storeName: store.name,
+        ownerUid: store.ownerUid,
+      };
+      entries.push({
+        key: listing.featuredId,
+        source: 'seller',
+        listing,
+        product,
+        store,
+        enrichedItem,
+        displayStoreName: store.name,
+        isStoreOpen: store.isOpen && !store.temporaryClosure,
+      });
+    }
+
+    return entries;
+  }, [publishedAvailableAdminDishes, featuredDishes, approvedStores, vendorProducts, featuredNowMs]);
+
+  const featuredCategoryNames = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of liveFeaturedCatalog) {
+      const cat = (entry.product.category || '').trim();
+      if (cat) set.add(cat);
+    }
+    for (const item of publishedAvailableAdminDishes) {
+      const cat = (item.category || '').trim();
+      if (cat) set.add(cat);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [liveFeaturedCatalog, publishedAvailableAdminDishes]);
+
+  const openStoreRegistrationModal = (initialView: 'form' | 'tracking' = 'form') => {
+    setStoreRegInitialView(initialView);
+    setStoreRegModalOpen(true);
+  };
+
+  // Reset selectedCategory to All if no featured dishes match the currently selected category
+  useEffect(() => {
+    if (
+      selectedCategory !== 'All' &&
+      !featuredCategoryNames.includes(selectedCategory) &&
+      !liveCategoryNames.includes(selectedCategory)
+    ) {
       setSelectedCategory('All');
     }
-  }, [liveCategoryNames, selectedCategory]);
+  }, [featuredCategoryNames, liveCategoryNames, selectedCategory]);
 
   // Cart state persisted in session/local storage for Android continuity (with safe legacy migration)
   const [cart, setCart] = useState<CartItem[]>(() => {
@@ -263,6 +460,18 @@ export function CustomerPortal({
                 basePrice,
                 addOnTotal,
                 customizedUnitPrice,
+                storeId:
+                  typeof entry.storeId === 'string' && entry.storeId.trim()
+                    ? entry.storeId.trim()
+                    : menuItem.storeId || FLAGSHIP_STORE_ID,
+                storeName:
+                  typeof entry.storeName === 'string' && entry.storeName.trim()
+                    ? entry.storeName.trim()
+                    : menuItem.storeName || FLAGSHIP_STORE_NAME,
+                storeOwnerUid:
+                  typeof entry.storeOwnerUid === 'string' && entry.storeOwnerUid.trim()
+                    ? entry.storeOwnerUid.trim()
+                    : menuItem.ownerUid || '',
               } satisfies CartItem;
             });
         }
@@ -445,15 +654,77 @@ export function CustomerPortal({
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Keep cart synced with live menu prices, availability, and add-on configuration
+  // Keep cart synced with live flagship menu, vendor products, and store metadata
   useEffect(() => {
-    if (menuItems.length === 0) return;
+    if (menuItems.length === 0 && vendorProducts.length === 0 && approvedStores.length === 0) return;
     setCart((prev) => {
-      const map = new Map(menuItems.map((m) => [m.id, m]));
-      return prev
+      if (prev.length === 0) return prev;
+      const flagshipMap = new Map(menuItems.map((m) => [m.id, m]));
+      const vendorMap = new Map(vendorProducts.map((p) => [p.id, p]));
+      const storeMap = new Map(approvedStores.map((s) => [s.storeId, s]));
+
+      let changed = false;
+      const next = prev
         .map((entry) => {
-          const fresh = map.get(entry.menuItem.id);
-          if (!fresh || !fresh.isAvailable) return null;
+          const entryStoreId = entry.storeId || entry.menuItem.storeId || FLAGSHIP_STORE_ID;
+          const isVendor = entryStoreId !== FLAGSHIP_STORE_ID;
+          const matchedStore = isVendor ? storeMap.get(entryStoreId) || null : null;
+          const rawFresh = isVendor
+            ? vendorMap.get(entry.menuItem.id)
+            : flagshipMap.get(entry.menuItem.id);
+
+          if (!rawFresh) {
+            // If the relevant catalog hasn't loaded yet, keep the entry but still heal store metadata if available
+            const catalogLoaded = isVendor ? vendorProducts.length > 0 : menuItems.length > 0;
+            if (!catalogLoaded) {
+              const healedOwnerUid =
+                matchedStore?.ownerUid || entry.storeOwnerUid || entry.menuItem.ownerUid || '';
+              const healedStoreName =
+                matchedStore?.name || entry.storeName || entry.menuItem.storeName || FLAGSHIP_STORE_NAME;
+              if (healedOwnerUid !== entry.storeOwnerUid || healedStoreName !== entry.storeName) {
+                changed = true;
+                return {
+                  ...entry,
+                  storeId: entryStoreId,
+                  storeName: healedStoreName,
+                  storeOwnerUid: healedOwnerUid,
+                  menuItem: {
+                    ...entry.menuItem,
+                    storeId: entryStoreId,
+                    storeName: healedStoreName,
+                    ownerUid: healedOwnerUid,
+                  },
+                } satisfies CartItem;
+              }
+              return entry;
+            }
+            // Item was removed from its authoritative catalog
+            changed = true;
+            return null;
+          }
+
+          if (!rawFresh.isAvailable || (!isVendor && rawFresh.isPublished === false)) {
+            changed = true;
+            return null;
+          }
+
+          const resolvedStoreId = isVendor
+            ? rawFresh.storeId || entryStoreId
+            : FLAGSHIP_STORE_ID;
+          const resolvedStoreName = isVendor
+            ? matchedStore?.name || rawFresh.storeName || entry.storeName || FLAGSHIP_STORE_NAME
+            : FLAGSHIP_STORE_NAME;
+          const resolvedOwnerUid = isVendor
+            ? matchedStore?.ownerUid || rawFresh.ownerUid || entry.storeOwnerUid || ''
+            : '';
+
+          const fresh: MenuItem = {
+            ...rawFresh,
+            storeId: resolvedStoreId,
+            storeName: resolvedStoreName,
+            ownerUid: resolvedOwnerUid,
+          };
+
           const priced = validateAndPriceCustomizedItem({
             menuItem: fresh,
             quantity: entry.quantity,
@@ -467,33 +738,68 @@ export function CustomerPortal({
           if (priced.valid && priced.lineItem) {
             const nextSelected = priced.lineItem.selectedOptions || [];
             const nextNote = priced.lineItem.specialInstructions || '';
+            const nextSig = buildCartItemSignature(fresh.id, nextSelected, nextNote);
+            const nextBase = priced.lineItem.basePrice ?? fresh.price;
+            const nextAddOn = priced.lineItem.addOnTotal ?? 0;
+            const nextUnit = priced.lineItem.customizedUnitPrice ?? fresh.price;
+            if (
+              nextSig !== entry.cartItemId ||
+              nextBase !== entry.basePrice ||
+              nextAddOn !== entry.addOnTotal ||
+              nextUnit !== entry.customizedUnitPrice ||
+              resolvedStoreId !== entry.storeId ||
+              resolvedStoreName !== entry.storeName ||
+              resolvedOwnerUid !== entry.storeOwnerUid ||
+              fresh.name !== entry.menuItem.name ||
+              fresh.price !== entry.menuItem.price
+            ) {
+              changed = true;
+            }
             return {
-              cartItemId: buildCartItemSignature(fresh.id, nextSelected, nextNote),
+              cartItemId: nextSig,
               menuItem: fresh,
               quantity: entry.quantity,
               selectedOptions: nextSelected,
               specialInstructions: nextNote,
-              basePrice: priced.lineItem.basePrice ?? fresh.price,
-              addOnTotal: priced.lineItem.addOnTotal ?? 0,
-              customizedUnitPrice: priced.lineItem.customizedUnitPrice ?? fresh.price,
+              basePrice: nextBase,
+              addOnTotal: nextAddOn,
+              customizedUnitPrice: nextUnit,
+              storeId: resolvedStoreId,
+              storeName: resolvedStoreName,
+              storeOwnerUid: resolvedOwnerUid,
             } satisfies CartItem;
           }
-          // Keep entry visible so customer can tap "Edit Options" if admin changed required options
+          // Keep entry visible so customer can tap "Edit Options" if seller changed required options
           const fallbackBase = roundMoney(fresh.price);
           const fallbackAddOn = roundMoney(
             (entry.selectedOptions || []).reduce((sum, opt) => sum + opt.totalPrice, 0)
           );
+          const fallbackUnit = roundMoney(fallbackBase + fallbackAddOn);
+          if (
+            fallbackBase !== entry.basePrice ||
+            fallbackUnit !== entry.customizedUnitPrice ||
+            resolvedStoreId !== entry.storeId ||
+            resolvedStoreName !== entry.storeName ||
+            resolvedOwnerUid !== entry.storeOwnerUid
+          ) {
+            changed = true;
+          }
           return {
             ...entry,
             menuItem: fresh,
             basePrice: fallbackBase,
             addOnTotal: fallbackAddOn,
-            customizedUnitPrice: roundMoney(fallbackBase + fallbackAddOn),
+            customizedUnitPrice: fallbackUnit,
+            storeId: resolvedStoreId,
+            storeName: resolvedStoreName,
+            storeOwnerUid: resolvedOwnerUid,
           };
         })
         .filter((x): x is CartItem => x !== null);
+
+      return changed || next.length !== prev.length ? next : prev;
     });
-  }, [menuItems]);
+  }, [menuItems, vendorProducts, approvedStores]);
 
   useEffect(() => {
     try {
@@ -800,21 +1106,24 @@ export function CustomerPortal({
     return () => unsub();
   }, [user?.uid, showToast]);
 
-  // Real-time Firestore subscriptions for signed-in Customer: Conversation, Notification Inbox, Announcements, and Settings
+  // Real-time Firestore subscriptions for signed-in Customer: Conversation, Store Conversations, Notification Inbox, Announcements, and Settings
   useEffect(() => {
     if (!user) {
       setConversation(null);
+      setStoreConversations([]);
       setNotifications([]);
       setAnnouncements([]);
       setNotifSettings(DEFAULT_NOTIFICATION_SETTINGS);
       notifInitializedRef.current = false;
       announcementsInitializedRef.current = false;
+      storeReplyNotifsInitializedRef.current = false;
       return;
     }
 
     setNotificationsLoading(true);
     notifInitializedRef.current = false;
     announcementsInitializedRef.current = false;
+    storeReplyNotifsInitializedRef.current = false;
 
     const unsubConv = onSnapshot(
       doc(db, 'CONVERSATIONS', user.uid),
@@ -828,6 +1137,43 @@ export function CustomerPortal({
           // Non-fatal
         }
       }
+    );
+
+    const unsubStoreConvs = subscribeToCustomerConversations(
+      user.uid,
+      (list) => setStoreConversations(list),
+      (err) => console.warn('Store conversations listener note:', err)
+    );
+
+    const unsubStoreReplies = subscribeToCustomerStoreReplyNotifications(
+      user.uid,
+      (list) => {
+        if (storeReplyNotifsInitializedRef.current) {
+          for (const incoming of list) {
+            if (!incoming.isRead && !markAlertSeen(`store_reply_${incoming.notificationId}`)) {
+              const prefs = notifSettingsRef.current;
+              if (prefs.messageNotifications !== false) {
+                showToast(incoming.title, incoming.message, 'success');
+                void showNativeDeviceNotification({
+                  title: incoming.title,
+                  body: incoming.message,
+                  notificationId: incoming.notificationId,
+                  actionTarget: 'messages',
+                  conversationId: incoming.conversationId || '',
+                  storeId: incoming.storeId || '',
+                  portal: 'customer',
+                });
+              }
+            }
+          }
+        } else {
+          for (const item of list) {
+            markAlertSeen(`store_reply_${item.notificationId}`);
+          }
+          storeReplyNotifsInitializedRef.current = true;
+        }
+      },
+      (err) => console.warn('Store reply notifications listener note:', err)
     );
 
     const unsubNotifs = onSnapshot(
@@ -974,11 +1320,22 @@ export function CustomerPortal({
         if (isCustomerRegistrationNotification(payload)) return;
         showToast(payload.title, payload.body, 'success');
       },
-      ({ tab, orderId, promotionId }) => {
+      ({ tab, orderId, promotionId, conversationId, storeId, portal }) => {
+        if (portal === 'seller') {
+          const qs = new URLSearchParams();
+          qs.set('tab', 'messages');
+          if (conversationId) qs.set('conversationId', conversationId);
+          navigateToPath(`/seller?${qs.toString()}`);
+          return;
+        }
         if (tab === 'orders') {
           setActiveTab('orders');
           if (orderId) setSelectedOrderId(orderId);
         } else if (tab === 'messages') {
+          if (conversationId || storeId) {
+            setActiveStorefrontId(null);
+            setActiveStoreChatTarget({ conversationId, storeId });
+          }
           setActiveTab('messages');
         } else if (tab === 'notifications') {
           setActiveTab('notifications');
@@ -1006,6 +1363,8 @@ export function CustomerPortal({
 
     return () => {
       unsubConv();
+      unsubStoreConvs();
+      unsubStoreReplies();
       unsubNotifs();
       unsubAnnouncements();
       unsubSettings();
@@ -1020,9 +1379,18 @@ export function CustomerPortal({
     const tab = params.get('tab');
     const orderId = params.get('orderId');
     const promotionId = params.get('promotionId') || params.get('promoId');
+    const conversationId = params.get('conversationId') || '';
+    const storeId = params.get('storeId') || '';
     if (tab === 'orders' || tab === 'messages' || tab === 'notifications' || tab === 'account') {
       setActiveTab(tab);
       if (tab === 'orders' && orderId) setSelectedOrderId(orderId);
+      if (tab === 'messages' && (conversationId || storeId)) {
+        setActiveStorefrontId(null);
+        setActiveStoreChatTarget({
+          conversationId: conversationId || undefined,
+          storeId: storeId || undefined,
+        });
+      }
       window.history.replaceState({}, '', window.location.pathname);
     } else if (tab === 'promotions' && promotionId) {
       const match = promotions.find((p) => p.promotionId === promotionId);
@@ -1132,7 +1500,20 @@ export function CustomerPortal({
           : [updated, ...prev]
       );
 
-      if (!isNativeBundledApp()) {
+      if (updated.storeOwnerUid && updated.storeId && updated.storeId !== FLAGSHIP_STORE_ID) {
+        void createSellerNotification({
+          recipientUid: updated.storeOwnerUid,
+          storeId: updated.storeId,
+          storeName: updated.storeName || 'Your Store',
+          type: 'order_cancelled',
+          title: `Order Cancelled: ${updated.orderNumber}`,
+          message: `${updated.customerName || 'Customer'} cancelled order ${updated.orderNumber}. Reason: ${reason}`,
+          relatedOrderId: updated.id,
+          orderNumber: updated.orderNumber,
+        });
+      }
+
+      if (!isNativeBundledApp() && (!updated.storeId || updated.storeId === FLAGSHIP_STORE_ID)) {
         void apiRequest<Order>(`/api/orders/${encodeURIComponent(target.id)}/cancel`, {
           method: 'POST',
           requireAuth: true,
@@ -1254,22 +1635,60 @@ export function CustomerPortal({
     return null;
   }, [matchedDeliveryArea, selectedBarangayArea]);
 
-  const filteredMenu = useMemo(() => {
-    return menuItems.filter((item) => {
-      // Hide deactivated / sold-out dishes immediately when Admin marks them unavailable
-      if (!item.isAvailable) return false;
+  const filteredFeaturedDishes = useMemo(() => {
+    return liveFeaturedCatalog.filter(({ product, displayStoreName }) => {
+      if (selectedCategory !== 'All' && product.category !== selectedCategory) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.trim().toLowerCase();
+        return (
+          product.name.toLowerCase().includes(q) ||
+          product.description.toLowerCase().includes(q) ||
+          product.category.toLowerCase().includes(q) ||
+          displayStoreName.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [liveFeaturedCatalog, selectedCategory, searchQuery]);
+
+  const filteredOfficialAdminDishes = useMemo(() => {
+    return publishedAvailableAdminDishes.filter((item) => {
       if (selectedCategory !== 'All' && item.category !== selectedCategory) return false;
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
         return (
           item.name.toLowerCase().includes(q) ||
           item.description.toLowerCase().includes(q) ||
-          item.category.toLowerCase().includes(q)
+          item.category.toLowerCase().includes(q) ||
+          FLAGSHIP_STORE_NAME.toLowerCase().includes(q) ||
+          'official'.includes(q)
         );
       }
       return true;
     });
-  }, [menuItems, selectedCategory, searchQuery]);
+  }, [publishedAvailableAdminDishes, selectedCategory, searchQuery]);
+
+  // Live availability lookup so items that become sold out or unpublished while in the cart cannot be ordered
+  const liveMenuById = useMemo(() => {
+    const map = new Map<string, MenuItem>();
+    for (const m of menuItems) map.set(m.id, m);
+    for (const p of vendorProducts) map.set(p.id, p);
+    return map;
+  }, [menuItems, vendorProducts]);
+
+  const isCartEntrySoldOut = useCallback(
+    (entry: CartItem) => {
+      const live = liveMenuById.get(entry.menuItem.id);
+      if (live) return !live.isAvailable || live.isPublished === false;
+      return !entry.menuItem.isAvailable || entry.menuItem.isPublished === false;
+    },
+    [liveMenuById]
+  );
+
+  const soldOutCartItems = useMemo(
+    () => cart.filter((entry) => isCartEntrySoldOut(entry)),
+    [cart, isCartEntrySoldOut]
+  );
 
   const cartCount = useMemo(() => cart.reduce((sum, item) => sum + item.quantity, 0), [cart]);
   const subtotal = useMemo(
@@ -1296,7 +1715,11 @@ export function CustomerPortal({
     [orders]
   );
 
-  const unreadMessagesCount = conversation?.unreadCustomerCount || 0;
+  const unreadMessagesCount = useMemo(
+    () => computeTotalCustomerUnreadCount(storeConversations, conversation),
+    [storeConversations, conversation]
+  );
+  const unreadMessagesBadgeLabel = formatUnreadBadgeCount(unreadMessagesCount);
   const visiblePromotions = useMemo(
     () => promotions.filter((p) => isPromotionVisibleToCustomer(p, user?.uid)),
     [promotions, user?.uid]
@@ -1537,22 +1960,53 @@ export function CustomerPortal({
     }
   };
 
+  const activeCartStoreId = cart[0]?.storeId || FLAGSHIP_STORE_ID;
+  const activeCartStoreName = cart[0]?.storeName || FLAGSHIP_STORE_NAME;
+  const activeCartStoreOwnerUid = cart[0]?.storeOwnerUid || '';
+
   // Product details & customization modal opener
   const openProductCustomization = (item: MenuItem, editingCartItem?: CartItem | null) => {
-    const liveItem = menuItems.find((m) => m.id === item.id) || item;
+    const resolvedStoreId =
+      editingCartItem?.storeId || item.storeId || FLAGSHIP_STORE_ID;
+    const isVendor = resolvedStoreId !== FLAGSHIP_STORE_ID;
+    const liveBase =
+      (isVendor
+        ? vendorProducts.find((p) => p.id === item.id)
+        : menuItems.find((m) => m.id === item.id)) || item;
+    const matchedStore = isVendor
+      ? approvedStores.find((s) => s.storeId === (liveBase.storeId || resolvedStoreId)) || null
+      : null;
+    const liveItem: MenuItem = {
+      ...liveBase,
+      storeId: liveBase.storeId || resolvedStoreId,
+      storeName:
+        matchedStore?.name ||
+        liveBase.storeName ||
+        editingCartItem?.storeName ||
+        item.storeName ||
+        FLAGSHIP_STORE_NAME,
+      ownerUid:
+        matchedStore?.ownerUid ||
+        liveBase.ownerUid ||
+        editingCartItem?.storeOwnerUid ||
+        item.ownerUid ||
+        '',
+    };
     pushAndroidHistoryState('product_customization');
     setCustomizingProduct({ menuItem: liveItem, editingCartItem: editingCartItem ?? null });
   };
 
-  // Cart manipulation handlers
-  const handleConfirmCustomization = ({
+  // Cart manipulation handlers (strict single-store bag enforcement)
+  const commitCustomizedCartItem = ({
     menuItem,
     pricedLineItem,
     editingCartItemId,
+    replaceCart = false,
   }: {
     menuItem: MenuItem;
     pricedLineItem: OrderLineItem;
     editingCartItemId?: string;
+    replaceCart?: boolean;
   }) => {
     const selectedOptions = pricedLineItem.selectedOptions || [];
     const specialInstructions = pricedLineItem.specialInstructions || '';
@@ -1566,12 +2020,16 @@ export function CustomerPortal({
       basePrice: pricedLineItem.basePrice ?? menuItem.price,
       addOnTotal: pricedLineItem.addOnTotal ?? 0,
       customizedUnitPrice: pricedLineItem.customizedUnitPrice ?? pricedLineItem.unitPrice,
+      storeId: menuItem.storeId || FLAGSHIP_STORE_ID,
+      storeName: menuItem.storeName || FLAGSHIP_STORE_NAME,
+      storeOwnerUid: menuItem.ownerUid || '',
     };
 
     let limitHit = false;
     setCart((prev) => {
-      if (editingCartItemId) {
-        const withoutEdited = prev.filter((c) => c.cartItemId !== editingCartItemId);
+      const baseCart = replaceCart ? [] : prev;
+      if (editingCartItemId && !replaceCart) {
+        const withoutEdited = baseCart.filter((c) => c.cartItemId !== editingCartItemId);
         const matchingOther = withoutEdited.find((c) => c.cartItemId === signature);
         if (matchingOther) {
           return withoutEdited.map((c) =>
@@ -1583,19 +2041,18 @@ export function CustomerPortal({
               : c
           );
         }
-        // Preserve original slot position in cart
-        const origIdx = prev.findIndex((c) => c.cartItemId === editingCartItemId);
+        const origIdx = baseCart.findIndex((c) => c.cartItemId === editingCartItemId);
         if (origIdx >= 0) {
-          const copy = [...prev];
+          const copy = [...baseCart];
           copy[origIdx] = nextItem;
           return copy;
         }
         return [...withoutEdited, nextItem];
       }
 
-      const existingSame = prev.find((c) => c.cartItemId === signature);
+      const existingSame = baseCart.find((c) => c.cartItemId === signature);
       if (existingSame) {
-        return prev.map((c) =>
+        return baseCart.map((c) =>
           c.cartItemId === signature
             ? {
                 ...nextItem,
@@ -1605,12 +2062,12 @@ export function CustomerPortal({
         );
       }
 
-      if (prev.length >= FIELD_LIMITS.maxDistinctCartItems) {
+      if (baseCart.length >= FIELD_LIMITS.maxDistinctCartItems) {
         limitHit = true;
-        return prev;
+        return baseCart;
       }
 
-      return [...prev, nextItem];
+      return [...baseCart, nextItem];
     });
 
     if (limitHit) {
@@ -1630,32 +2087,59 @@ export function CustomerPortal({
     );
   };
 
-  const addToCart = (item: MenuItem) => {
-    if (!item.isAvailable) return;
-    if (productHasActiveCustomizations(item)) {
-      openProductCustomization(item);
+  const handleConfirmCustomization = (payload: {
+    menuItem: MenuItem;
+    pricedLineItem: OrderLineItem;
+    editingCartItemId?: string;
+  }) => {
+    const liveItem = liveMenuById.get(payload.menuItem.id) || payload.menuItem;
+    if (!liveItem.isAvailable) {
+      setCustomizingProduct(null);
+      showToast('Sold Out', `${liveItem.name} is currently sold out and cannot be added to your bag.`, 'error');
       return;
     }
+    const incomingStoreId = payload.menuItem.storeId || FLAGSHIP_STORE_ID;
+    const incomingStoreName = payload.menuItem.storeName || FLAGSHIP_STORE_NAME;
+    if (cart.length > 0 && activeCartStoreId !== incomingStoreId && !payload.editingCartItemId) {
+      setPendingStoreSwitch({
+        currentStoreName: activeCartStoreName,
+        nextStoreName: incomingStoreName,
+        onConfirm: () => {
+          commitCustomizedCartItem({ ...payload, replaceCart: true });
+          setPendingStoreSwitch(null);
+        },
+      });
+      return;
+    }
+    commitCustomizedCartItem(payload);
+  };
+
+  const commitPlainItemToCart = (item: MenuItem, replaceCart = false) => {
     const plainSignature = buildCartItemSignature(item.id, [], '');
+    const storeId = item.storeId || FLAGSHIP_STORE_ID;
+    const storeName = item.storeName || FLAGSHIP_STORE_NAME;
+    const storeOwnerUid = item.ownerUid || '';
+
     setCart((prev) => {
-      const existing = prev.find((c) => c.cartItemId === plainSignature);
+      const baseCart = replaceCart ? [] : prev;
+      const existing = baseCart.find((c) => c.cartItemId === plainSignature);
       if (existing) {
-        if (existing.quantity >= FIELD_LIMITS.maxItemQty) return prev;
-        return prev.map((c) =>
+        if (existing.quantity >= FIELD_LIMITS.maxItemQty) return baseCart;
+        return baseCart.map((c) =>
           c.cartItemId === plainSignature ? { ...c, quantity: c.quantity + 1 } : c
         );
       }
-      if (prev.length >= FIELD_LIMITS.maxDistinctCartItems) {
+      if (baseCart.length >= FIELD_LIMITS.maxDistinctCartItems) {
         showToast(
           'Cart item limit reached',
           `Each delivery order supports up to ${FIELD_LIMITS.maxDistinctCartItems} items.`,
           'error'
         );
-        return prev;
+        return baseCart;
       }
       const price = roundMoney(item.price);
       return [
-        ...prev,
+        ...baseCart,
         {
           cartItemId: plainSignature,
           menuItem: item,
@@ -1665,22 +2149,88 @@ export function CustomerPortal({
           basePrice: price,
           addOnTotal: 0,
           customizedUnitPrice: price,
+          storeId,
+          storeName,
+          storeOwnerUid,
         },
       ];
     });
   };
 
+  const addToCart = (item: MenuItem) => {
+    if (!item.isAvailable) return;
+    const incomingStoreId = item.storeId || FLAGSHIP_STORE_ID;
+    const incomingStoreName = item.storeName || FLAGSHIP_STORE_NAME;
+
+    if (productHasActiveCustomizations(item)) {
+      openProductCustomization(item);
+      return;
+    }
+
+    if (cart.length > 0 && activeCartStoreId !== incomingStoreId) {
+      setPendingStoreSwitch({
+        currentStoreName: activeCartStoreName,
+        nextStoreName: incomingStoreName,
+        onConfirm: () => {
+          commitPlainItemToCart(item, true);
+          setPendingStoreSwitch(null);
+          showToast(
+            'Started New Bag',
+            `Added 1× ${item.name} from ${incomingStoreName}.`,
+            'success'
+          );
+        },
+      });
+      return;
+    }
+
+    commitPlainItemToCart(item, false);
+  };
+
+  const handleAddOfficialAdminDish = (item: MenuItem) => {
+    if (!item.isAvailable || item.isPublished === false) return;
+    const enriched: MenuItem = {
+      ...item,
+      createdBy: 'admin',
+      storeId: FLAGSHIP_STORE_ID,
+      storeName: FLAGSHIP_STORE_NAME,
+      ownerUid: '',
+    };
+    addToCart(enriched);
+    if (
+      !productHasActiveCustomizations(enriched) &&
+      (cart.length === 0 || activeCartStoreId === FLAGSHIP_STORE_ID)
+    ) {
+      showToast('Added to Delivery Bag', `1× ${item.name} from ${FLAGSHIP_STORE_NAME}`, 'success');
+    }
+  };
+
+  const handleAddVendorProduct = (product: VendorProduct, store: MarketplaceStore) => {
+    const enriched: MenuItem = {
+      ...product,
+      storeId: store.storeId,
+      storeName: store.name,
+      ownerUid: store.ownerUid,
+    };
+    addToCart(enriched);
+    if (!productHasActiveCustomizations(enriched) && (cart.length === 0 || activeCartStoreId === store.storeId)) {
+      showToast('Added to Delivery Bag', `1× ${product.name} from ${store.name}`, 'success');
+    }
+  };
+
   const updateCartQty = (cartItemId: string, delta: number) => {
     setCart((prev) =>
       prev
-        .map((c) =>
-          c.cartItemId === cartItemId
-            ? {
-                ...c,
-                quantity: Math.min(FIELD_LIMITS.maxItemQty, c.quantity + delta),
-              }
-            : c
-        )
+        .map((c) => {
+          if (c.cartItemId !== cartItemId) return c;
+          if (delta > 0 && isCartEntrySoldOut(c)) {
+            return c;
+          }
+          return {
+            ...c,
+            quantity: Math.min(FIELD_LIMITS.maxItemQty, c.quantity + delta),
+          };
+        })
         .filter((c) => c.quantity > 0)
     );
   };
@@ -1908,6 +2458,13 @@ export function CustomerPortal({
       setCheckoutError('Your cart is empty. Add food items from the menu first.');
       return;
     }
+    if (soldOutCartItems.length > 0) {
+      const names = soldOutCartItems.map((entry) => entry.menuItem.name).join(', ');
+      setCheckoutError(
+        `Cannot place order because the following item(s) are SOLD OUT: ${names}. Please remove them from your bag to continue.`
+      );
+      return;
+    }
     if (!selectedCheckoutBarangayId) {
       setCheckoutError(
         'Please select one of the 14 barangays in General Emilio Aguinaldo (Bailen), Cavite.'
@@ -1957,18 +2514,193 @@ export function CustomerPortal({
     }
     if (submittingOrder) return;
 
+    const isVendorStoreOrder = activeCartStoreId !== FLAGSHIP_STORE_ID;
+    const hasMixedStores = cart.some(
+      (entry) => (entry.storeId || entry.menuItem.storeId || FLAGSHIP_STORE_ID) !== activeCartStoreId
+    );
+    if (hasMixedStores) {
+      setCheckoutError(
+        'Your delivery bag contains items from multiple stores. Please keep items from one store per order.'
+      );
+      return;
+    }
+
+    let matchedVendorStore = isVendorStoreOrder
+      ? approvedStores.find((s) => s.storeId === activeCartStoreId) || null
+      : null;
+    const orderStoreId = activeCartStoreId;
+    let orderStoreName = matchedVendorStore?.name || activeCartStoreName;
+    let orderStoreOwnerUid = matchedVendorStore?.ownerUid || activeCartStoreOwnerUid;
+
     setSubmittingOrder(true);
     try {
-      let created: Order & { firestoreSynced?: boolean };
-      if (isNativeBundledApp()) {
+      // Live Firestore pre-verification for partner store orders so closed stores, stale prices,
+      // removed dishes, or unhydrated ownerUid never hit raw Firestore permission errors.
+      const liveCatalogById = new Map<string, MenuItem>(
+        (isVendorStoreOrder ? vendorProducts : menuItems).map((m) => [m.id, m])
+      );
+
+      if (isVendorStoreOrder) {
+        try {
+          const storeSnap = await getDoc(doc(db, 'stores', orderStoreId));
+          if (!storeSnap.exists()) {
+            throw new Error(
+              `${orderStoreName || 'This partner store'} is currently unavailable and cannot accept new orders right now.`
+            );
+          }
+          matchedVendorStore = normalizeFirestoreStore(
+            storeSnap.id,
+            storeSnap.data() as Record<string, unknown>
+          );
+        } catch (storeErr) {
+          const msg = storeErr instanceof Error ? storeErr.message : String(storeErr);
+          if (msg.includes('currently unavailable')) {
+            throw storeErr;
+          }
+          if (!matchedVendorStore) {
+            throw new Error(
+              `${orderStoreName || 'This partner store'} could not be verified right now. Please try again in a moment.`
+            );
+          }
+        }
+
+        if (
+          matchedVendorStore.approvalStatus !== 'APPROVED' ||
+          !matchedVendorStore.isActive ||
+          !matchedVendorStore.isOpen ||
+          matchedVendorStore.temporaryClosure
+        ) {
+          throw new Error(
+            `${matchedVendorStore.name} is currently closed or temporarily paused and cannot accept new orders right now.`
+          );
+        }
+        if (!matchedVendorStore.ownerUid) {
+          throw new Error(
+            `${matchedVendorStore.name} is missing store owner configuration and cannot accept orders right now.`
+          );
+        }
+        orderStoreName = matchedVendorStore.name;
+        orderStoreOwnerUid = matchedVendorStore.ownerUid;
+
+        // Live-fetch every unique product in the cart to guarantee availability, store match, and pricing
+        const uniqueProdIds = Array.from(new Set(cart.map((c) => c.menuItem.id)));
+        const prodSnaps = await Promise.all(
+          uniqueProdIds.map((pid) =>
+            getDoc(doc(db, 'products', pid)).catch(() => null)
+          )
+        );
+        for (let i = 0; i < uniqueProdIds.length; i++) {
+          const pid = uniqueProdIds[i];
+          const snap = prodSnaps[i];
+          if (snap) {
+            if (!snap.exists()) {
+              const label = cart.find((c) => c.menuItem.id === pid)?.menuItem.name || 'This item';
+              throw new Error(
+                `"${label}" is no longer available on ${orderStoreName}'s menu. Please remove it from your bag.`
+              );
+            }
+            const liveProd = normalizeFirestoreVendorProduct(
+              snap.id,
+              snap.data() as Record<string, unknown>
+            );
+            if (liveProd.storeId !== orderStoreId) {
+              throw new Error(
+                `"${liveProd.name}" belongs to a different store. Please clear your bag and add items again.`
+              );
+            }
+            if (!liveProd.isAvailable) {
+              throw new Error(
+                `"${liveProd.name}" was just marked SOLD OUT. Please remove it from your bag to continue.`
+              );
+            }
+            liveCatalogById.set(liveProd.id, {
+              ...liveProd,
+              storeId: orderStoreId,
+              storeName: orderStoreName,
+              ownerUid: orderStoreOwnerUid,
+            });
+          }
+        }
+      } else {
+        // Live-fetch official BUHKARI HOUSE dishes from Firestore so unpublished/unavailable
+        // admin dishes or updated prices are verified before submitting the COD order.
+        const uniqueDishIds = Array.from(new Set(cart.map((c) => c.menuItem.id)));
+        const dishSnaps = await Promise.all(
+          uniqueDishIds.map((did) =>
+            getDoc(doc(db, 'menuItems', did)).catch(() => null)
+          )
+        );
+        for (let i = 0; i < uniqueDishIds.length; i++) {
+          const did = uniqueDishIds[i];
+          const snap = dishSnaps[i];
+          if (snap) {
+            if (!snap.exists()) {
+              const label = cart.find((c) => c.menuItem.id === did)?.menuItem.name || 'This dish';
+              throw new Error(
+                `"${label}" is no longer on ${FLAGSHIP_STORE_NAME}'s official menu. Please remove it from your bag.`
+              );
+            }
+            const liveDish = normalizeFirestoreMenuItem(
+              snap.id,
+              snap.data() as Record<string, unknown>
+            );
+            if (liveDish.isPublished === false) {
+              throw new Error(
+                `"${liveDish.name}" was just unpublished. Please remove it from your bag to continue.`
+              );
+            }
+            if (!liveDish.isAvailable) {
+              throw new Error(
+                `"${liveDish.name}" is currently unavailable. Please remove it from your bag to continue.`
+              );
+            }
+            liveCatalogById.set(liveDish.id, {
+              ...liveDish,
+              createdBy: 'admin',
+              storeId: FLAGSHIP_STORE_ID,
+              storeName: FLAGSHIP_STORE_NAME,
+              ownerUid: '',
+            });
+          }
+        }
+      }
+
+      // Live-verify delivery area fee & availability against Firestore
+      let liveDeliveryFee = Number(matchedDeliveryArea.deliveryFee);
+      let liveMinOrder = Number(matchedDeliveryArea.minOrderAmount || 0);
+      try {
+        const areaSnap = await getDoc(doc(db, 'deliveryAreas', selectedAddressBailen.barangayId));
+        if (areaSnap.exists()) {
+          const areaData = areaSnap.data() as Record<string, unknown>;
+          if (areaData.isActive !== true) {
+            throw new Error(
+              `Brgy. ${selectedAddressBailen.barangay}, ${BAILEN_MUNICIPALITY} is Currently Not Available for delivery. Please choose another available barangay.`
+            );
+          }
+          const feeNum = Number(areaData.deliveryFee);
+          if (Number.isFinite(feeNum) && feeNum >= 0) {
+            liveDeliveryFee = feeNum;
+          }
+          const minNum = Number(areaData.minOrderAmount ?? 0);
+          if (Number.isFinite(minNum) && minNum >= 0) {
+            liveMinOrder = minNum;
+          }
+        }
+      } catch (areaErr) {
+        const msg = areaErr instanceof Error ? areaErr.message : String(areaErr);
+        if (msg.includes('Not Available for delivery')) {
+          throw areaErr;
+        }
+      }
+
+      const buildDirectFirestoreOrder = (): Order & { firestoreSynced?: boolean } => {
         const now = new Date();
         const ymd = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
           now.getDate()
         ).padStart(2, '0')}`;
         const randCode = Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, 'X');
-        const liveMenuById = new Map(menuItems.map((m) => [m.id, m]));
         const orderItems: OrderLineItem[] = cart.map((entry) => {
-          const authoritativeItem = liveMenuById.get(entry.menuItem.id) || entry.menuItem;
+          const authoritativeItem = liveCatalogById.get(entry.menuItem.id) || entry.menuItem;
           const priced = validateAndPriceCustomizedItem({
             menuItem: authoritativeItem,
             quantity: Math.max(1, Math.floor(entry.quantity)),
@@ -1990,12 +2722,17 @@ export function CustomerPortal({
         const orderSubtotal = Number(
           orderItems.reduce((sum, item) => sum + item.lineTotal, 0).toFixed(2)
         );
-        const orderDeliveryFee = Number(matchedDeliveryArea.deliveryFee);
+        if (liveMinOrder > 0 && orderSubtotal < liveMinOrder) {
+          throw new Error(
+            `This barangay requires a minimum food order of ${formatPHP(liveMinOrder)}.`
+          );
+        }
+        const orderDeliveryFee = liveDeliveryFee;
         const orderTotal = Number((orderSubtotal + orderDeliveryFee).toFixed(2));
         const pinCoords = getAddressCoordinates(selectedAddress);
         const canonicalBarangay = selectedAddressBailen.barangay;
 
-        created = {
+        return {
           id: checkoutIdempotencyKey,
           orderId: checkoutIdempotencyKey,
           orderNumber: `BH-${ymd}-${randCode}`,
@@ -2004,9 +2741,12 @@ export function CustomerPortal({
           customerName: selectedAddress.fullName || profile?.displayName || user.displayName || 'Customer',
           customerPhone: selectedAddress.mobileNumber || profile?.mobileNumber || '',
           customerEmail: (user.email || profile?.email || '').toLowerCase(),
+          storeId: orderStoreId,
+          storeName: orderStoreName,
+          storeOwnerUid: orderStoreOwnerUid,
           deliveryAddress: {
-            fullName: selectedAddress.fullName,
-            mobileNumber: selectedAddress.mobileNumber,
+            fullName: selectedAddress.fullName || profile?.displayName || user.displayName || 'Customer',
+            mobileNumber: selectedAddress.mobileNumber || profile?.mobileNumber || '',
             province: BAILEN_PROVINCE,
             city: BAILEN_MUNICIPALITY,
             barangay: canonicalBarangay,
@@ -2045,7 +2785,7 @@ export function CustomerPortal({
           statusHistory: [
             {
               status: 'placed',
-              note: 'Order placed by customer (Cash on Delivery)',
+              note: `Order placed by customer for ${orderStoreName} (Cash on Delivery)`,
               timestampMs: Date.now(),
               actorRole: 'customer',
             },
@@ -2057,27 +2797,49 @@ export function CustomerPortal({
           updatedAt: Date.now(),
           firestoreSynced: false,
         };
+      };
+
+      let created: Order & { firestoreSynced?: boolean };
+      let usedDirectFirestoreOrder = false;
+      if (isNativeBundledApp() || isVendorStoreOrder) {
+        created = buildDirectFirestoreOrder();
+        usedDirectFirestoreOrder = true;
       } else {
-        created = await apiRequest<Order & { firestoreSynced?: boolean }>('/api/orders', {
-          method: 'POST',
-          body: {
-            idempotencyKey: checkoutIdempotencyKey,
-            addressId: selectedAddress.id,
-            items: cart.map((entry) => ({
-              menuItemId: entry.menuItem.id,
-              quantity: Math.floor(entry.quantity),
-              selectedOptions: (entry.selectedOptions || []).map((opt) => ({
-                groupId: opt.groupId,
-                optionId: opt.optionId,
-                quantity: opt.quantity,
+        try {
+          created = await apiRequest<Order & { firestoreSynced?: boolean }>('/api/orders', {
+            method: 'POST',
+            body: {
+              idempotencyKey: checkoutIdempotencyKey,
+              addressId: selectedAddress.id,
+              items: cart.map((entry) => ({
+                menuItemId: entry.menuItem.id,
+                quantity: Math.floor(entry.quantity),
+                selectedOptions: (entry.selectedOptions || []).map((opt) => ({
+                  groupId: opt.groupId,
+                  optionId: opt.optionId,
+                  quantity: opt.quantity,
+                })),
+                ...(entry.specialInstructions
+                  ? { specialInstructions: entry.specialInstructions }
+                  : {}),
               })),
-              ...(entry.specialInstructions
-                ? { specialInstructions: entry.specialInstructions }
-                : {}),
-            })),
-          },
-          requireAuth: true,
-        });
+            },
+            requireAuth: true,
+          });
+          created = {
+            ...created,
+            storeId: created.storeId || FLAGSHIP_STORE_ID,
+            storeName: created.storeName || FLAGSHIP_STORE_NAME,
+            storeOwnerUid: created.storeOwnerUid || '',
+          };
+        } catch (apiErr) {
+          console.warn(
+            'Web SQL /api/orders fallback to direct Firestore order for official admin dish:',
+            apiErr
+          );
+          created = buildDirectFirestoreOrder();
+          usedDirectFirestoreOrder = true;
+        }
       }
 
       // Publish validated order directly to shared Firestore `/orders/{orderId}`
@@ -2093,11 +2855,24 @@ export function CustomerPortal({
         } catch (syncErr) {
           console.error('Shared Firestore order create sync failed:', syncErr);
           syncErrorMsg = formatUserFriendlyError(syncErr);
-          if (isNativeBundledApp()) {
-            throw new Error(syncErrorMsg || 'Could not submit order to BUHKARI HOUSE kitchen.');
+          if (usedDirectFirestoreOrder) {
+            throw new Error(syncErrorMsg || `Could not submit order to ${orderStoreName}.`);
           }
           setOrderSyncWarning(syncErrorMsg);
         }
+      }
+
+      if (isVendorStoreOrder && orderStoreOwnerUid && orderStoreOwnerUid !== user.uid) {
+        void createSellerNotification({
+          recipientUid: orderStoreOwnerUid,
+          storeId: orderStoreId,
+          storeName: orderStoreName,
+          type: 'new_order',
+          title: `New Order ${created.orderNumber}!`,
+          message: `New COD order from ${created.customerName} (${formatPHP(created.subtotal)} food subtotal, Brgy. ${created.barangay}).`,
+          relatedOrderId: created.id,
+          orderNumber: created.orderNumber,
+        });
       }
 
       setCart([]);
@@ -2109,7 +2884,7 @@ export function CustomerPortal({
       showToast(
         firestoreSynced ? 'Order Received!' : 'Order Saved — Live Sync Needed',
         firestoreSynced
-          ? `Order ${created.orderNumber} placed and sent to BUHKARI HOUSE kitchen. Pay ${formatPHP(created.totalAmount)} in cash upon delivery.`
+          ? `Order ${created.orderNumber} placed and sent to ${orderStoreName}. Pay ${formatPHP(created.totalAmount)} in cash upon delivery.`
           : `Order ${created.orderNumber} saved, but live kitchen sync reported: ${syncErrorMsg}. Tap Retry Sync in My Orders.`,
         firestoreSynced ? 'success' : 'error'
       );
@@ -2228,6 +3003,15 @@ export function CustomerPortal({
             >
               Account
             </button>
+            {isApprovedSeller && (
+              <button
+                type="button"
+                onClick={() => onSwitchPortal('seller')}
+                className="py-1 text-emerald-700 font-semibold hover:text-emerald-800 transition-colors whitespace-nowrap shrink-0"
+              >
+                Seller
+              </button>
+            )}
             {isAdmin && (
               <button
                 type="button"
@@ -2263,9 +3047,12 @@ export function CustomerPortal({
               }`}
             >
               <MessageSquare className="w-4 h-4" />
-              {unreadMessagesCount > 0 && (
-                <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
-                  {unreadMessagesCount > 99 ? '99+' : unreadMessagesCount}
+              {unreadMessagesBadgeLabel && (
+                <span
+                  aria-label={`${unreadMessagesCount} unread message${unreadMessagesCount === 1 ? '' : 's'}`}
+                  className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white ring-2 ring-white font-mono-num text-[10px] font-bold leading-none flex items-center justify-center shadow-xs"
+                >
+                  {unreadMessagesBadgeLabel}
                 </span>
               )}
             </button>
@@ -2307,8 +3094,39 @@ export function CustomerPortal({
 
       {/* Main Content Canvas */}
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 md:px-6 pt-4 md:pt-5 pb-24 md:pb-12">
-        {/* ================= MENU VIEW ================= */}
+        {/* ================= MENU & MARKETPLACE VIEW ================= */}
         {activeTab === 'menu' && (
+          activeStorefront ? (
+            <StorefrontPage
+              store={activeStorefront}
+              customerOrders={orders}
+              existingConversation={
+                storeConversations.find((c) => c.storeId === activeStorefront.storeId) || null
+              }
+              onBack={() => setActiveStorefrontId(null)}
+              onAddProduct={handleAddVendorProduct}
+              onRequireAuth={() =>
+                openCustomerSignIn('Sign in to review or message this Bailen food store.', 'login')
+              }
+              onMessageStore={(targetStore) => {
+                if (!user) {
+                  openCustomerSignIn(
+                    `Sign in to message ${targetStore.name} directly.`,
+                    'login'
+                  );
+                  return;
+                }
+                setActiveStorefrontId(null);
+                setActiveStoreChatTarget({
+                  storeId: targetStore.storeId,
+                  conversationId: buildStoreConversationId(targetStore.storeId, user.uid),
+                });
+                setActiveTab('messages');
+              }}
+              onOpenSellerMessages={() => onSwitchPortal('seller')}
+              onChatError={(title, body) => showToast(title, body, 'error')}
+            />
+          ) : (
           <div className="space-y-6 md:space-y-8">
             {/* Ads Image & Video Slideshow */}
             <AdsSlideshow
@@ -2323,6 +3141,22 @@ export function CustomerPortal({
                   navigateTab('orders');
                 }
               }}
+            />
+
+            {/* Bailen Multi-Vendor Food Marketplace */}
+            <MarketplaceHome
+              stores={approvedStores}
+              vendorProducts={vendorProducts}
+              onSelectStore={(store) => {
+                setActiveStorefrontId(store.storeId);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onJumpToFlagshipMenu={() =>
+                document.getElementById('menu-catalog')?.scrollIntoView({ behavior: 'smooth' })
+              }
+              onAddVendorProduct={handleAddVendorProduct}
+              onOpenStoreRegistration={openStoreRegistrationModal}
+              onOpenSellerDashboard={() => onSwitchPortal('seller')}
             />
 
             {/* Admin-Published Active Promotions Strip (Shown only when Admin publishes active offers) */}
@@ -2406,171 +3240,254 @@ export function CustomerPortal({
               </div>
             )}
 
-            {/* Menu Filter Bar & Search */}
+            {/* Featured Menu Filter Bar & Search */}
             <section id="menu-catalog" className="space-y-5">
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div>
                   <h2 className="font-display text-2xl md:text-3xl font-bold text-zinc-900">
-                    Royal Kitchen Menu
+                    Featured Menu
                   </h2>
                   <p className="text-sm text-zinc-500 mt-1">
-                    Freshly prepared to order · Cash on Delivery only
+                    Official BUHKARI HOUSE &amp; approved Bailen partner store favorites · Cash on Delivery only
                   </p>
                 </div>
 
                 {/* Search Input */}
-                <div className="relative w-full md:w-72">
+                <div className="relative w-full md:w-80">
                   <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="search"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search Bukhari, Biryani, Kabsa..."
+                    placeholder="Search featured dishes, categories, or stores..."
                     className="w-full min-h-[44px] pl-10 pr-4 py-2.5 bg-white border border-zinc-200 rounded-xl text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#991B1B]/20 focus:border-[#991B1B]"
                   />
                 </div>
               </div>
 
-              {/* Category Segmented Buttons (Live from Firestore menuCategories) */}
-              <div className="flex items-center gap-2 overflow-x-auto pb-1 -mx-4 px-4 md:mx-0 md:px-0">
-                {['All', ...liveCategoryNames].map((cat) => {
-                  const active = selectedCategory === cat;
-                  return (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setSelectedCategory(cat)}
-                      className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
-                        active
-                          ? 'bg-[#141416] text-white'
-                          : 'bg-white text-zinc-700 border border-zinc-200 hover:bg-zinc-50'
-                      }`}
-                    >
-                      {cat}
-                    </button>
-                  );
-                })}
-              </div>
+              {/* Category Segmented Buttons (Live from all Featured & Official Dishes) */}
+              {featuredCategoryNames.length > 0 && (
+                <div className="flex items-center gap-2 overflow-x-auto pb-1 -mx-4 px-4 md:mx-0 md:px-0">
+                  {['All', ...featuredCategoryNames].map((cat) => {
+                    const active = selectedCategory === cat;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setSelectedCategory(cat)}
+                        className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          active
+                            ? 'bg-[#141416] text-white'
+                            : 'bg-white text-zinc-700 border border-zinc-200 hover:bg-zinc-50'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
-              {/* Menu Grid */}
-              {menuLoading ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-                  {[1, 2, 3, 4, 5, 6].map((n) => (
+              {/* Featured Menu 2-Column Food Card Grid */}
+              {featuredLoading && liveFeaturedCatalog.length === 0 ? (
+                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-4 lg:gap-5">
+                  {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
                     <div
                       key={n}
-                      className="bg-white border border-zinc-200 rounded-2xl overflow-hidden animate-pulse"
+                      className="min-w-0 bg-white border border-zinc-200/90 rounded-2xl shadow-sm overflow-hidden animate-pulse flex flex-col"
                     >
-                      <div className="aspect-[4/3] bg-zinc-200" />
-                      <div className="p-5 space-y-3">
-                        <div className="h-3 w-24 bg-zinc-200 rounded" />
-                        <div className="h-5 w-48 bg-zinc-200 rounded" />
-                        <div className="h-4 w-full bg-zinc-100 rounded" />
+                      <div className="aspect-square bg-zinc-200" />
+                      <div className="p-3 sm:p-4 space-y-2.5 flex-1 flex flex-col justify-between">
+                        <div className="space-y-2">
+                          <div className="h-2.5 w-20 bg-zinc-200 rounded" />
+                          <div className="h-4 w-full bg-zinc-200 rounded" />
+                          <div className="h-3 w-4/5 bg-zinc-100 rounded" />
+                        </div>
+                        <div className="pt-2.5 border-t border-zinc-100 space-y-2">
+                          <div className="h-4 w-20 bg-zinc-200 rounded" />
+                          <div className="h-9 w-full bg-zinc-200 rounded-xl" />
+                        </div>
                       </div>
                     </div>
                   ))}
                 </div>
-              ) : filteredMenu.length === 0 ? (
+              ) : filteredFeaturedDishes.length === 0 ? (
                 <div className="bg-white border border-zinc-200 rounded-2xl p-10 text-center space-y-3">
                   <p className="font-display text-xl font-bold text-zinc-900">
-                    {menuItems.length === 0
-                      ? 'Menu items are being prepared'
-                      : 'No dishes match your search'}
+                    {liveFeaturedCatalog.length === 0
+                      ? 'Featured dishes are coming soon'
+                      : 'No featured dishes match your search'}
                   </p>
                   <p className="text-sm text-zinc-500 max-w-md mx-auto">
-                    {menuItems.length === 0
-                      ? 'Our restaurant admin has not published menu dishes yet. Please check back shortly.'
+                    {liveFeaturedCatalog.length === 0
+                      ? 'Official BUHKARI HOUSE specialties and approved partner store favorites will appear here as soon as they are featured.'
                       : 'Try clearing your search or selecting another dish category.'}
                   </p>
-                  {menuItems.length === 0 && isAdmin && (
+                  {(searchQuery.trim() !== '' || selectedCategory !== 'All') && (
                     <button
                       type="button"
-                      onClick={() => onSwitchPortal('admin')}
-                      className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#991B1B] text-white text-sm font-semibold hover:bg-[#7F1D1D] transition-colors"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setSelectedCategory('All');
+                      }}
+                      className="min-h-[42px] px-5 py-2 rounded-xl bg-[#991B1B] text-white text-sm font-semibold hover:bg-[#7F1D1D] transition-colors"
                     >
-                      Open Admin Menu Manager
+                      Clear Filters
                     </button>
                   )}
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-                  {filteredMenu.map((item) => {
-                    const totalQtyInCart = getItemCartQty(item.id);
-                    const hasCustomizations = productHasActiveCustomizations(item);
+                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-4 lg:gap-5">
+                  {filteredFeaturedDishes.map((entry) => {
+                    const { key, source, product, store, enrichedItem, displayStoreName, isStoreOpen } =
+                      entry;
+                    const totalQtyInCart = getItemCartQty(product.id);
+                    const hasCustomizations = productHasActiveCustomizations(enrichedItem);
                     const activeGroupCount = hasCustomizations
-                      ? getActiveCustomizationGroups(item).length
+                      ? getActiveCustomizationGroups(enrichedItem).length
                       : 0;
-                    const plainCartEntry = !hasCustomizations ? getPlainCartItem(item.id) : null;
+                    const plainCartEntry = !hasCustomizations ? getPlainCartItem(product.id) : null;
+
+                    const handleAddEntry = () => {
+                      if (source === 'admin') {
+                        handleAddOfficialAdminDish(enrichedItem);
+                      } else if (store) {
+                        handleAddVendorProduct(product as VendorProduct, store);
+                      }
+                    };
 
                     return (
                       <article
-                        key={item.id}
-                        className={`bg-white border border-zinc-200 rounded-2xl overflow-hidden flex flex-col transition-transform duration-200 hover:-translate-y-0.5 ${
-                          !item.isAvailable ? 'opacity-65' : ''
+                        key={key}
+                        className={`min-w-0 bg-white border rounded-2xl shadow-sm overflow-hidden flex flex-col transition-all duration-200 ${
+                          !product.isAvailable
+                            ? 'border-zinc-200/80'
+                            : 'border-zinc-200/90 hover:-translate-y-0.5 hover:shadow-md'
                         }`}
                       >
                         <button
                           type="button"
-                          onClick={() => openProductCustomization(item)}
-                          className="text-left focus:outline-none group"
+                          onClick={() => setSelectedFeaturedDish(entry)}
+                          className="relative w-full text-left focus:outline-none group overflow-hidden bg-zinc-100"
                         >
                           <FoodImage
-                            src={item.imageUrl}
-                            alt={item.name}
-                            aspectClass="aspect-[4/3]"
+                            src={product.imageUrl}
+                            alt={product.name}
+                            aspectClass="aspect-square"
+                            className={
+                              !product.isAvailable
+                                ? 'brightness-75 grayscale-[35%]'
+                                : 'group-hover:scale-[1.03] transition-transform duration-300'
+                            }
                           />
+                          {!product.isAvailable && (
+                            <div className="absolute inset-0 bg-black/45 flex items-center justify-center p-2 pointer-events-none">
+                              <span className="px-2.5 sm:px-3.5 py-1 sm:py-1.5 rounded-lg bg-[#991B1B] text-white text-[10px] sm:text-xs font-extrabold uppercase tracking-widest shadow-md border border-white/25">
+                                SOLD OUT
+                              </span>
+                            </div>
+                          )}
                         </button>
-                        <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+
+                        <div className="p-3 sm:p-4 flex-1 flex flex-col justify-between gap-2.5 sm:gap-3 min-w-0">
                           <button
                             type="button"
-                            onClick={() => openProductCustomization(item)}
-                            className="space-y-1.5 text-left focus:outline-none group"
+                            onClick={() => setSelectedFeaturedDish(entry)}
+                            className="space-y-1 text-left focus:outline-none group min-w-0"
                           >
-                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500">
-                              <span>{item.category}</span>
-                              <span aria-hidden="true">·</span>
-                              <span>{item.servingSize}</span>
-                              {hasCustomizations && (
-                                <>
+                            {/* Seller / Official Kitchen Name */}
+                            <div className="flex items-center gap-1 text-[10px] sm:text-[11px] font-semibold text-[#991B1B] min-w-0">
+                              <Store className="w-3 h-3 shrink-0" />
+                              <span className="truncate">{displayStoreName}</span>
+                              {source === 'admin' && (
+                                <span className="text-[9px] font-bold uppercase tracking-wider text-zinc-500 shrink-0">
+                                  · Official
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Category & Availability */}
+                            <div className="flex items-center justify-between gap-1.5 text-[10px] sm:text-[11px] leading-tight">
+                              <span className="font-semibold uppercase tracking-wide text-zinc-500 truncate">
+                                {product.category}
+                              </span>
+                              <span
+                                className={`font-bold shrink-0 ${
+                                  product.isAvailable
+                                    ? 'text-emerald-700'
+                                    : 'text-[#991B1B] uppercase tracking-wide'
+                                }`}
+                              >
+                                {product.isAvailable ? 'Available' : 'Sold Out'}
+                              </span>
+                            </div>
+
+                            {/* Dish Name */}
+                            <h3 className="text-[13px] sm:text-[15px] font-bold text-zinc-900 group-hover:text-[#991B1B] transition-colors leading-snug line-clamp-2">
+                              {product.name}
+                            </h3>
+
+                            {/* Short Description */}
+                            <p className="text-[11px] sm:text-xs text-zinc-500 leading-relaxed line-clamp-2">
+                              {product.description ||
+                                (source === 'admin'
+                                  ? 'Official BUHKARI HOUSE house specialty, freshly prepared to order.'
+                                  : 'Freshly prepared partner kitchen specialty.')}
+                            </p>
+
+                            {(product.servingSize || hasCustomizations) && (
+                              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pt-0.5 text-[10px] sm:text-[11px] text-zinc-400">
+                                {product.servingSize && (
+                                  <span className="truncate max-w-full">{product.servingSize}</span>
+                                )}
+                                {product.servingSize && hasCustomizations && (
                                   <span aria-hidden="true">·</span>
-                                  <span className="text-amber-700 font-semibold">
+                                )}
+                                {hasCustomizations && (
+                                  <span className="text-amber-700 font-semibold truncate">
                                     Customizable ({activeGroupCount})
                                   </span>
-                                </>
-                              )}
-                              {!item.isAvailable && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="text-[#991B1B] font-semibold">Sold Out</span>
-                                </>
-                              )}
-                            </div>
-                            <h3 className="text-base font-bold text-zinc-900 group-hover:text-[#991B1B] transition-colors leading-snug">
-                              {item.name}
-                            </h3>
-                            <p className="text-sm text-zinc-600 leading-relaxed line-clamp-2">
-                              {item.description}
-                            </p>
+                                )}
+                              </div>
+                            )}
                           </button>
 
-                          <div className="flex items-center justify-between gap-3 pt-3 border-t border-zinc-100">
-                            <div>
-                              <span className="font-mono-num text-lg font-semibold text-zinc-900">
-                                {formatPHP(item.price)}
+                          <div className="pt-2.5 border-t border-zinc-100 flex flex-col gap-2 min-w-0">
+                            <div className="flex items-baseline justify-between gap-1.5 min-w-0">
+                              <span className="font-mono-num text-sm sm:text-base font-bold text-zinc-900 truncate">
+                                {formatPHP(product.price)}
                               </span>
                               {hasCustomizations && (
-                                <span className="block text-[11px] text-zinc-400">Base price</span>
+                                <span className="text-[10px] text-zinc-400 shrink-0">
+                                  Base price
+                                </span>
                               )}
                             </div>
 
-                            {hasCustomizations ? (
+                            {!product.isAvailable ? (
                               <button
                                 type="button"
-                                disabled={!item.isAvailable}
-                                onClick={() => openProductCustomization(item)}
-                                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#141416] text-white text-sm font-semibold hover:bg-[#991B1B] disabled:bg-zinc-200 disabled:text-zinc-500 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                                disabled
+                                className="w-full min-h-[38px] sm:min-h-[40px] px-2.5 py-2 rounded-xl bg-zinc-200 text-zinc-500 text-[11px] sm:text-xs font-extrabold uppercase tracking-wider cursor-not-allowed flex items-center justify-center"
                               >
-                                <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
-                                <span>
+                                SOLD OUT
+                              </button>
+                            ) : !isStoreOpen ? (
+                              <button
+                                type="button"
+                                disabled
+                                className="w-full min-h-[38px] sm:min-h-[40px] px-2.5 py-2 rounded-xl bg-zinc-100 text-zinc-500 text-[11px] sm:text-xs font-semibold cursor-not-allowed flex items-center justify-center"
+                              >
+                                Store Closed
+                              </button>
+                            ) : hasCustomizations ? (
+                              <button
+                                type="button"
+                                onClick={handleAddEntry}
+                                className="w-full min-h-[38px] sm:min-h-[40px] px-2.5 py-2 rounded-xl bg-[#141416] text-white text-xs sm:text-sm font-semibold hover:bg-[#991B1B] transition-colors flex items-center justify-center gap-1.5"
+                              >
+                                <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                <span className="truncate">
                                   {totalQtyInCart > 0
                                     ? `Customize (${totalQtyInCart})`
                                     : 'Customize'}
@@ -2579,33 +3496,32 @@ export function CustomerPortal({
                             ) : !plainCartEntry ? (
                               <button
                                 type="button"
-                                disabled={!item.isAvailable}
-                                onClick={() => addToCart(item)}
-                                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#141416] text-white text-sm font-semibold hover:bg-[#991B1B] disabled:bg-zinc-200 disabled:text-zinc-500 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                                onClick={handleAddEntry}
+                                className="w-full min-h-[38px] sm:min-h-[40px] px-2.5 py-2 rounded-xl bg-[#141416] text-white text-xs sm:text-sm font-semibold hover:bg-[#991B1B] transition-colors flex items-center justify-center gap-1.5"
                               >
-                                <Plus className="w-4 h-4" />
-                                <span>Add</span>
+                                <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                                <span>Add to Cart</span>
                               </button>
                             ) : (
-                              <div className="flex items-center gap-1 bg-zinc-100 rounded-xl p-1">
+                              <div className="w-full flex items-center justify-between gap-1 bg-zinc-100 rounded-xl p-1">
                                 <button
                                   type="button"
-                                  aria-label={`Decrease ${item.name}`}
+                                  aria-label={`Decrease ${product.name}`}
                                   onClick={() => updateCartQty(plainCartEntry.cartItemId, -1)}
-                                  className="min-w-[38px] min-h-[38px] rounded-lg bg-white text-zinc-900 flex items-center justify-center border border-zinc-200 hover:bg-zinc-50"
+                                  className="min-w-[34px] sm:min-w-[36px] min-h-[34px] sm:min-h-[36px] rounded-lg bg-white text-zinc-900 flex items-center justify-center border border-zinc-200 hover:bg-zinc-50 shrink-0"
                                 >
-                                  <Minus className="w-4 h-4" />
+                                  <Minus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                                 </button>
-                                <span className="w-8 text-center font-mono-num text-sm font-semibold text-zinc-900">
+                                <span className="flex-1 text-center font-mono-num text-xs sm:text-sm font-bold text-zinc-900">
                                   {plainCartEntry.quantity}
                                 </span>
                                 <button
                                   type="button"
-                                  aria-label={`Increase ${item.name}`}
+                                  aria-label={`Increase ${product.name}`}
                                   onClick={() => updateCartQty(plainCartEntry.cartItemId, 1)}
-                                  className="min-w-[38px] min-h-[38px] rounded-lg bg-[#991B1B] text-white flex items-center justify-center hover:bg-[#7F1D1D]"
+                                  className="min-w-[34px] sm:min-w-[36px] min-h-[34px] sm:min-h-[36px] rounded-lg bg-[#991B1B] text-white flex items-center justify-center hover:bg-[#7F1D1D] shrink-0"
                                 >
-                                  <Plus className="w-4 h-4" />
+                                  <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                                 </button>
                               </div>
                             )}
@@ -2617,7 +3533,388 @@ export function CustomerPortal({
                 </div>
               )}
             </section>
+
+            {/* Official BUHKARI HOUSE Menu (All Published & Available Admin Dishes) */}
+            {publishedAvailableAdminDishes.length > 0 && (
+              <section id="official-menu" className="space-y-5 pt-2">
+                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-2xl md:text-3xl font-bold text-zinc-900">
+                      BUHKARI HOUSE Official Menu
+                    </h2>
+                    <p className="text-sm text-zinc-500 mt-1">
+                      All published official house dishes prepared directly by BUHKARI HOUSE · Cash on Delivery
+                    </p>
+                  </div>
+                  <span className="text-xs font-semibold text-zinc-500 font-mono-num">
+                    {filteredOfficialAdminDishes.length} dish
+                    {filteredOfficialAdminDishes.length === 1 ? '' : 'es'}
+                  </span>
+                </div>
+
+                {filteredOfficialAdminDishes.length === 0 ? (
+                  <div className="bg-white border border-zinc-200 rounded-2xl p-6 text-center">
+                    <p className="text-sm text-zinc-500">
+                      No official BUHKARI HOUSE dishes match the active search or category filter.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-4 lg:gap-5">
+                    {filteredOfficialAdminDishes.map((item) => {
+                      const totalQtyInCart = getItemCartQty(item.id);
+                      const hasCustomizations = productHasActiveCustomizations(item);
+                      const activeGroupCount = hasCustomizations
+                        ? getActiveCustomizationGroups(item).length
+                        : 0;
+                      const plainCartEntry = !hasCustomizations ? getPlainCartItem(item.id) : null;
+                      const modalEntry: FeaturedCatalogEntry = {
+                        key: `admin_official_${item.id}`,
+                        source: 'admin',
+                        listing: null,
+                        product: item,
+                        store: null,
+                        enrichedItem: item,
+                        displayStoreName: FLAGSHIP_STORE_NAME,
+                        isStoreOpen: true,
+                      };
+
+                      return (
+                        <article
+                          key={item.id}
+                          className="min-w-0 bg-white border border-zinc-200/90 rounded-2xl shadow-sm overflow-hidden flex flex-col transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setSelectedFeaturedDish(modalEntry)}
+                            className="relative w-full text-left focus:outline-none group overflow-hidden bg-zinc-100"
+                          >
+                            <FoodImage
+                              src={item.imageUrl}
+                              alt={item.name}
+                              aspectClass="aspect-square"
+                              className="group-hover:scale-[1.03] transition-transform duration-300"
+                            />
+                          </button>
+
+                          <div className="p-3 sm:p-4 flex-1 flex flex-col justify-between gap-2.5 sm:gap-3 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedFeaturedDish(modalEntry)}
+                              className="space-y-1 text-left focus:outline-none group min-w-0"
+                            >
+                              <div className="flex items-center gap-1 text-[10px] sm:text-[11px] font-semibold text-[#991B1B] min-w-0">
+                                <Store className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{FLAGSHIP_STORE_NAME}</span>
+                                <span className="text-[9px] font-bold uppercase tracking-wider text-zinc-500 shrink-0">
+                                  · Official
+                                </span>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-1.5 text-[10px] sm:text-[11px] leading-tight">
+                                <span className="font-semibold uppercase tracking-wide text-zinc-500 truncate">
+                                  {item.category}
+                                </span>
+                                <span className="font-bold shrink-0 text-emerald-700">
+                                  Available
+                                </span>
+                              </div>
+
+                              <h3 className="text-[13px] sm:text-[15px] font-bold text-zinc-900 group-hover:text-[#991B1B] transition-colors leading-snug line-clamp-2">
+                                {item.name}
+                              </h3>
+
+                              <p className="text-[11px] sm:text-xs text-zinc-500 leading-relaxed line-clamp-2">
+                                {item.description ||
+                                  'Official BUHKARI HOUSE specialty prepared fresh to order.'}
+                              </p>
+
+                              {(item.servingSize || hasCustomizations) && (
+                                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pt-0.5 text-[10px] sm:text-[11px] text-zinc-400">
+                                  {item.servingSize && (
+                                    <span className="truncate max-w-full">{item.servingSize}</span>
+                                  )}
+                                  {item.servingSize && hasCustomizations && (
+                                    <span aria-hidden="true">·</span>
+                                  )}
+                                  {hasCustomizations && (
+                                    <span className="text-amber-700 font-semibold truncate">
+                                      Customizable ({activeGroupCount})
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </button>
+
+                            <div className="pt-2.5 border-t border-zinc-100 flex flex-col gap-2 min-w-0">
+                              <div className="flex items-baseline justify-between gap-1.5 min-w-0">
+                                <span className="font-mono-num text-sm sm:text-base font-bold text-zinc-900 truncate">
+                                  {formatPHP(item.price)}
+                                </span>
+                                {hasCustomizations && (
+                                  <span className="text-[10px] text-zinc-400 shrink-0">
+                                    Base price
+                                  </span>
+                                )}
+                              </div>
+
+                              {hasCustomizations ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleAddOfficialAdminDish(item)}
+                                  className="w-full min-h-[38px] sm:min-h-[40px] px-2.5 py-2 rounded-xl bg-[#141416] text-white text-xs sm:text-sm font-semibold hover:bg-[#991B1B] transition-colors flex items-center justify-center gap-1.5"
+                                >
+                                  <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                  <span className="truncate">
+                                    {totalQtyInCart > 0
+                                      ? `Customize (${totalQtyInCart})`
+                                      : 'Customize'}
+                                  </span>
+                                </button>
+                              ) : !plainCartEntry ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleAddOfficialAdminDish(item)}
+                                  className="w-full min-h-[38px] sm:min-h-[40px] px-2.5 py-2 rounded-xl bg-[#141416] text-white text-xs sm:text-sm font-semibold hover:bg-[#991B1B] transition-colors flex items-center justify-center gap-1.5"
+                                >
+                                  <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                                  <span>Add to Cart</span>
+                                </button>
+                              ) : (
+                                <div className="w-full flex items-center justify-between gap-1 bg-zinc-100 rounded-xl p-1">
+                                  <button
+                                    type="button"
+                                    aria-label={`Decrease ${item.name}`}
+                                    onClick={() => updateCartQty(plainCartEntry.cartItemId, -1)}
+                                    className="min-w-[34px] sm:min-w-[36px] min-h-[34px] sm:min-h-[36px] rounded-lg bg-white text-zinc-900 flex items-center justify-center border border-zinc-200 hover:bg-zinc-50 shrink-0"
+                                  >
+                                    <Minus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                                  </button>
+                                  <span className="flex-1 text-center font-mono-num text-xs sm:text-sm font-bold text-zinc-900">
+                                    {plainCartEntry.quantity}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Increase ${item.name}`}
+                                    onClick={() => updateCartQty(plainCartEntry.cartItemId, 1)}
+                                    className="min-w-[34px] sm:min-w-[36px] min-h-[34px] sm:min-h-[36px] rounded-lg bg-[#991B1B] text-white flex items-center justify-center hover:bg-[#7F1D1D] shrink-0"
+                                  >
+                                    <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Dish Details & Kitchen / Seller Info Modal */}
+            {selectedFeaturedDish && (
+              <div
+                className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+                onClick={() => setSelectedFeaturedDish(null)}
+              >
+                <div
+                  className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl overflow-hidden shadow-2xl max-h-[90vh] flex flex-col"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="relative aspect-[4/3] w-full bg-zinc-100 shrink-0 overflow-hidden">
+                    <FoodImage
+                      src={selectedFeaturedDish.product.imageUrl}
+                      alt={selectedFeaturedDish.product.name}
+                      aspectClass="w-full h-full"
+                      className={
+                        !selectedFeaturedDish.product.isAvailable
+                          ? 'brightness-75 grayscale-[35%]'
+                          : ''
+                      }
+                    />
+                    {!selectedFeaturedDish.product.isAvailable && (
+                      <div className="absolute inset-0 bg-black/45 flex items-center justify-center">
+                        <span className="px-4 py-1.5 rounded-lg bg-[#991B1B] text-white text-xs font-extrabold uppercase tracking-widest border border-white/25">
+                          SOLD OUT
+                        </span>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedFeaturedDish(null)}
+                      aria-label="Close dish details"
+                      className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/60 hover:bg-black/80 text-white flex items-center justify-center"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-5 overflow-y-auto space-y-4">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold uppercase tracking-wide text-zinc-500">
+                          {selectedFeaturedDish.product.category}
+                        </span>
+                        <span
+                          className={`font-bold ${
+                            selectedFeaturedDish.product.isAvailable
+                              ? 'text-emerald-700'
+                              : 'text-[#991B1B] uppercase'
+                          }`}
+                        >
+                          {selectedFeaturedDish.product.isAvailable ? 'Available' : 'Sold Out'}
+                        </span>
+                      </div>
+                      <h3 className="font-display text-xl font-bold text-zinc-900">
+                        {selectedFeaturedDish.product.name}
+                      </h3>
+                      <div className="flex items-baseline gap-2">
+                        <span className="font-mono-num text-lg font-bold text-[#991B1B]">
+                          {formatPHP(selectedFeaturedDish.product.price)}
+                        </span>
+                        {selectedFeaturedDish.product.servingSize && (
+                          <span className="text-xs text-zinc-500">
+                            · {selectedFeaturedDish.product.servingSize}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-sm text-zinc-600 leading-relaxed pt-1">
+                        {selectedFeaturedDish.product.description ||
+                          (selectedFeaturedDish.source === 'admin'
+                            ? 'Freshly prepared to order by BUHKARI HOUSE Official Kitchen.'
+                            : 'Freshly prepared to order by our approved Bailen partner store.')}
+                      </p>
+                    </div>
+
+                    {/* Kitchen / Seller Information Card */}
+                    {selectedFeaturedDish.source === 'admin' ? (
+                      <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3.5 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-11 h-11 rounded-xl overflow-hidden border border-zinc-200 bg-white shrink-0">
+                            <img
+                              src={BRAND_LOGO_URL}
+                              alt={FLAGSHIP_STORE_NAME}
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-zinc-900 truncate">
+                              {FLAGSHIP_STORE_NAME}
+                            </p>
+                            <p className="text-xs text-zinc-500 truncate">
+                              Official Kitchen · {BAILEN_MUNICIPALITY}, {BAILEN_PROVINCE}
+                            </p>
+                            <p className="text-[11px] font-semibold mt-0.5 text-emerald-700">
+                              Open for Delivery · Cash on Delivery (COD)
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      selectedFeaturedDish.store && (
+                        <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3.5 flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-11 h-11 rounded-xl overflow-hidden border border-zinc-200 bg-white shrink-0">
+                              <FoodImage
+                                src={selectedFeaturedDish.store.logoUrl}
+                                alt={selectedFeaturedDish.store.name}
+                                aspectClass="w-full h-full"
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-sm font-bold text-zinc-900 truncate">
+                                {selectedFeaturedDish.store.name}
+                              </p>
+                              <p className="text-xs text-zinc-500 truncate">
+                                Brgy. {selectedFeaturedDish.store.barangay}, Bailen
+                                {selectedFeaturedDish.store.operatingHours
+                                  ? ` · ${selectedFeaturedDish.store.operatingHours}`
+                                  : ''}
+                              </p>
+                              <p
+                                className={`text-[11px] font-semibold mt-0.5 ${
+                                  selectedFeaturedDish.isStoreOpen
+                                    ? 'text-emerald-700'
+                                    : 'text-[#991B1B]'
+                                }`}
+                              >
+                                {selectedFeaturedDish.isStoreOpen
+                                  ? 'Open for Delivery'
+                                  : 'Currently Closed'}
+                              </p>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const targetStoreId = selectedFeaturedDish.store!.storeId;
+                              setSelectedFeaturedDish(null);
+                              setActiveStorefrontId(targetStoreId);
+                            }}
+                            className="px-3 py-2 rounded-xl bg-white hover:bg-zinc-100 border border-zinc-200 text-xs font-semibold text-zinc-900 whitespace-nowrap shrink-0"
+                          >
+                            Visit Store
+                          </button>
+                        </div>
+                      )
+                    )}
+
+                    {/* Action Button */}
+                    <div className="pt-1">
+                      {!selectedFeaturedDish.product.isAvailable ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full min-h-[44px] rounded-xl bg-zinc-200 text-zinc-500 text-sm font-extrabold uppercase tracking-wider cursor-not-allowed"
+                        >
+                          SOLD OUT
+                        </button>
+                      ) : !selectedFeaturedDish.isStoreOpen ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full min-h-[44px] rounded-xl bg-zinc-200 text-zinc-500 text-sm font-semibold cursor-not-allowed"
+                        >
+                          Store Currently Closed
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const entry = selectedFeaturedDish;
+                            setSelectedFeaturedDish(null);
+                            if (entry.source === 'admin') {
+                              handleAddOfficialAdminDish(entry.enrichedItem);
+                            } else if (entry.store) {
+                              handleAddVendorProduct(entry.product as VendorProduct, entry.store);
+                            }
+                          }}
+                          className="w-full min-h-[44px] rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
+                        >
+                          {productHasActiveCustomizations(selectedFeaturedDish.enrichedItem) ? (
+                            <>
+                              <SlidersHorizontal className="w-4 h-4 text-amber-300" />
+                              <span>Customize &amp; Add to Cart</span>
+                            </>
+                          ) : (
+                            <>
+                              <Plus className="w-4 h-4" />
+                              <span>
+                                Add to Cart · {formatPHP(selectedFeaturedDish.product.price)}
+                              </span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
+          )
         )}
 
         {/* ================= CART & CHECKOUT VIEW (DELIVERY ONLY + COD ONLY) ================= */}
@@ -2629,6 +3926,7 @@ export function CustomerPortal({
                   Delivery Checkout
                 </h1>
                 <p className="text-sm text-zinc-500 mt-1">
+                  Ordering from <strong className="text-zinc-900">{activeCartStoreName}</strong> ·
                   Delivery Only · Cash on Delivery (COD)
                 </p>
               </div>
@@ -2682,13 +3980,14 @@ export function CustomerPortal({
                     <div className="divide-y divide-zinc-100">
                       {cart.map((entry) => {
                         const { menuItem, quantity, cartItemId } = entry;
+                        const itemSoldOut = isCartEntrySoldOut(entry);
                         const unitPrice = entry.customizedUnitPrice ?? menuItem.price;
                         const basePrice = entry.basePrice ?? menuItem.price;
                         const addOnTotal = entry.addOnTotal ?? 0;
                         const lineTotal = roundMoney(unitPrice * quantity);
 
                         return (
-                          <div key={cartItemId} className="py-4 space-y-2.5">
+                          <div key={cartItemId} className={`py-4 space-y-2.5 ${itemSoldOut ? 'opacity-75' : ''}`}>
                             <div className="flex items-start gap-3.5">
                               <FoodImage
                                 src={menuItem.imageUrl}
@@ -2697,9 +3996,16 @@ export function CustomerPortal({
                               />
                               <div className="flex-1 min-w-0">
                                 <div className="flex items-start justify-between gap-2">
-                                  <p className="text-sm font-bold text-zinc-900 leading-snug">
-                                    {menuItem.name}
-                                  </p>
+                                  <div className="min-w-0">
+                                    <p className="text-sm font-bold text-zinc-900 leading-snug">
+                                      {menuItem.name}
+                                    </p>
+                                    {itemSoldOut && (
+                                      <p className="text-[11px] font-extrabold uppercase tracking-wide text-[#991B1B] mt-0.5">
+                                        SOLD OUT · Remove to continue
+                                      </p>
+                                    )}
+                                  </div>
                                   <span className="font-mono-num text-sm font-bold text-zinc-900 shrink-0">
                                     {formatPHP(lineTotal)}
                                   </span>
@@ -2761,9 +4067,10 @@ export function CustomerPortal({
                                 </span>
                                 <button
                                   type="button"
+                                  disabled={itemSoldOut}
                                   aria-label={`Add one ${menuItem.name}`}
                                   onClick={() => updateCartQty(cartItemId, 1)}
-                                  className="min-w-[36px] min-h-[36px] rounded-lg border border-zinc-200 flex items-center justify-center hover:bg-zinc-50"
+                                  className="min-w-[36px] min-h-[36px] rounded-lg border border-zinc-200 flex items-center justify-center hover:bg-zinc-50 disabled:opacity-35 disabled:cursor-not-allowed"
                                 >
                                   <Plus className="w-3.5 h-3.5" />
                                 </button>
@@ -3263,6 +4570,15 @@ export function CustomerPortal({
                       </div>
                     )}
 
+                    {soldOutCartItems.length > 0 && (
+                      <div className="bg-red-50 border border-red-200 rounded-xl p-3 text-xs text-[#991B1B] flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>
+                          Remove sold-out item(s) ({soldOutCartItems.map((e) => e.menuItem.name).join(', ')}) from your bag before placing your order.
+                        </span>
+                      </div>
+                    )}
+
                     {checkoutError && (
                       <div className="bg-red-50 border border-red-200 rounded-xl p-3 text-xs text-[#991B1B] flex items-start gap-2">
                         <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -3274,6 +4590,7 @@ export function CustomerPortal({
                       type="button"
                       disabled={
                         submittingOrder ||
+                        soldOutCartItems.length > 0 ||
                         !user ||
                         !selectedCheckoutBarangayId ||
                         !selectedAddress ||
@@ -3430,7 +4747,7 @@ export function CustomerPortal({
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {orders.map((order) => {
-                      const meta = ORDER_STATUS_META[order.status];
+                      const unifiedStage = resolveUnifiedOrderStage(order);
                       const canCustomerCancel = order.status === 'placed';
                       return (
                         <div
@@ -3451,6 +4768,7 @@ export function CustomerPortal({
                                   {order.orderNumber}
                                 </p>
                                 <p className="text-xs text-zinc-500 mt-0.5">
+                                  {order.storeName ? `${order.storeName} · ` : ''}
                                   {formatDateTime(order.createdAt)} · Cash on Delivery
                                 </p>
                               </div>
@@ -3463,7 +4781,7 @@ export function CustomerPortal({
                                     : 'text-[#991B1B]'
                                 }`}
                               >
-                                {meta.label}
+                                {unifiedStage.label}
                               </span>
                             </div>
 
@@ -3581,8 +4899,17 @@ export function CustomerPortal({
                   profile?.mobileNumber || user.phoneNumber || selectedAddress?.mobileNumber || ''
                 }
                 customerEmail={user.email || ''}
+                customerPhotoUrl={profile?.photoURL || user.photoURL || ''}
                 conversation={conversation}
+                storeConversations={storeConversations}
+                approvedStores={approvedStores}
                 orders={orders}
+                initialTarget={activeStoreChatTarget}
+                onClearInitialTarget={() => setActiveStoreChatTarget(null)}
+                onOpenStore={(storeId) => {
+                  setActiveStorefrontId(storeId);
+                  setActiveTab('menu');
+                }}
                 onError={(title, body) => showToast(title, body, 'error')}
               />
             )}
@@ -3724,37 +5051,62 @@ export function CustomerPortal({
                 {/* Install BUHKARI HOUSE App (Chrome PWA) */}
                 <PWAInstallButton variant="card" />
 
-                {/* Role Portals (Rendered strictly when authorized) */}
-                {(isAdmin || isRider) && (
-                  <section className="bg-[#141416] text-white rounded-2xl p-5 space-y-3">
-                    <div className="flex items-center gap-2 text-xs text-amber-300 font-medium">
-                      <ShieldCheck className="w-4 h-4" />
-                      <span>Authorized Operations Access</span>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => onSwitchPortal('admin')}
-                          className="min-h-[48px] px-4 py-3 rounded-xl bg-white text-[#141416] text-sm font-bold hover:bg-zinc-100 transition-colors flex items-center justify-between"
-                        >
-                          <span>Open Admin Dashboard</span>
-                          <ChevronRight className="w-4 h-4" />
-                        </button>
-                      )}
-                      {isRider && (
-                        <button
-                          type="button"
-                          onClick={() => onSwitchPortal('rider')}
-                          className="min-h-[48px] px-4 py-3 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#B91C1C] transition-colors flex items-center justify-between"
-                        >
-                          <span>Open Rider Delivery Portal</span>
-                          <ChevronRight className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
-                  </section>
-                )}
+                {/* Role Portals & Bailen Store Partner Access */}
+                <section className="bg-[#141416] text-white rounded-2xl p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-xs text-amber-300 font-medium">
+                    <Store className="w-4 h-4" />
+                    <span>Bailen Marketplace &amp; Operations</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {isApprovedSeller ? (
+                      <button
+                        type="button"
+                        onClick={() => onSwitchPortal('seller')}
+                        className="min-h-[48px] px-4 py-3 rounded-xl bg-emerald-600 text-white text-sm font-bold hover:bg-emerald-500 transition-colors flex items-center justify-between"
+                      >
+                        <span>Open Seller Dashboard</span>
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openStoreRegistrationModal(
+                            sellerApplications.length > 0 ? 'tracking' : 'form'
+                          )
+                        }
+                        className="min-h-[48px] px-4 py-3 rounded-xl bg-amber-500 text-zinc-950 text-sm font-bold hover:bg-amber-400 transition-colors flex items-center justify-between"
+                      >
+                        <span>
+                          {sellerApplications.length > 0
+                            ? 'Track Store Application'
+                            : 'Register Your Store'}
+                        </span>
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    )}
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => onSwitchPortal('admin')}
+                        className="min-h-[48px] px-4 py-3 rounded-xl bg-white text-[#141416] text-sm font-bold hover:bg-zinc-100 transition-colors flex items-center justify-between"
+                      >
+                        <span>Open Admin Dashboard</span>
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    )}
+                    {isRider && (
+                      <button
+                        type="button"
+                        onClick={() => onSwitchPortal('rider')}
+                        className="min-h-[48px] px-4 py-3 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#B91C1C] transition-colors flex items-center justify-between"
+                      >
+                        <span>Open Rider Delivery Portal</span>
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </section>
 
                 {/* Safe Migration Card for Existing Legacy Phone-Only Accounts */}
                 {isLegacyPhoneOnlyUser && (
@@ -4263,9 +5615,12 @@ export function CustomerPortal({
           >
             <div className="relative">
               <MessageSquare className="w-5 h-5" />
-              {unreadMessagesCount > 0 && (
-                <span className="absolute -top-1.5 -right-2.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
-                  {unreadMessagesCount > 99 ? '99+' : unreadMessagesCount}
+              {unreadMessagesBadgeLabel && (
+                <span
+                  aria-label={`${unreadMessagesCount} unread message${unreadMessagesCount === 1 ? '' : 's'}`}
+                  className="absolute -top-1.5 -right-2.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white ring-2 ring-white font-mono-num text-[10px] font-bold leading-none flex items-center justify-center shadow-xs"
+                >
+                  {unreadMessagesBadgeLabel}
                 </span>
               )}
             </div>
@@ -4794,6 +6149,60 @@ export function CustomerPortal({
         />
       )}
 
+      {/* Bailen Store Owner Registration & Application Tracking Modal */}
+      <StoreRegistrationModal
+        open={storeRegModalOpen}
+        initialView={storeRegInitialView}
+        onClose={() => setStoreRegModalOpen(false)}
+        onRequireAuth={() =>
+          openCustomerSignIn(
+            'Sign in or create a customer account to register your Bailen food store.',
+            'login'
+          )
+        }
+        onOpenSellerDashboard={() => onSwitchPortal('seller')}
+      />
+
+      {/* Single-Store Cart Enforcement Confirmation Modal */}
+      {pendingStoreSwitch && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-zinc-200 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                <Store className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="font-display text-lg font-bold text-zinc-900">
+                  Start a New Delivery Bag?
+                </h3>
+                <p className="text-xs sm:text-sm text-zinc-600 leading-relaxed">
+                  Your bag currently has items from{' '}
+                  <strong>{pendingStoreSwitch.currentStoreName}</strong>. Orders can only contain
+                  dishes from one Bailen store at a time. Replace your bag with{' '}
+                  <strong>{pendingStoreSwitch.nextStoreName}</strong>?
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingStoreSwitch(null)}
+                className="px-4 py-2 rounded-xl border border-zinc-300 text-xs sm:text-sm font-semibold text-zinc-700 hover:bg-zinc-50"
+              >
+                Keep Current Bag
+              </button>
+              <button
+                type="button"
+                onClick={pendingStoreSwitch.onConfirm}
+                className="px-4 py-2 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs sm:text-sm font-semibold"
+              >
+                Switch Store &amp; Add
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Customer Pending Order Cancellation Modal */}
       {cancelOrderTarget && (
         <div
@@ -4890,6 +6299,7 @@ function OrderDetailView({
   cancelling: boolean;
 }) {
   const currentMeta = ORDER_STATUS_META[order.status];
+  const unifiedStage = resolveUnifiedOrderStage(order);
   const isCancelled = order.status === 'cancelled';
   const canCustomerCancel = order.status === 'placed';
 
@@ -4927,8 +6337,13 @@ function OrderDetailView({
                   : 'text-[#991B1B]'
               }`}
             >
-              {currentMeta.label}
+              {unifiedStage.label}
             </p>
+            {order.riderDeliveryStage && order.status !== 'cancelled' && (
+              <p className="text-xs text-zinc-500 mt-0.5">
+                {unifiedStage.pickupDeliveryStatusLabel}
+              </p>
+            )}
           </div>
         </div>
 

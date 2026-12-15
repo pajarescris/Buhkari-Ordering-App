@@ -15,6 +15,8 @@ import { sanitizeStr } from './catalog';
 import { normalizeCustomizationGroups } from './customization';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
+  FLAGSHIP_STORE_ID,
+  FLAGSHIP_STORE_NAME,
   MENU_CATEGORIES,
   type AdSlide,
   type MenuCategoryItem,
@@ -41,9 +43,14 @@ export function getDefaultCategoryItems(): MenuCategoryItem[] {
   }));
 }
 
-function normalizeFirestoreMenuItem(id: string, raw: Record<string, unknown>): MenuItem {
+export function normalizeFirestoreMenuItem(id: string, raw: Record<string, unknown>): MenuItem {
+  const sortOrder = Number(raw.sortOrder ?? 10);
+  const featuredSortOrder = Number(raw.featuredSortOrder ?? sortOrder ?? 10);
   return {
     id: String(raw.id || id),
+    createdBy: 'admin',
+    storeId: FLAGSHIP_STORE_ID,
+    storeName: String(raw.storeName || FLAGSHIP_STORE_NAME),
     name: String(raw.name || ''),
     category: String(raw.category || 'Bukhari'),
     description: String(raw.description || ''),
@@ -51,8 +58,11 @@ function normalizeFirestoreMenuItem(id: string, raw: Record<string, unknown>): M
     servingSize: String(raw.servingSize || 'Good for 1'),
     imageUrl: String(raw.imageUrl || ''),
     isAvailable: Boolean(raw.isAvailable ?? true),
+    isPublished: raw.isPublished === undefined ? true : Boolean(raw.isPublished),
     isFeatured: Boolean(raw.isFeatured ?? false),
-    sortOrder: Number(raw.sortOrder ?? 10),
+    featuredVisible: raw.featuredVisible === undefined ? true : Boolean(raw.featuredVisible),
+    featuredSortOrder: Number.isFinite(featuredSortOrder) ? featuredSortOrder : 10,
+    sortOrder: Number.isFinite(sortOrder) ? sortOrder : 10,
     customizationEnabled: Boolean(raw.customizationEnabled),
     customizationGroups: normalizeCustomizationGroups(raw.customizationGroups),
     createdAt: (raw.createdAt as MenuItem['createdAt']) ?? null,
@@ -171,7 +181,15 @@ export async function saveMenuItemToFirestore(item: MenuItem): Promise<void> {
   const path = `menuItems/${item.id}`;
   const docRef = doc(db, 'menuItems', item.id);
   const cleanCategory = sanitizeStr(item.category, 40);
+  const safeSortOrder = Math.max(0, Math.min(10000, Math.floor(Number(item.sortOrder ?? 10))));
+  const safeFeaturedOrder = Math.max(
+    0,
+    Math.min(10000, Math.floor(Number(item.featuredSortOrder ?? safeSortOrder)))
+  );
   const mutableFields = {
+    createdBy: 'admin' as const,
+    storeId: FLAGSHIP_STORE_ID,
+    storeName: FLAGSHIP_STORE_NAME,
     name: sanitizeStr(item.name, 100),
     category: cleanCategory.length >= 2 ? cleanCategory : 'Bukhari',
     description: sanitizeStr(item.description, 300),
@@ -179,8 +197,11 @@ export async function saveMenuItemToFirestore(item: MenuItem): Promise<void> {
     servingSize: sanitizeStr(item.servingSize || 'Good for 1', 60) || 'Good for 1',
     imageUrl: sanitizeStr(item.imageUrl || '', 500),
     isAvailable: Boolean(item.isAvailable),
+    isPublished: item.isPublished !== false,
     isFeatured: Boolean(item.isFeatured),
-    sortOrder: Math.max(0, Math.min(10000, Math.floor(Number(item.sortOrder ?? 10)))),
+    featuredVisible: item.featuredVisible !== false,
+    featuredSortOrder: safeFeaturedOrder,
+    sortOrder: safeSortOrder,
     customizationEnabled: Boolean(item.customizationEnabled),
     customizationGroups: normalizeCustomizationGroups(item.customizationGroups),
     updatedAt: serverTimestamp(),
@@ -200,6 +221,45 @@ export async function saveMenuItemToFirestore(item: MenuItem): Promise<void> {
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function updateAdminMenuItemFields(
+  itemId: string,
+  patch: Partial<
+    Pick<MenuItem, 'isAvailable' | 'isPublished' | 'isFeatured' | 'featuredVisible' | 'featuredSortOrder'>
+  >
+): Promise<void> {
+  const path = `menuItems/${itemId}`;
+  const payload: Record<string, unknown> = {
+    createdBy: 'admin',
+    storeId: FLAGSHIP_STORE_ID,
+    storeName: FLAGSHIP_STORE_NAME,
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.isAvailable !== undefined) payload.isAvailable = Boolean(patch.isAvailable);
+  if (patch.isPublished !== undefined) payload.isPublished = Boolean(patch.isPublished);
+  if (patch.isFeatured !== undefined) payload.isFeatured = Boolean(patch.isFeatured);
+  if (patch.featuredVisible !== undefined) payload.featuredVisible = Boolean(patch.featuredVisible);
+  if (patch.featuredSortOrder !== undefined) {
+    payload.featuredSortOrder = Math.max(
+      0,
+      Math.min(10000, Math.floor(Number(patch.featuredSortOrder)))
+    );
+  }
+
+  try {
+    await updateDoc(doc(db, 'menuItems', itemId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function reorderAdminFeaturedDishes(orderedIds: string[]): Promise<void> {
+  await Promise.all(
+    orderedIds.map((itemId, idx) =>
+      updateAdminMenuItemFields(itemId, { featuredSortOrder: (idx + 1) * 10 })
+    )
+  );
 }
 
 export async function deleteMenuItemFromFirestore(itemId: string): Promise<void> {

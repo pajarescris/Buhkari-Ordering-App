@@ -501,6 +501,48 @@ export async function ensureOrderNotification(
 }
 
 /**
+ * Ensures a deterministic, deduplicated customer notification in Firestore NOTIFICATIONS
+ * for granular rider milestones (arrived_at_store, picked_up, on_the_way, arrived_at_customer, delivered).
+ */
+export async function ensureRiderStageCustomerNotification(params: {
+  order: Pick<Order, 'id' | 'orderNumber' | 'customerId'>;
+  stageKey: string;
+  canonicalOrderStatus: OrderStatus;
+  title: string;
+  message: string;
+}): Promise<boolean> {
+  const { order, stageKey, canonicalOrderStatus, title, message } = params;
+  if (!order.customerId || !order.id) return false;
+
+  const notifId = makeValidDocId(`ord_${order.id}_stg_${stageKey}`);
+  const ref = doc(db, 'NOTIFICATIONS', notifId);
+  const safeOrderId = sanitizeStr(order.id, FIELD_LIMITS.id);
+
+  try {
+    await setDoc(ref, {
+      notificationId: notifId,
+      customerId: makeValidDocId(order.customerId),
+      orderId: safeOrderId,
+      title: sanitizeStr(title, FIELD_LIMITS.notificationTitle),
+      message: sanitizeStr(message, FIELD_LIMITS.notificationMessage),
+      type: 'order' as NotificationType,
+      notificationType: 'order' as NotificationType,
+      orderStatus: normalizeNotificationOrderStatus(canonicalOrderStatus),
+      relatedOrderId: safeOrderId,
+      relatedPromotionId: '',
+      actionTarget: 'orders' as NotificationActionTarget,
+      isRead: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (error) {
+    console.warn(`Rider stage customer notification note (${stageKey}):`, error);
+    return false;
+  }
+}
+
+/**
  * Dispatches a deduplicated server-side FCM push notification for a verified order status change.
  * Safe to invoke from Admin or Active Rider after Firestore status persistence succeeds.
  */

@@ -7,6 +7,7 @@ import { CustomerPortal } from './components/CustomerPortal';
 import { AdminPortal } from './components/AdminPortal';
 import { AdminLoginPage } from './components/AdminLoginPage';
 import { RiderPortal } from './components/RiderPortal';
+import { SellerDashboard } from './components/SellerDashboard';
 import { OfflineStatusBanner } from './components/PWAInstallButton';
 import { BRAND_LOGO_URL } from './lib/catalog';
 import { apiRequest, isNativeBundledApp, isTransientNetworkError } from './lib/api';
@@ -201,6 +202,8 @@ function BuhkariHouseShell() {
       ? 'BUHKARI Rider Portal'
       : route.section === 'admin'
       ? 'BUHKARI Admin Panel'
+      : route.section === 'seller'
+      ? 'BUHKARI Seller Dashboard'
       : 'BUHKARI HOUSE Delivery';
 
     let manifestLink = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
@@ -239,6 +242,8 @@ function BuhkariHouseShell() {
       navigate('/admin');
     } else if (next === 'rider') {
       navigate('/rider/dashboard');
+    } else if (next === 'seller') {
+      navigate('/seller');
     } else {
       navigate('/');
     }
@@ -304,6 +309,8 @@ function BuhkariHouseShell() {
         />
       ) : isAdminOnlyBuild() ? (
         <AdminLoginPage />
+      ) : route.section === 'seller' ? (
+        <SellerDashboard onSwitchPortal={handleSwitchPortal} />
       ) : (
         <CustomerPortal
           menuItems={menuItems}

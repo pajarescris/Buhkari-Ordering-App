@@ -24,3 +24,77 @@
 10. **Shadow Field Injection on Settings**: Customer A attempts `create` on `CUSTOMER_NOTIFICATION_SETTINGS/customer_A` including ghost field `isAdmin: true`.
 11. **Unverified Email Admin Spoof**: Caller with `email: 'pajareschristopher@gmail.com'` and `email_verified: false` attempts `list` on `CONVERSATIONS`.
 12. **Array Overflow / Value Poisoning on Promotion**: Admin attempts `create` on `PROMOTIONS/promo_big` with `targetCustomerIds.size() > 100` or invalid `targetAudience`.
+
+## 3. Multi-Vendor Marketplace Security Invariants & Adversarial Payloads
+
+### Data Invariants
+8. **Admin-Only Store Approval & Featured Governance (`stores`, `storeApplications`)**: Applicants can only submit new `stores` and `storeApplications` with `approvalStatus == 'PENDING'`, `isActive == false`, `isFeatured == false`, `featuredActive == false`, and `ownerUid == request.auth.uid`. Only verified Admins can approve, reject, suspend, deactivate, reactivate, or feature a store.
+9. **Seller Role Escalation Lock (`users`)**: Customers can NEVER set `role: 'seller'` or `sellerStatus: 'APPROVED'` on `/users/{uid}`. Only verified Admins may assign the `seller` role upon approving a store.
+10. **Strict Store Isolation for Products, Categories & Orders (`products`, `categories`, `orders`)**: A seller can ONLY create, update, or delete `products` and `categories` belonging to their own `APPROVED` and `isActive == true` store (`store.ownerUid == request.auth.uid`). A seller can ONLY read and update `orders` where `storeOwnerUid == request.auth.uid` and only through permitted preparation steps (`confirmed`, `preparing`, `ready_for_delivery`, or `cancelled` while unshipped).
+11. **Private Seller Notifications & Store Messages (`notifications`, `storeMessages`)**: Sellers can only read their own `notifications` (`recipientUid == request.auth.uid`) and messages for their own store (`storeOwnerUid == request.auth.uid`).
+12. **Verified Multi-Vendor Order Creation**: Orders placed for a vendor store MUST verify via `get()` that the target store exists, is `APPROVED`, `isActive == true`, `isOpen == true`, and not `temporaryClosure == true`, and that `items[0]` belongs to that exact `storeId`.
+
+### Marketplace Adversarial Payloads (Must All Return `PERMISSION_DENIED`)
+13. **Self-Approval on Create**: Customer A creates `/stores/store_hack` with `approvalStatus: 'APPROVED'`, `isActive: true`, or `isFeatured: true`.
+14. **Seller Self-Approval on Update**: Pending store owner attempts `update` on `/stores/store_1` changing `approvalStatus` from `'PENDING'` to `'APPROVED'` or `isFeatured` to `true`.
+15. **Self-Role Escalation**: Customer A updates `/users/customer_A` setting `role: 'seller'`.
+16. **Cross-Store Product Tampering**: Approved Seller A attempts `update` or `delete` on `/products/prod_B` belonging to Seller B's store.
+17. **Unapproved Seller Product Creation**: Pending or Suspended store owner attempts `create` on `/products/prod_1` before Admin approval.
+18. **Cross-Store Order Snooping**: Approved Seller A attempts `get` or `list` on `/orders` belonging to Seller B (`storeOwnerUid == seller_B`).
+19. **Seller Forging Delivered / COD Collected**: Approved Seller A attempts `update` on their own store order setting `status: 'delivered'` or `paymentStatus: 'collected'`.
+20. **Cross-Store Featured Tampering**: Approved Seller A attempts `update` on `/stores/store_A` setting `featuredPriority: 1` or `featuredActive: true`.
+
+## 4. Customer-to-Seller Real-Time Messaging Invariants & Adversarial Payloads
+
+### Data Invariants
+13. **Participant-Only Conversation Isolation (`conversations`)**: Only the owning customer (`customerId == request.auth.uid`), the store owner (`storeOwnerUid == request.auth.uid`), or a verified Admin (`isAdmin()`) may read a conversation. New conversations may ONLY be created by verified authenticated customers targeting a store whose `stores/{storeId}` document exists with `approvalStatus == 'APPROVED'` and `isActive == true`, and `storeOwnerUid` MUST match `store.ownerUid`.
+14. **Atomic, Immutable Private Messages (`messages`)**: Every message MUST have `senderUid == request.auth.uid`, `createdAt == request.time`, `isRead == false`, `deliveryStatus == 'sent'`, `readAtMs == 0`, and an existing/atomic parent `conversations/{conversationId}` (`existsAfter`). Customers can only message approved, active stores (`senderRole == 'customer'`, `recipientUid == storeOwnerUid`). Sellers can only reply to conversations belonging to their own approved, active store (`senderRole == 'seller'`, `recipientUid == customerId`). Once created, `content`, `senderUid`, `recipientUid`, `storeId`, and `createdAt` are strictly immutable; only the recipient (or Admin) may update delivery/read receipt fields (`deliveryStatus`, `isRead`, `deliveredAtMs`, `readAtMs`).
+15. **Participant Membership Records (`messageParticipants`)**: Strictly two participant documents exist per conversation (customer & seller). Only the conversation participants or Admin can read/update their unread counts and read timestamps.
+16. **Push Notification Integrity (`notifications`)**: Verified customers can create `customer_message` notifications strictly for an approved store's `ownerUid`. Approved active sellers can create `seller_message` notifications strictly for the `customerId` of a valid conversation belonging to their own store. Recipients can only read/update `isRead` on their own notifications.
+
+### Messaging Adversarial Payloads (Must All Return `PERMISSION_DENIED`)
+21. **Cross-Store Seller Snooping (`conversations`)**: Approved Seller A attempts `get` or `list` on Seller B's customer conversations.
+22. **Cross-Customer Message Snooping (`messages`)**: Customer A attempts `get` or `list` on messages belonging to Customer B.
+23. **Messaging Pending/Suspended Store**: Customer A attempts `create` on `/conversations/conv_pending_custA` for a store whose `approvalStatus != 'APPROVED'` or `isActive != true`.
+24. **Sender UID Spoofing**: Customer A attempts `create` on `/messages/msg_spoof` with `senderUid: 'seller_uid'` or `senderRole: 'seller'`.
+25. **Message Content Tampering on Read Update**: Recipient attempts `update` on `/messages/msg_1` modifying `content` alongside `isRead: true`.
+26. **Self Read-Receipt Forgery**: Sender attempts `update` on their own outbound message setting `deliveryStatus: 'read'` and `isRead: true`.
+27. **Unauthorized Seller Notification Spoofing**: Seller A attempts `create` on `/notifications/notif_spoof` with `type: 'seller_message'` targeting a customer who has no conversation with Seller A's store.
+
+## 5. Seller Wallet & Withdrawal Management Invariants & Adversarial Payloads
+
+### Data Invariants
+17. **Atomic Balance Governance (`sellerWallets`)**: Sellers can ONLY `get` or `list` their own wallet (`sellerUid == request.auth.uid`) and can NEVER `create`, `update`, or `delete` any wallet document. Verified Admins (`isAdmin()`) have full governance. Active assigned Riders (`isActiveRider()`) may ONLY atomically credit `availableBalance`, `totalEarnings`, and `totalCommissionPaid` (never modifying `pendingBalance`, `totalWithdrawals`, or `walletStatus`) when paired in the same Firestore transaction with a brand-new, deterministic `walletTransactions/earn_${orderId}_${sellerUid}` document (`!exists(earnTx) && existsAfter(earnTx)`) tied to their delivered + COD-collected order (`order.status == 'delivered'`, `order.paymentStatus == 'collected'`, `order.codCollectedBy == request.auth.uid`), bounded strictly by `earnTx.amount <= order.subtotal`. All balances MUST remain non-negative (`>= 0`).
+18. **Immutable Financial Ledger (`walletTransactions`)**: Once created by Admin, Cloud Functions, or an active rider's verified COD collection, transaction records cannot be updated or deleted (`allow update, delete: if false`). Sellers can only read their own transactions (`sellerUid == request.auth.uid`). Deterministic transaction IDs (`earn_${orderId}_${sellerUid}`, `comm_${orderId}_${sellerUid}`) guarantee duplicate order credits are impossible at the database layer.
+19. **Rider Payment Collection & Reconciliation (`rider_cod_collections`)**: Riders can ONLY create collection records for their own delivered assigned orders with `collectionStatus == 'collected'` and `reconciliationStatus == 'pending_verification'`. Riders can NEVER alter `reconciliationStatus` to `'verified'` or modify existing collection records; Admin verifies physical cash remittance separately without double-crediting already-settled wallets.
+20. **Two-Stage Withdrawal Governance (`withdrawalRequests`)**: Approved, active sellers with an active wallet and sufficient `availableBalance` can ONLY create a `pending` withdrawal request for their own UID. Sellers can never update or delete withdrawal requests. Only verified Admins / Cloud Functions can transition statuses: `pending -> processing` (Approve & reserve funds; strictly forbidden from jumping straight to `paid`), `processing -> paid` (requires non-empty `payoutReference` and `paidByAdminUid`), or `pending/processing -> rejected` (requires `rejectionReason` >= 4 chars and refunds reserved funds). Terminal states (`paid`, `rejected`) are permanently locked.
+21. **Protected Payout Accounts & KYC (`sellerPayoutAccounts`)**: Readable ONLY by the owning seller or Admin (`list` restricted to Admin). Sellers can register/update their GCash/Bank details and upload KYC documents, but can NEVER set `kycStatus` to `'verified'` or `'rejected'`.
+22. **Immutable Admin Audit Trail (`walletAuditLogs`)**: Strictly Admin-only read/create, with `allow update, delete: if false`.
+
+### Wallet Adversarial Payloads (Must All Return `PERMISSION_DENIED`)
+28. **Seller Direct Balance Forgery**: Approved Seller A attempts `update` on `/sellerWallets/seller_A` increasing `availableBalance` from `0` to `50000`.
+29. **Unauthorized / Duplicate / Inflated Rider Credit Attack**: Active Rider attempts to (a) credit `/sellerWallets/seller_A` without an atomic brand-new `earn_${orderId}_${sellerUid}` transaction for a delivered+collected order assigned to them, (b) credit an amount exceeding `order.subtotal`, (c) replay the same `orderId` for a duplicate credit, or (d) alter `reconciliationStatus` to `'verified'` on `/rider_cod_collections/ord_1`.
+30. **Cross-Seller Wallet Snooping**: Seller A attempts `get` or `list` on `/sellerWallets/seller_B` or `/walletTransactions` belonging to Seller B.
+31. **Unapproved / Suspended Seller Withdrawal**: Suspended Seller A attempts `create` on `/withdrawalRequests/wdr_1`.
+32. **Over-Balance Withdrawal Spoof**: Seller A with `availableBalance: 200` attempts `create` on `/withdrawalRequests/wdr_over` with `requestedAmount: 1000`.
+33. **Seller Self-Approving Withdrawal**: Seller A attempts `create` on `/withdrawalRequests/wdr_paid` with `status: 'paid'` or `update` on an existing request.
+34. **Skipping Approval Directly to Paid**: Admin attempts `update` on a `pending` withdrawal request setting `status: 'paid'` directly without moving through `processing` first, or setting `status: 'paid'` without a `payoutReference`.
+35. **Ledger Tampering / Deletion**: Any user (including Admin via client SDK) attempts `update` or `delete` on `/walletTransactions/tx_1` or `/walletAuditLogs/log_1`.
+36. **Self-KYC Verification Spoof**: Seller A attempts `update` on `/sellerPayoutAccounts/seller_A` setting `kycStatus: 'verified'`.
+
+## 6. Admin Commission Management Invariants & Adversarial Payloads
+
+### Data Invariants
+23. **Admin-Only Commission Rate Governance (`sellerCommissionSettings`)**: Only verified Admins (`isAdmin()`) may create or update per-seller commission percentages, default/custom overrides, or `commissionEnabled` toggles. Sellers and riders can NEVER modify or delete commission settings (`allow delete: if false`). Sellers can only read their own commission configuration (`sellerUid == request.auth.uid`).
+24. **Immutable Commission Ledger (`commissionTransactions`)**: Once recorded, commission deduction (`comm_${orderId}_${sellerUid}`) and reversal (`commrev_${orderId}_${sellerUid}`) entries can NEVER be updated or deleted (`allow update, delete: if false`). Deterministic document IDs guarantee commission can only be deducted once per order and reversed at most once per order.
+25. **Atomic Rider Commission Pairing**: Active Riders may ONLY create a `commissionTransactions/comm_${orderId}_${sellerUid}` deduction document atomically alongside `walletTransactions/comm_${orderId}_${sellerUid}` (`existsAfter`) for their own delivered + COD-collected order, strictly bounded by `commissionAmount <= grossFoodSubtotal` (excluding delivery fees).
+26. **Order Reversal Governance**: Only verified Admins or Cloud Functions can create `commission_refund` wallet transactions and `commrev_${orderId}_${sellerUid}` reversal entries when an eligible order is cancelled or refunded.
+
+### Commission Management Adversarial Payloads (Must All Return `PERMISSION_DENIED`)
+37. **Seller Modifying Own Commission Rate**: Approved Seller A attempts `create` or `update` on `/sellerCommissionSettings/seller_A` setting `commissionEnabled: false` or `customCommissionRatePercent: 0`.
+38. **Seller Modifying Default Platform Commission**: Approved Seller A attempts `update` on `/walletSettings/default` setting `commissionRatePercent: 0`.
+39. **Duplicate Commission Deduction or Tampering**: Any client attempts `update` or `delete` on `/commissionTransactions/comm_ord1_sellerA`.
+40. **Cross-Seller Commission Snooping**: Seller A attempts `get` or `list` on `/sellerCommissionSettings/seller_B` or `/commissionTransactions` belonging to Seller B.
+41. **Rider Forging Commission Reversal**: Active Rider attempts `create` on `/commissionTransactions/commrev_ord1_sellerA` with `entryType: 'reversal'`.
+
+

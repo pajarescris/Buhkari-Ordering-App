@@ -41,6 +41,9 @@ self.addEventListener('push', (event) => {
         relatedPromotionId: data.relatedPromotionId || '',
         customerId: data.customerId || '',
         notificationId: data.notificationId || '',
+        conversationId: data.conversationId || '',
+        storeId: data.storeId || '',
+        portal: data.portal || '',
       },
     })
   );
@@ -54,14 +57,26 @@ self.addEventListener('notificationclick', (event) => {
   const promotionId = data.relatedPromotionId || '';
   const customerId = data.customerId || '';
   const notificationId = data.notificationId || '';
+  const conversationId = data.conversationId || '';
+  const storeId = data.storeId || '';
+  const portal = data.portal || (tab === 'seller' || tab === 'seller_messages' ? 'seller' : 'customer');
 
   const params = new URLSearchParams();
-  if (tab) params.set('tab', tab);
+  if (tab === 'seller_messages') {
+    params.set('tab', 'messages');
+  } else if (tab === 'customer_messages') {
+    params.set('tab', 'messages');
+  } else if (tab) {
+    params.set('tab', tab);
+  }
   if (orderId) params.set('orderId', orderId);
   if (promotionId) params.set('promotionId', promotionId);
   if (customerId) params.set('customerId', customerId);
+  if (conversationId) params.set('conversationId', conversationId);
+  if (storeId) params.set('storeId', storeId);
 
-  const targetUrl = params.toString() ? `/?${params.toString()}` : '/';
+  const basePath = portal === 'seller' ? '/seller' : '/';
+  const targetUrl = params.toString() ? `${basePath}?${params.toString()}` : basePath;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
@@ -74,6 +89,9 @@ self.addEventListener('notificationclick', (event) => {
             promotionId: promotionId || undefined,
             customerId: customerId || undefined,
             notificationId: notificationId || undefined,
+            conversationId: conversationId || undefined,
+            storeId: storeId || undefined,
+            portal: portal || undefined,
           });
           return client.focus();
         }

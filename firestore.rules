@@ -8,7 +8,7 @@ service cloud.firestore {
 
     // === Global Hardened Primitives ===
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.matches('^[a-zA-Z0-9_\\-]{1,128}$');
     }
 
     function incoming() {
@@ -58,8 +58,8 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isBootstrappedAdmin() || (
-        isVerifiedEmailSignedIn() &&
+      return isVerifiedEmailSignedIn() && (
+        request.auth.token.email.lower() == 'pajareschristopher@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -78,6 +78,522 @@ service cloud.firestore {
       return hasCustomerEmailSignedIn() &&
         exists(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))) &&
         isActiveRiderData(get(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))).data);
+    }
+
+    function isApprovedActiveStoreData(storeData) {
+      return 'ownerUid' in storeData &&
+        storeData.ownerUid == request.auth.uid &&
+        'approvalStatus' in storeData &&
+        storeData.approvalStatus == 'APPROVED' &&
+        'isActive' in storeData &&
+        storeData.isActive == true;
+    }
+
+    function isApprovedActiveStoreOwner(storeId) {
+      return isVerifiedSignedIn() &&
+        isValidId(storeId) &&
+        exists(/databases/$(database)/documents/stores/$(storeId)) &&
+        isApprovedActiveStoreData(get(/databases/$(database)/documents/stores/$(storeId)).data);
+    }
+
+    function isOrderOwnedBySellerForCustomer(orderData, customerId) {
+      return 'storeOwnerUid' in orderData &&
+        orderData.storeOwnerUid == request.auth.uid &&
+        'customerId' in orderData &&
+        orderData.customerId == customerId;
+    }
+
+    function isDeliveredOrderForActiveRider(orderData) {
+      return 'riderId' in orderData &&
+        orderData.riderId == emailToId(request.auth.token.email) &&
+        'status' in orderData &&
+        orderData.status == 'delivered';
+    }
+
+    function isAssignedRiderOrderFor(orderId, recipientField, recipientUid) {
+      let ord = get(/databases/$(database)/documents/orders/$(orderId)).data;
+      return ord.riderId == emailToId(request.auth.token.email) &&
+        ord[recipientField] == recipientUid;
+    }
+
+    function isConversationAfterMatch(convId, storeId, customerUid) {
+      let c = getAfter(/databases/$(database)/documents/conversations/$(convId)).data;
+      return c.storeId == storeId && c.customerId == customerUid;
+    }
+
+    function isDeliveredCollectedOrderDataForActiveRider(orderData) {
+      return isDeliveredOrderForActiveRider(orderData) &&
+        'paymentStatus' in orderData &&
+        orderData.paymentStatus == 'collected' &&
+        'codCollectedBy' in orderData &&
+        orderData.codCollectedBy == request.auth.uid;
+    }
+
+    function isValidDeliveredCollectedOrderForRider(orderId) {
+      return isValidId(orderId) &&
+        isActiveRider() &&
+        exists(/databases/$(database)/documents/orders/$(orderId)) &&
+        isDeliveredCollectedOrderDataForActiveRider(
+          get(/databases/$(database)/documents/orders/$(orderId)).data
+        );
+    }
+
+    function isValidRiderCodTransactionForOrder(txData, txId, orderData) {
+      return isDeliveredCollectedOrderDataForActiveRider(orderData) &&
+        'subtotal' in orderData &&
+        orderData.subtotal is number &&
+        orderData.subtotal > 0 &&
+        txData.grossAmount > 0 &&
+        txData.grossAmount <= orderData.subtotal + 0.01 &&
+        txData.commissionDeduction <= txData.grossAmount + 0.01 &&
+        (
+          (
+            txData.type == 'order_earnings' &&
+            txId == 'earn_' + txData.orderId + '_' + txData.sellerUid &&
+            txData.amount > 0 &&
+            txData.amount <= txData.grossAmount + 0.01
+          ) ||
+          (
+            txData.type == 'commission_deduction' &&
+            txId == 'comm_' + txData.orderId + '_' + txData.sellerUid &&
+            txData.amount <= 0 &&
+            txData.amount >= -txData.grossAmount - 0.01
+          )
+        );
+    }
+
+    function isValidRiderWalletTransactionCreate(txData, txId) {
+      return isActiveRider() &&
+        txData.authorizedSource == 'rider_cod_collection' &&
+        txData.authorizedByUid == request.auth.uid &&
+        txData.status == 'completed' &&
+        isValidId(txData.orderId) &&
+        isApprovedActiveStoreForOwner(txData.storeId, txData.sellerUid) &&
+        exists(/databases/$(database)/documents/orders/$(txData.orderId)) &&
+        isValidRiderCodTransactionForOrder(
+          txData,
+          txId,
+          get(/databases/$(database)/documents/orders/$(txData.orderId)).data
+        );
+    }
+
+    function isValidRiderCommissionTransactionCreate(commData, commissionId) {
+      return isActiveRider() &&
+        commData.entryType == 'deduction' &&
+        commData.status == 'paid' &&
+        commData.authorizedSource == 'rider_cod_collection' &&
+        commData.authorizedByUid == request.auth.uid &&
+        isValidId(commData.orderId) &&
+        commissionId == 'comm_' + commData.orderId + '_' + commData.sellerUid &&
+        commData.walletTransactionId == commissionId &&
+        commData.commissionAmount >= 0 &&
+        commData.commissionAmount <= commData.grossFoodSubtotal + 0.01 &&
+        isApprovedActiveStoreForOwner(commData.storeId, commData.sellerUid) &&
+        isValidDeliveredCollectedOrderForRider(commData.orderId) &&
+        existsAfter(/databases/$(database)/documents/walletTransactions/$(commissionId));
+    }
+
+    function isValidRiderWalletCreditFromEarnTx(walletData, prevData, sellerUid, isCreate, earnTx) {
+      return earnTx.sellerUid == sellerUid &&
+        earnTx.type == 'order_earnings' &&
+        earnTx.authorizedSource == 'rider_cod_collection' &&
+        earnTx.authorizedByUid == request.auth.uid &&
+        earnTx.status == 'completed' &&
+        earnTx.amount > 0 &&
+        (
+          isCreate
+            ? (
+                walletData.availableBalance >= earnTx.amount - 0.01 &&
+                walletData.availableBalance <= earnTx.amount + 0.01 &&
+                walletData.pendingBalance == 0 &&
+                walletData.totalEarnings >= earnTx.amount - 0.01 &&
+                walletData.totalEarnings <= earnTx.amount + 0.01 &&
+                walletData.totalWithdrawals == 0 &&
+                walletData.totalCommissionPaid >= earnTx.commissionDeduction - 0.01 &&
+                walletData.totalCommissionPaid <= earnTx.commissionDeduction + 0.01
+              )
+            : (
+                walletData.pendingBalance == prevData.pendingBalance &&
+                walletData.totalWithdrawals == prevData.totalWithdrawals &&
+                walletData.walletStatus == prevData.walletStatus &&
+                walletData.suspensionReason == prevData.suspensionReason &&
+                walletData.availableBalance >= prevData.availableBalance &&
+                walletData.availableBalance <= prevData.availableBalance + earnTx.amount + 0.01 &&
+                walletData.totalEarnings >= prevData.totalEarnings &&
+                walletData.totalEarnings <= prevData.totalEarnings + earnTx.amount + 0.01 &&
+                walletData.totalCommissionPaid >= prevData.totalCommissionPaid &&
+                walletData.totalCommissionPaid <= prevData.totalCommissionPaid + earnTx.commissionDeduction + 0.01
+              )
+        );
+    }
+
+    function isAtomicRiderWalletCredit(walletData, prevData, sellerUid, isCreate) {
+      return isActiveRider() &&
+        walletData.lastTransactionId.matches('^earn_[a-zA-Z0-9_-]+$') &&
+        !exists(/databases/$(database)/documents/walletTransactions/$(walletData.lastTransactionId)) &&
+        existsAfter(/databases/$(database)/documents/walletTransactions/$(walletData.lastTransactionId)) &&
+        isValidRiderWalletCreditFromEarnTx(
+          walletData,
+          prevData,
+          sellerUid,
+          isCreate,
+          getAfter(/databases/$(database)/documents/walletTransactions/$(walletData.lastTransactionId)).data
+        );
+    }
+
+    function defaultFeaturedPlanPrice(planKey) {
+      return planKey == '1d' ? 20
+        : planKey == '3d' ? 50
+        : planKey == '7d' ? 100
+        : planKey == '14d' ? 180
+        : planKey == '15d' ? 190
+        : 350;
+    }
+
+    function featuredPlanDurationDays(planKey) {
+      return planKey == '1d' ? 1
+        : planKey == '3d' ? 3
+        : planKey == '7d' ? 7
+        : planKey == '14d' ? 14
+        : planKey == '15d' ? 15
+        : planKey == '30d' ? 30
+        : 0;
+    }
+
+    function isValidFeaturedPlanKey(planKey) {
+      return planKey in ['1d', '3d', '7d', '14d', '15d', '30d'];
+    }
+
+    function featuredPlanPriceInData(settingsData, planKey) {
+      return 'plans' in settingsData && planKey in settingsData.plans
+        ? settingsData.plans[planKey].price
+        : defaultFeaturedPlanPrice(planKey);
+    }
+
+    function featuredPlanEnabledInData(settingsData, planKey) {
+      return settingsData.paidSlotsEnabled == true && (
+        !('plans' in settingsData) ||
+        !(planKey in settingsData.plans) ||
+        settingsData.plans[planKey].enabled == true
+      );
+    }
+
+    function effectiveFeaturedPlanPrice(planKey) {
+      return !isValidFeaturedPlanKey(planKey)
+        ? 999999999
+        : exists(/databases/$(database)/documents/featuredMenuSettings/default)
+          ? featuredPlanPriceInData(
+              get(/databases/$(database)/documents/featuredMenuSettings/default).data,
+              planKey
+            )
+          : defaultFeaturedPlanPrice(planKey);
+    }
+
+    function isFeaturedPlanEnabled(planKey) {
+      return isValidFeaturedPlanKey(planKey) && (
+        !exists(/databases/$(database)/documents/featuredMenuSettings/default) ||
+        featuredPlanEnabledInData(
+          get(/databases/$(database)/documents/featuredMenuSettings/default).data,
+          planKey
+        )
+      );
+    }
+
+    function isValidSellerFeaturedProductData(productData, storeId, sellerUid) {
+      return 'ownerUid' in productData &&
+        productData.ownerUid == sellerUid &&
+        'storeId' in productData &&
+        productData.storeId == storeId;
+    }
+
+    function isValidSellerFeaturedProduct(productId, storeId, sellerUid) {
+      return isValidId(productId) &&
+        exists(/databases/$(database)/documents/products/$(productId)) &&
+        isValidSellerFeaturedProductData(
+          get(/databases/$(database)/documents/products/$(productId)).data,
+          storeId,
+          sellerUid
+        );
+    }
+
+    function walletTopUp(data) {
+      return ('topUpBalance' in data && data.topUpBalance is number) ? data.topUpBalance : 0;
+    }
+
+    function walletPromoSpent(data) {
+      return ('totalPromoSpent' in data && data.totalPromoSpent is number) ? data.totalPromoSpent : 0;
+    }
+
+    function isValidFeaturedDebitMath(walletData, prevData, prevTopUp, payData) {
+      return prevTopUp >= payData.amount &&
+        math.abs(payData.previousBalance - prevTopUp) <= 0.01 &&
+        math.abs(payData.newBalance - walletData.topUpBalance) <= 0.01 &&
+        math.abs(walletData.topUpBalance - (prevTopUp - payData.amount)) <= 0.01 &&
+        (!('totalPromoSpent' in walletData) || math.abs(walletData.totalPromoSpent - (walletPromoSpent(prevData) + payData.amount)) <= 0.01);
+    }
+
+    function isValidFeaturedDebitFromPayment(walletData, prevData, sellerUid, payData) {
+      return payData.sellerUid == sellerUid &&
+        payData.storeId == prevData.storeId &&
+        payData.status == 'completed' &&
+        payData.authorizedSource == 'featured_menu_payment' &&
+        'planKey' in payData &&
+        isFeaturedPlanEnabled(payData.planKey) &&
+        math.abs(payData.amount - effectiveFeaturedPlanPrice(payData.planKey)) <= 0.01 &&
+        'topUpBalance' in walletData &&
+        walletData.availableBalance == prevData.availableBalance &&
+        isValidFeaturedDebitMath(walletData, prevData, walletTopUp(prevData), payData);
+    }
+
+    function isAtomicSellerFeaturedFeeDebit(walletData, prevData, sellerUid) {
+      return isOwner(sellerUid) &&
+        prevData.walletStatus == 'active' &&
+        isApprovedActiveStoreOwner(prevData.storeId) &&
+        walletData.lastTransactionId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
+        !exists(/databases/$(database)/documents/walletTransactions/$(walletData.lastTransactionId)) &&
+        !exists(/databases/$(database)/documents/featuredMenuPayments/$(walletData.lastTransactionId)) &&
+        existsAfter(/databases/$(database)/documents/walletTransactions/$(walletData.lastTransactionId)) &&
+        existsAfter(/databases/$(database)/documents/featuredMenuPayments/$(walletData.lastTransactionId)) &&
+        isValidFeaturedDebitFromPayment(
+          walletData,
+          prevData,
+          sellerUid,
+          getAfter(/databases/$(database)/documents/featuredMenuPayments/$(walletData.lastTransactionId)).data
+        );
+    }
+
+    function isValidTransferDelta(deltaEarning, deltaTopUp, inTx) {
+      return deltaEarning > 0 &&
+        deltaTopUp > 0 &&
+        math.abs(deltaEarning - deltaTopUp) <= 0.01 &&
+        inTx.type == 'earning_to_topup_in' &&
+        math.abs(inTx.amount - deltaTopUp) <= 0.01;
+    }
+
+    function isAtomicSellerEarningToTopUpTransfer(walletData, prevData, sellerUid) {
+      return isOwner(sellerUid) &&
+        prevData.walletStatus == 'active' &&
+        isApprovedActiveStoreOwner(prevData.storeId) &&
+        walletData.lastTransactionId.matches('^xin_[a-zA-Z0-9_-]+$') &&
+        'topUpBalance' in walletData &&
+        !exists(/databases/$(database)/documents/walletTransactions/$(walletData.lastTransactionId)) &&
+        existsAfter(/databases/$(database)/documents/walletTransactions/$(walletData.lastTransactionId)) &&
+        isValidTransferDelta(
+          prevData.availableBalance - walletData.availableBalance,
+          walletData.topUpBalance - walletTopUp(prevData),
+          getAfter(/databases/$(database)/documents/walletTransactions/$(walletData.lastTransactionId)).data
+        );
+    }
+
+    function isValidSellerTransferTxCreate(txData, txId) {
+      return isVerifiedSignedIn() &&
+        txData.sellerUid == request.auth.uid &&
+        txData.status == 'completed' &&
+        txData.authorizedSource == 'seller_earning_transfer' &&
+        txData.authorizedByUid == request.auth.uid &&
+        txData.commissionDeduction == 0 &&
+        'idempotencyKey' in txData &&
+        isValidId(txData.idempotencyKey) &&
+        isApprovedActiveStoreOwner(txData.storeId) &&
+        getAfter(/databases/$(database)/documents/sellerWallets/$(request.auth.uid)).data.lastTransactionId == 'xin_' + txData.idempotencyKey &&
+        (
+          (
+            txId == 'xout_' + txData.idempotencyKey &&
+            txData.type == 'earning_to_topup_out' &&
+            txData.amount < 0 &&
+            math.abs(txData.amount + txData.grossAmount) <= 0.01 &&
+            txData.previousBalance >= txData.grossAmount &&
+            math.abs(txData.newBalance - (txData.previousBalance - txData.grossAmount)) <= 0.01
+          ) ||
+          (
+            txId == 'xin_' + txData.idempotencyKey &&
+            txData.type == 'earning_to_topup_in' &&
+            txData.amount > 0 &&
+            math.abs(txData.amount - txData.grossAmount) <= 0.01 &&
+            math.abs(txData.newBalance - (txData.previousBalance + txData.grossAmount)) <= 0.01
+          )
+        );
+    }
+
+    function isValidSellerFeaturedWalletTxFromPayment(txData, payData) {
+      return payData.sellerUid == request.auth.uid &&
+        'planKey' in payData &&
+        isFeaturedPlanEnabled(payData.planKey) &&
+        math.abs(txData.amount + payData.amount) <= 0.01 &&
+        math.abs(txData.grossAmount - payData.amount) <= 0.01 &&
+        txData.previousBalance >= payData.amount &&
+        math.abs(txData.newBalance - (txData.previousBalance - payData.amount)) <= 0.01;
+    }
+
+    function isValidSellerFeaturedWalletTxCreate(txData, txId) {
+      return isVerifiedSignedIn() &&
+        txId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
+        txData.sellerUid == request.auth.uid &&
+        txData.type == 'featured_menu_fee' &&
+        txData.status == 'completed' &&
+        txData.authorizedSource == 'featured_menu_payment' &&
+        txData.authorizedByUid == request.auth.uid &&
+        txData.commissionDeduction == 0 &&
+        isApprovedActiveStoreOwner(txData.storeId) &&
+        existsAfter(/databases/$(database)/documents/featuredMenuPayments/$(txId)) &&
+        getAfter(/databases/$(database)/documents/sellerWallets/$(request.auth.uid)).data.lastTransactionId == txId &&
+        isValidSellerFeaturedWalletTxFromPayment(
+          txData,
+          getAfter(/databases/$(database)/documents/featuredMenuPayments/$(txId)).data
+        );
+    }
+
+    function isValidSellerFeaturedPaymentCreate(payData, paymentId) {
+      return isVerifiedSignedIn() &&
+        paymentId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
+        payData.sellerUid == request.auth.uid &&
+        payData.walletTransactionId == paymentId &&
+        payData.authorizedSource == 'featured_menu_payment' &&
+        payData.status == 'completed' &&
+        payData.featuredId == 'paid_' + request.auth.uid + '_' + payData.productId &&
+        'subscriptionId' in payData &&
+        payData.subscriptionId.matches('^fmsub_[a-zA-Z0-9_-]+$') &&
+        'planKey' in payData &&
+        isFeaturedPlanEnabled(payData.planKey) &&
+        'durationDays' in payData &&
+        payData.durationDays == featuredPlanDurationDays(payData.planKey) &&
+        math.abs(payData.amount - effectiveFeaturedPlanPrice(payData.planKey)) <= 0.01 &&
+        payData.previousBalance >= payData.amount &&
+        math.abs(payData.newBalance - (payData.previousBalance - payData.amount)) <= 0.01 &&
+        isApprovedActiveStoreOwner(payData.storeId) &&
+        isValidSellerFeaturedProduct(payData.productId, payData.storeId, request.auth.uid) &&
+        existsAfter(/databases/$(database)/documents/walletTransactions/$(paymentId)) &&
+        existsAfter(/databases/$(database)/documents/featuredDishSubscriptions/$(payData.subscriptionId)) &&
+        existsAfter(/databases/$(database)/documents/featuredDishes/$(payData.featuredId)) &&
+        getAfter(/databases/$(database)/documents/sellerWallets/$(request.auth.uid)).data.lastTransactionId == paymentId;
+    }
+
+    function isApproxDurationFrom(baseTime, targetTime, days) {
+      return targetTime >= baseTime + duration.value(days, 'd') - duration.value(30, 'm') &&
+        targetTime <= baseTime + duration.value(days, 'd') + duration.value(30, 'm');
+    }
+
+    function isValidFeaturedRenewalExpiration(data, prevSubData) {
+      return prevSubData.sellerUid == request.auth.uid &&
+        prevSubData.featuredId == data.featuredId &&
+        prevSubData.productId == data.productId &&
+        (
+          prevSubData.expiresAt > request.time
+            ? (
+                data.activatedAt == prevSubData.expiresAt &&
+                isApproxDurationFrom(prevSubData.expiresAt, data.expiresAt, data.durationDays)
+              )
+            : (
+                data.activatedAt == request.time &&
+                isApproxDurationFrom(request.time, data.expiresAt, data.durationDays)
+              )
+        );
+    }
+
+    function isValidSellerFeaturedSubscriptionCreate(data, subId) {
+      return isVerifiedSignedIn() &&
+        subId.matches('^fmsub_[a-zA-Z0-9_-]+$') &&
+        data.sellerUid == request.auth.uid &&
+        data.featuredId == 'paid_' + request.auth.uid + '_' + data.productId &&
+        isFeaturedPlanEnabled(data.planKey) &&
+        data.durationDays == featuredPlanDurationDays(data.planKey) &&
+        math.abs(data.amountPaid - effectiveFeaturedPlanPrice(data.planKey)) <= 0.01 &&
+        data.paymentId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
+        data.walletTransactionId == data.paymentId &&
+        data.status == 'active' &&
+        data.notified24hSent == false &&
+        data.notified1hSent == false &&
+        data.notifiedExpiredSent == false &&
+        data.purchasedAt == request.time &&
+        isApprovedActiveStoreOwner(data.storeId) &&
+        isValidSellerFeaturedProduct(data.productId, data.storeId, request.auth.uid) &&
+        (
+          data.isRenewal == false
+            ? (
+                data.previousSubscriptionId == '' &&
+                data.activatedAt == request.time &&
+                isApproxDurationFrom(request.time, data.expiresAt, data.durationDays)
+              )
+            : (
+                data.previousSubscriptionId == ''
+                  ? (
+                      exists(/databases/$(database)/documents/featuredDishes/$(data.featuredId)) &&
+                      data.activatedAt == request.time &&
+                      isApproxDurationFrom(request.time, data.expiresAt, data.durationDays)
+                    )
+                  : (
+                      isValidId(data.previousSubscriptionId) &&
+                      exists(/databases/$(database)/documents/featuredDishSubscriptions/$(data.previousSubscriptionId)) &&
+                      isValidFeaturedRenewalExpiration(
+                        data,
+                        get(/databases/$(database)/documents/featuredDishSubscriptions/$(data.previousSubscriptionId)).data
+                      )
+                    )
+              )
+        ) &&
+        existsAfter(/databases/$(database)/documents/featuredMenuPayments/$(data.paymentId)) &&
+        existsAfter(/databases/$(database)/documents/walletTransactions/$(data.paymentId)) &&
+        getAfter(/databases/$(database)/documents/sellerWallets/$(request.auth.uid)).data.lastTransactionId == data.paymentId;
+    }
+
+    function isValidSellerFreeFeaturedDishWrite(data, featuredId) {
+      return isVerifiedSignedIn() &&
+        featuredId == 'free_' + request.auth.uid &&
+        data.sellerUid == request.auth.uid &&
+        data.slotType == 'free' &&
+        data.status == 'approved' &&
+        data.feePaid == 0 &&
+        data.paymentId == '' &&
+        data.moderationReason == '' &&
+        data.moderatedByAdminUid == '' &&
+        (!('expiresAtMs' in data) || data.expiresAtMs == 0) &&
+        (!('subscriptionStatus' in data) || data.subscriptionStatus == 'free') &&
+        isApprovedActiveStoreOwner(data.storeId) &&
+        isValidSellerFeaturedProduct(data.productId, data.storeId, request.auth.uid);
+    }
+
+    function isValidSellerPaidFeaturedDishWithSub(data, featuredId, subData) {
+      return subData.sellerUid == request.auth.uid &&
+        subData.featuredId == featuredId &&
+        subData.productId == data.productId &&
+        subData.paymentId == data.paymentId &&
+        subData.planKey == data.planKey &&
+        subData.durationDays == data.durationDays &&
+        subData.expiresAt == data.expiresAt &&
+        data.feePaid >= subData.amountPaid - 0.01 &&
+        data.feePaid <= subData.amountPaid + 0.01;
+    }
+
+    function isValidSellerPaidFeaturedDishAtomicWrite(data, featuredId) {
+      return isVerifiedSignedIn() &&
+        featuredId == 'paid_' + request.auth.uid + '_' + data.productId &&
+        data.sellerUid == request.auth.uid &&
+        data.slotType == 'paid' &&
+        data.status == 'approved' &&
+        'activeSubscriptionId' in data &&
+        data.activeSubscriptionId.matches('^fmsub_[a-zA-Z0-9_-]+$') &&
+        'planKey' in data &&
+        isFeaturedPlanEnabled(data.planKey) &&
+        'durationDays' in data &&
+        data.durationDays == featuredPlanDurationDays(data.planKey) &&
+        'subscriptionStatus' in data &&
+        data.subscriptionStatus in ['active', 'renewed'] &&
+        'expiresAt' in data &&
+        data.expiresAt is timestamp &&
+        data.paymentId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
+        data.moderationReason == '' &&
+        data.moderatedByAdminUid == '' &&
+        isApprovedActiveStoreOwner(data.storeId) &&
+        isValidSellerFeaturedProduct(data.productId, data.storeId, request.auth.uid) &&
+        existsAfter(/databases/$(database)/documents/featuredDishSubscriptions/$(data.activeSubscriptionId)) &&
+        existsAfter(/databases/$(database)/documents/featuredMenuPayments/$(data.paymentId)) &&
+        existsAfter(/databases/$(database)/documents/walletTransactions/$(data.paymentId)) &&
+        getAfter(/databases/$(database)/documents/sellerWallets/$(request.auth.uid)).data.lastTransactionId == data.paymentId &&
+        isValidSellerPaidFeaturedDishWithSub(
+          data,
+          featuredId,
+          getAfter(/databases/$(database)/documents/featuredDishSubscriptions/$(data.activeSubscriptionId)).data
+        );
     }
 
     function isStringBetween(val, minLen, maxLen) {
@@ -133,10 +649,9 @@ service cloud.firestore {
     // === Validation Blueprints (Existing Entities) ===
 
     function isValidUserProfile(data, userId) {
-      return data.keys().hasAll(['uid', 'displayName', 'email', 'mobileNumber', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'uid', 'displayName', 'email', 'mobileNumber',
-          'role', 'accountStatus', 'photoURL', 'defaultAddressId',
+          'role', 'accountStatus', 'storeId', 'sellerStatus', 'photoURL', 'defaultAddressId',
           'welcome_message_shown',
           'createdAt', 'updatedAt'
         ]) &&
@@ -145,8 +660,10 @@ service cloud.firestore {
         isStringBetween(data.displayName, 1, 100) &&
         isStringBetween(data.email, 0, 160) &&
         isStringBetween(data.mobileNumber, 0, 20) &&
-        (!('role' in data) || data.role in ['customer', 'admin', 'rider']) &&
+        (!('role' in data) || data.role in ['customer', 'admin', 'rider', 'seller']) &&
         (!('accountStatus' in data) || data.accountStatus in ['active', 'suspended']) &&
+        (!('storeId' in data) || isStringBetween(data.storeId, 0, 128)) &&
+        (!('sellerStatus' in data) || data.sellerStatus in ['', 'PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED', 'INACTIVE']) &&
         (!('photoURL' in data) || isStringBetween(data.photoURL, 0, 500)) &&
         (!('defaultAddressId' in data) || isStringBetween(data.defaultAddressId, 0, 128)) &&
         (!('welcome_message_shown' in data) || data.welcome_message_shown is bool) &&
@@ -155,12 +672,7 @@ service cloud.firestore {
     }
 
     function isValidDeliveryAddress(data, userId, addressId) {
-      return data.keys().hasAll([
-          'id', 'userId', 'label', 'fullName', 'mobileNumber',
-          'province', 'city', 'barangay', 'streetAddress', 'landmark',
-          'instructions', 'isDefault', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'id', 'userId', 'label', 'fullName', 'mobileNumber',
           'province', 'city', 'barangay', 'streetAddress', 'houseNumber', 'landmark',
           'instructions', 'latitude', 'longitude', 'mapAddress', 'locationConfirmed',
@@ -189,19 +701,19 @@ service cloud.firestore {
     }
 
     function isValidMenuItem(data, itemId) {
-      return data.keys().hasAll([
-          'id', 'name', 'category', 'description', 'price',
-          'servingSize', 'imageUrl', 'isAvailable', 'isFeatured',
-          'sortOrder', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'id', 'name', 'category', 'description', 'price',
-          'servingSize', 'imageUrl', 'isAvailable', 'isFeatured',
+      return data.keys().hasOnly([
+          'id', 'createdBy', 'storeId', 'storeName',
+          'name', 'category', 'description', 'price',
+          'servingSize', 'imageUrl', 'isAvailable', 'isPublished',
+          'isFeatured', 'featuredVisible', 'featuredSortOrder',
           'sortOrder', 'customizationEnabled', 'customizationGroups',
           'createdAt', 'updatedAt'
         ]) &&
         data.id == itemId &&
         isValidId(data.id) &&
+        (!('createdBy' in data) || data.createdBy == 'admin') &&
+        (!('storeId' in data) || data.storeId == 'buhkari_house') &&
+        (!('storeName' in data) || isStringBetween(data.storeName, 2, 100)) &&
         isStringBetween(data.name, 2, 100) &&
         isStringBetween(data.category, 2, 40) &&
         isStringBetween(data.description, 4, 300) &&
@@ -209,7 +721,10 @@ service cloud.firestore {
         isStringBetween(data.servingSize, 1, 60) &&
         isStringBetween(data.imageUrl, 0, 500) &&
         data.isAvailable is bool &&
+        (!('isPublished' in data) || data.isPublished is bool) &&
         data.isFeatured is bool &&
+        (!('featuredVisible' in data) || data.featuredVisible is bool) &&
+        (!('featuredSortOrder' in data) || isNonNegNumber(data.featuredSortOrder, 10000)) &&
         isNonNegNumber(data.sortOrder, 10000) &&
         (!('customizationEnabled' in data) || data.customizationEnabled is bool) &&
         (!('customizationGroups' in data) || (data.customizationGroups is list && data.customizationGroups.size() <= 12)) &&
@@ -218,10 +733,7 @@ service cloud.firestore {
     }
 
     function isValidMenuCategory(data, categoryId) {
-      return data.keys().hasAll([
-          'id', 'name', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'id', 'name', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'
         ]) &&
         data.id == categoryId &&
@@ -234,11 +746,7 @@ service cloud.firestore {
     }
 
     function isValidAdSlide(data, slideId) {
-      return data.keys().hasAll([
-          'id', 'title', 'subtitle', 'mediaType', 'mediaUrl', 'ctaLabel',
-          'ctaTarget', 'durationSeconds', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'id', 'title', 'subtitle', 'mediaType', 'mediaUrl', 'ctaLabel',
           'ctaTarget', 'durationSeconds', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'
         ]) &&
@@ -258,10 +766,10 @@ service cloud.firestore {
     }
 
     function isValidMediaAsset(data, assetId) {
-      return data.keys().hasAll(['id', 'mimeType', 'dataUrl', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'mimeType', 'dataUrl', 'createdAt', 'updatedAt']) &&
+      return data.keys().hasOnly(['id', 'ownerUid', 'mimeType', 'dataUrl', 'createdAt', 'updatedAt']) &&
         data.id == assetId &&
         isValidId(data.id) &&
+        (!('ownerUid' in data) || isValidId(data.ownerUid)) &&
         data.mimeType in ['image/jpeg', 'image/png', 'image/webp'] &&
         isStringBetween(data.dataUrl, 20, 750000) &&
         data.dataUrl.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$') &&
@@ -270,11 +778,7 @@ service cloud.firestore {
     }
 
     function isValidDeliveryArea(data, areaId) {
-      return data.keys().hasAll([
-          'id', 'province', 'city', 'barangay', 'deliveryFee', 'feeConfigured',
-          'minOrderAmount', 'estimatedTime', 'isActive', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'id', 'barangayId', 'barangayName', 'municipality',
           'province', 'city', 'barangay', 'deliveryFee', 'feeConfigured',
           'minOrderAmount', 'estimatedTime', 'isActive', 'createdAt', 'updatedAt'
@@ -295,11 +799,7 @@ service cloud.firestore {
     }
 
     function isValidRider(data, riderId) {
-      return data.keys().hasAll([
-          'id', 'fullName', 'email', 'phone', 'vehicleType',
-          'plateNumber', 'isActive', 'isAvailable', 'uid', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'id', 'riderId', 'fullName', 'email', 'phone', 'mobileNumber',
           'profileImage', 'vehicleType', 'plateNumber', 'role',
           'isActive', 'accountStatus', 'isAvailable', 'availability',
@@ -328,12 +828,7 @@ service cloud.firestore {
     }
 
     function isValidRiderNotification(data, notificationId) {
-      return data.keys().hasAll([
-          'notificationId', 'riderDocId', 'riderId', 'riderAuthUid',
-          'type', 'title', 'message', 'relatedOrderId', 'orderNumber',
-          'isRead', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'notificationId', 'riderDocId', 'riderId', 'riderAuthUid',
           'type', 'title', 'message', 'relatedOrderId', 'orderNumber',
           'isRead', 'createdAt', 'updatedAt'
@@ -354,19 +849,15 @@ service cloud.firestore {
     }
 
     function isValidRiderCodCollection(data, collectionId) {
-      return data.keys().hasAll([
+      return data.keys().hasOnly([
           'collectionId', 'orderId', 'orderNumber', 'riderDocId', 'riderId',
           'riderAuthUid', 'riderName', 'customerName', 'barangay',
-          'expectedAmount', 'collectedAmount', 'deliveryFee',
-          'collectionStatus', 'reconciliationStatus', 'reconciliationNote',
-          'collectedAt', 'collectedAtMs', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'collectionId', 'orderId', 'orderNumber', 'riderDocId', 'riderId',
-          'riderAuthUid', 'riderName', 'customerName', 'barangay',
+          'storeId', 'storeName', 'sellerUid', 'paymentMethod', 'foodSubtotal',
           'expectedAmount', 'collectedAmount', 'deliveryFee',
           'collectionStatus', 'reconciliationStatus', 'reconciliationNote',
           'collectedAt', 'collectedAtMs', 'verifiedAt', 'verifiedByAdminUid',
+          'walletSettled', 'walletSettledAtMs', 'commissionRatePercent',
+          'commissionAmount', 'netSellerAmount', 'sellerAllocations',
           'createdAt', 'updatedAt'
         ]) &&
         data.collectionId == collectionId &&
@@ -379,6 +870,11 @@ service cloud.firestore {
         isStringBetween(data.riderName, 1, 100) &&
         isStringBetween(data.customerName, 0, 100) &&
         isStringBetween(data.barangay, 0, 80) &&
+        (!('storeId' in data) || isStringBetween(data.storeId, 0, 128)) &&
+        (!('storeName' in data) || isStringBetween(data.storeName, 0, 100)) &&
+        (!('sellerUid' in data) || isStringBetween(data.sellerUid, 0, 128)) &&
+        (!('paymentMethod' in data) || isStringBetween(data.paymentMethod, 0, 30)) &&
+        (!('foodSubtotal' in data) || isNonNegNumber(data.foodSubtotal, 500000)) &&
         isNonNegNumber(data.expectedAmount, 500000) &&
         isNonNegNumber(data.collectedAmount, 500000) &&
         isNonNegNumber(data.deliveryFee, 10000) &&
@@ -389,83 +885,146 @@ service cloud.firestore {
         isNonNegNumber(data.collectedAtMs, 9999999999999) &&
         (!('verifiedAt' in data) || data.verifiedAt is timestamp) &&
         (!('verifiedByAdminUid' in data) || isStringBetween(data.verifiedByAdminUid, 0, 128)) &&
+        (!('walletSettled' in data) || data.walletSettled is bool) &&
+        (!('walletSettledAtMs' in data) || isNonNegNumber(data.walletSettledAtMs, 9999999999999)) &&
+        (!('commissionRatePercent' in data) || isNonNegNumber(data.commissionRatePercent, 100)) &&
+        (!('commissionAmount' in data) || isNonNegNumber(data.commissionAmount, 500000)) &&
+        (!('netSellerAmount' in data) || isNonNegNumber(data.netSellerAmount, 500000)) &&
+        (!('sellerAllocations' in data) || (data.sellerAllocations is list && data.sellerAllocations.size() <= 10)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
-    function isValidMenuItemData(menuData, item) {
-      return menuData.isAvailable == true &&
-        menuData.price is number &&
-        item.unitPrice >= menuData.price - 1 &&
+    function isValidRiderCommissionSetting(data, settingId) {
+      return data.settingId == settingId &&
+        data.scope in ['default', 'rider'] &&
+        data.commissionMethod in ['percentage', 'fixed'] &&
+        isNonNegNumber(data.riderCommissionPercent, 100) &&
+        isNonNegNumber(data.platformCommissionPercent, 100) &&
+        data.riderCommissionPercent + data.platformCommissionPercent >= 99.98 &&
+        data.riderCommissionPercent + data.platformCommissionPercent <= 100.02 &&
+        isNonNegNumber(data.fixedRiderCommission, 10000) &&
+        data.updatedByUid == request.auth.uid &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidRiderDeliveryFeeTransaction(data, txId) {
+      return data.transactionId == txId &&
+        data.orderId == txId &&
+        isValidId(data.riderDocId) &&
+        isNonNegNumber(data.deliveryFee, 10000) &&
+        isNonNegNumber(data.riderEarnings, 10000) &&
+        isNonNegNumber(data.platformCommission, 10000) &&
+        data.riderEarnings <= data.deliveryFee + 0.01 &&
+        data.platformCommission <= data.deliveryFee + 0.01 &&
+        data.riderEarnings + data.platformCommission >= data.deliveryFee - 0.02 &&
+        data.riderEarnings + data.platformCommission <= data.deliveryFee + 0.02 &&
+        data.commissionMethod in ['percentage', 'fixed'] &&
+        data.rateSource in ['default', 'rider_override'] &&
+        data.collectionStatus == 'collected' &&
+        data.orderStatus == 'delivered' &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time &&
+        data.collectedAt == request.time;
+    }
+
+    function isValidRiderFeeCreateByRider(data, txId) {
+      let ord = get(/databases/$(database)/documents/orders/$(txId)).data;
+      return isActiveRider() &&
+        exists(/databases/$(database)/documents/orders/$(txId)) &&
+        isDeliveredCollectedOrderDataForActiveRider(ord) &&
+        data.riderDocId == emailToId(request.auth.token.email) &&
+        data.riderAuthUid == request.auth.uid &&
+        data.deliveryFee >= ord.deliveryFee - 0.01 &&
+        data.deliveryFee <= ord.deliveryFee + 0.01;
+    }
+
+    function isValidMenuItemData(m, unitPrice) {
+      return m.isAvailable == true &&
+        (!('isPublished' in m) || m.isPublished == true) &&
+        m.price is number &&
+        unitPrice >= m.price - 1 &&
         (
-          (('customizationEnabled' in menuData && menuData.customizationEnabled == true) && item.unitPrice <= menuData.price + 50000) ||
-          item.unitPrice <= menuData.price + 1
+          unitPrice <= m.price + 1 ||
+          ('customizationEnabled' in m && m.customizationEnabled == true && unitPrice <= m.price + 50000)
         );
     }
 
-    function isValidDeliveryAreaData(areaData, deliveryFee, subtotal) {
-      return areaData.isActive == true &&
-        areaData.deliveryFee is number &&
-        deliveryFee >= areaData.deliveryFee - 1 &&
-        deliveryFee <= areaData.deliveryFee + 1 &&
-        (!('minOrderAmount' in areaData) || areaData.minOrderAmount == null || subtotal >= areaData.minOrderAmount);
+    function isValidVendorProductItemData(p, sid, unitPrice) {
+      return p.storeId == sid &&
+        isValidMenuItemData(p, unitPrice);
     }
 
-    function isSafeOrderItem(item) {
-      return item is map &&
-        isValidId(item.menuItemId) &&
+    function isValidDeliveryAreaData(a, fee, subtotal) {
+      return a.isActive == true &&
+        a.deliveryFee is number &&
+        fee >= a.deliveryFee - 1 &&
+        fee <= a.deliveryFee + 1 &&
+        (!('minOrderAmount' in a) || !(a.minOrderAmount is number) || subtotal >= a.minOrderAmount);
+    }
+
+    function isSafeOrderItem(item, sid) {
+      let prodId = item.menuItemId;
+      let unitPrice = item.unitPrice;
+      let expectedLine = unitPrice * item.quantity;
+      return prodId is string && prodId.size() >= 1 && prodId.size() <= 128 &&
         item.name is string && item.name.size() >= 1 && item.name.size() <= 120 &&
-        item.unitPrice is number && item.unitPrice > 0 && item.unitPrice <= 150000 &&
+        unitPrice is number && unitPrice > 0 && unitPrice <= 150000 &&
         item.quantity is number && item.quantity >= 1 && item.quantity <= 50 &&
         item.lineTotal is number &&
-        item.lineTotal >= item.unitPrice * item.quantity - 1 &&
-        item.lineTotal <= item.unitPrice * item.quantity + 1 &&
+        item.lineTotal >= expectedLine - 1 &&
+        item.lineTotal <= expectedLine + 1 &&
         (
-          !exists(/databases/$(database)/documents/menuItems/$(item.menuItemId)) ||
-          isValidMenuItemData(get(/databases/$(database)/documents/menuItems/$(item.menuItemId)).data, item)
+          (sid == '' || sid == 'buhkari_house')
+            ? (
+                !exists(/databases/$(database)/documents/menuItems/$(prodId)) ||
+                isValidMenuItemData(get(/databases/$(database)/documents/menuItems/$(prodId)).data, unitPrice)
+              )
+            : (
+                exists(/databases/$(database)/documents/products/$(prodId)) &&
+                isValidVendorProductItemData(get(/databases/$(database)/documents/products/$(prodId)).data, sid, unitPrice)
+              )
         );
     }
 
-    function isValidCustomerOrderCreate(data, orderId) {
+    function isValidVendorStoreData(s, ownerUid) {
+      return s.ownerUid == ownerUid &&
+        s.approvalStatus == 'APPROVED' &&
+        s.isActive == true &&
+        s.isOpen == true &&
+        (!('temporaryClosure' in s) || s.temporaryClosure != true);
+    }
+
+    function isValidVendorOrderTarget(data, sid) {
+      return sid == '' || sid == 'buhkari_house' || (
+        sid.size() >= 1 && sid.size() <= 128 &&
+        data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 100 &&
+        data.storeOwnerUid is string && data.storeOwnerUid.size() >= 1 && data.storeOwnerUid.size() <= 128 &&
+        exists(/databases/$(database)/documents/stores/$(sid)) &&
+        isValidVendorStoreData(get(/databases/$(database)/documents/stores/$(sid)).data, data.storeOwnerUid)
+      );
+    }
+
+    function isValidCustomerOrderCreate(orderId) {
+      let data = request.resource.data;
+      let sid = ('storeId' in data && data.storeId is string) ? data.storeId : 'buhkari_house';
+      let addr = data.deliveryAddress;
+      let areaId = data.deliveryAreaId;
+      let expectedTotal = data.subtotal + data.deliveryFee;
       return data.keys().hasOnly([
-          'id', 'orderId', 'orderNumber', 'idempotencyKey', 'customerId', 'customerName',
+          'id', 'orderId', 'orderNumber', 'idempotencyKey',
+          'storeId', 'storeName', 'storeOwnerUid',
+          'customerId', 'customerName',
           'customerPhone', 'customerEmail', 'deliveryAddress', 'barangay',
           'latitude', 'longitude', 'mapAddress', 'locationConfirmed', 'locationUpdatedAt',
           'deliveryAreaId', 'estimatedDeliveryTime', 'items', 'subtotal', 'deliveryFee', 'totalAmount',
           'fulfillmentType', 'paymentMethod', 'paymentStatus', 'status', 'orderStatus',
           'riderId', 'assignedRiderId', 'riderName', 'riderPhone',
           'riderAcknowledged', 'statusHistory', 'cancelReason',
-          'codCollectedAtMs', 'codCollectedBy', 'createdAt', 'updatedAt',
-          'confirmedAt', 'preparingAt', 'readyForDeliveryAt',
-          'pickedUpAt', 'deliveredAt', 'cancelledAt'
+          'codCollectedAtMs', 'codCollectedBy', 'createdAt', 'updatedAt'
         ]) &&
         data.id == orderId &&
-        data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 40 &&
         data.customerId == request.auth.uid &&
-        data.deliveryAddress is map &&
-        isApprovedOrderLocation(
-          data.deliveryAddress.province,
-          data.deliveryAddress.city,
-          data.deliveryAddress.barangay
-        ) &&
-        (!('latitude' in data) || data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
-        (!('longitude' in data) || data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
-        isValidId(data.deliveryAreaId) &&
-        data.subtotal is number && data.subtotal > 0 && data.subtotal <= 500000 &&
-        data.deliveryFee is number && data.deliveryFee >= 0 && data.deliveryFee <= 10000 &&
-        data.totalAmount is number &&
-        data.totalAmount >= data.subtotal + data.deliveryFee - 1 &&
-        data.totalAmount <= data.subtotal + data.deliveryFee + 1 &&
-        (
-          !exists(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)) ||
-          isValidDeliveryAreaData(
-            get(/databases/$(database)/documents/deliveryAreas/$(data.deliveryAreaId)).data,
-            data.deliveryFee,
-            data.subtotal
-          )
-        ) &&
-        data.items is list && data.items.size() >= 1 && data.items.size() <= 20 &&
-        isSafeOrderItem(data.items[0]) &&
         data.fulfillmentType == 'delivery' &&
         data.paymentMethod == 'COD' &&
         data.paymentStatus == 'pending_collection' &&
@@ -475,13 +1034,39 @@ service cloud.firestore {
         data.codCollectedAtMs == 0 &&
         data.codCollectedBy == '' &&
         data.createdAt == request.time &&
-        data.updatedAt == request.time;
+        data.updatedAt == request.time &&
+        data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 40 &&
+        addr is map &&
+        isApprovedOrderLocation(addr.province, addr.city, addr.barangay) &&
+        (!('latitude' in data) || data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
+        (!('longitude' in data) || data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
+        areaId is string && areaId.size() >= 1 && areaId.size() <= 128 &&
+        data.subtotal is number && data.subtotal > 0 && data.subtotal <= 500000 &&
+        data.deliveryFee is number && data.deliveryFee >= 0 && data.deliveryFee <= 10000 &&
+        data.totalAmount is number &&
+        data.totalAmount >= expectedTotal - 1 &&
+        data.totalAmount <= expectedTotal + 1 &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 20 &&
+        data.items[0] is map &&
+        isValidVendorOrderTarget(data, sid) &&
+        (
+          !exists(/databases/$(database)/documents/deliveryAreas/$(areaId)) ||
+          isValidDeliveryAreaData(
+            get(/databases/$(database)/documents/deliveryAreas/$(areaId)).data,
+            data.deliveryFee,
+            data.subtotal
+          )
+        ) &&
+        isSafeOrderItem(data.items[0], sid);
     }
 
     function isImmutableOrderPreserved() {
       return incoming().id == existing().id &&
         incoming().orderNumber == existing().orderNumber &&
         incoming().idempotencyKey == existing().idempotencyKey &&
+        (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
+        (!('storeName' in existing()) || incoming().storeName == existing().storeName) &&
+        (!('storeOwnerUid' in existing()) || incoming().storeOwnerUid == existing().storeOwnerUid) &&
         incoming().customerId == existing().customerId &&
         incoming().customerEmail == existing().customerEmail &&
         incoming().deliveryAddress == existing().deliveryAddress &&
@@ -504,13 +1089,7 @@ service cloud.firestore {
     // === Validation Blueprints (Messaging, Notifications, Promotions, Settings) ===
 
     function isValidConversation(data, convId) {
-      return data.keys().hasAll([
-          'conversationId', 'customerId', 'customerName', 'customerMobile',
-          'customerEmail', 'lastMessage', 'lastMessageTimestamp', 'lastSenderRole',
-          'unreadCustomerCount', 'unreadAdminCount', 'conversationStatus',
-          'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'conversationId', 'customerId', 'customerName', 'customerMobile',
           'customerEmail', 'lastMessage', 'lastMessageTimestamp', 'lastSenderRole',
           'unreadCustomerCount', 'unreadAdminCount', 'conversationStatus',
@@ -534,12 +1113,7 @@ service cloud.firestore {
     }
 
     function isValidCustomerMessage(data, msgId) {
-      return data.keys().hasAll([
-          'conversationId', 'customerId', 'adminId', 'messageId',
-          'senderRole', 'messageText', 'messageCategory', 'relatedOrderId',
-          'timestamp', 'readStatus'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'conversationId', 'customerId', 'adminId', 'messageId',
           'senderRole', 'messageText', 'messageCategory', 'relatedOrderId',
           'timestamp', 'readStatus'
@@ -559,12 +1133,7 @@ service cloud.firestore {
     }
 
     function isValidNotification(data, notifId) {
-      return data.keys().hasAll([
-          'notificationId', 'customerId', 'title', 'message',
-          'notificationType', 'relatedOrderId', 'relatedPromotionId',
-          'actionTarget', 'isRead', 'createdAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'notificationId', 'customerId', 'orderId', 'title', 'message',
           'type', 'notificationType', 'orderStatus',
           'relatedOrderId', 'relatedPromotionId',
@@ -591,13 +1160,7 @@ service cloud.firestore {
     }
 
     function isValidPromotion(data, promoId) {
-      return data.keys().hasAll([
-          'promotionId', 'title', 'description', 'imageUrl',
-          'startDate', 'expirationDate', 'scheduledAt', 'targetAudience',
-          'targetCustomerIds', 'isActive', 'sentCount', 'lastSentAtMs',
-          'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'promotionId', 'title', 'description', 'imageUrl',
           'startDate', 'expirationDate', 'scheduledAt', 'targetAudience',
           'targetCustomerIds', 'isActive', 'sentCount', 'lastSentAtMs',
@@ -623,11 +1186,7 @@ service cloud.firestore {
     }
 
     function isValidAnnouncement(data, announcementId) {
-      return data.keys().hasAll([
-          'announcementId', 'title', 'message', 'targetAudience',
-          'targetCustomerIds', 'isActive', 'sentCount', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'announcementId', 'title', 'message', 'targetAudience',
           'targetCustomerIds', 'isActive', 'sentCount', 'createdAt', 'updatedAt'
         ]) &&
@@ -646,11 +1205,7 @@ service cloud.firestore {
     }
 
     function isValidNotificationSettings(data, custId) {
-      return data.keys().hasAll([
-          'customerId', 'orderNotifications', 'messageNotifications',
-          'promotionalNotifications', 'generalAnnouncements', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'customerId', 'orderNotifications', 'messageNotifications',
           'promotionalNotifications', 'generalAnnouncements',
           'pushEnabled', 'pushPlatform', 'fcmToken', 'updatedAt'
@@ -668,11 +1223,7 @@ service cloud.firestore {
     }
 
     function isValidAdminFcmToken(data, tokenId) {
-      return data.keys().hasAll([
-          'tokenId', 'adminUid', 'adminEmail', 'token', 'platform',
-          'deviceLabel', 'appPackage', 'isActive', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'tokenId', 'adminUid', 'adminEmail', 'token', 'platform',
           'deviceLabel', 'appPackage', 'isActive', 'createdAt', 'updatedAt'
         ]) &&
@@ -690,11 +1241,7 @@ service cloud.firestore {
     }
 
     function isValidCustomerFcmToken(data, tokenId) {
-      return data.keys().hasAll([
-          'tokenId', 'customerId', 'token', 'platform',
-          'deviceLabel', 'appPackage', 'isActive', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'tokenId', 'customerId', 'token', 'platform',
           'deviceLabel', 'appPackage', 'isActive', 'createdAt', 'updatedAt'
         ]) &&
@@ -711,13 +1258,7 @@ service cloud.firestore {
     }
 
     function isValidAdminNotification(data, notificationId) {
-      return data.keys().hasAll([
-          'notificationId', 'dedupeKey', 'category', 'title', 'message',
-          'customerName', 'customerId', 'orderId', 'orderNumber', 'riderName',
-          'previousStatus', 'newStatus', 'totalAmount', 'actionTarget',
-          'isRead', 'source', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'notificationId', 'dedupeKey', 'category', 'title', 'message',
           'customerName', 'customerId', 'orderId', 'orderNumber', 'riderName',
           'previousStatus', 'newStatus', 'totalAmount', 'actionTarget',
@@ -745,8 +1286,7 @@ service cloud.firestore {
     }
 
     function isValidReceiptCounter(data, counterId) {
-      return data.keys().hasAll(['counterId', 'lastSequence', 'updatedAt']) &&
-        data.keys().hasOnly(['counterId', 'lastSequence', 'updatedAt']) &&
+      return data.keys().hasOnly(['counterId', 'lastSequence', 'updatedAt']) &&
         data.counterId == counterId &&
         counterId == 'orders' &&
         data.lastSequence is int &&
@@ -756,16 +1296,7 @@ service cloud.firestore {
     }
 
     function isValidOrderReceipt(data, receiptId) {
-      return data.keys().hasAll([
-          'receiptId', 'orderId', 'receiptNumber', 'sequenceNumber', 'orderNumber',
-          'customerId', 'customerName', 'customerPhone', 'customerEmail',
-          'deliveryAddressSummary', 'deliveryLocationText', 'paymentMethod',
-          'paymentStatus', 'orderStatus', 'subtotal', 'addOnCharges',
-          'deliveryFee', 'discountAmount', 'otherCharges', 'totalAmount',
-          'orderCreatedAtMs', 'printCount', 'lastPrintedAtMs', 'issuedByAdminUid',
-          'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'receiptId', 'orderId', 'receiptNumber', 'sequenceNumber', 'orderNumber',
           'customerId', 'customerName', 'customerPhone', 'customerEmail',
           'deliveryAddressSummary', 'deliveryLocationText', 'paymentMethod',
@@ -809,6 +1340,802 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    // === Validation Blueprints (Multi-Vendor Marketplace Entities) ===
+
+    function isValidMarketplaceStore(data, storeId) {
+      return data.keys().hasOnly([
+          'storeId', 'ownerUid', 'ownerName', 'ownerEmail', 'ownerPhone',
+          'name', 'description', 'category', 'specialties', 'province', 'city',
+          'barangay', 'streetAddress', 'completeAddress', 'latitude', 'longitude', 'mapAddress',
+          'pickupInstructions', 'logoUrl', 'coverPhotoUrl', 'businessPermitUrl', 'operatingHours',
+          'approvalStatus', 'isActive', 'isOpen', 'temporaryClosure', 'temporaryClosureReason',
+          'isFeatured', 'featuredActive', 'featuredPriority', 'ratingAverage', 'ratingCount',
+          'rejectionReason', 'additionalDocsNote', 'approvedAt', 'approvedByAdminUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.storeId == storeId &&
+        isValidId(data.storeId) &&
+        isValidId(data.ownerUid) &&
+        isStringBetween(data.ownerName, 2, 100) &&
+        isStringBetween(data.ownerEmail, 5, 160) &&
+        isStringBetween(data.ownerPhone, 0, 24) &&
+        isStringBetween(data.name, 2, 100) &&
+        isStringBetween(data.description, 4, 400) &&
+        isStringBetween(data.category, 2, 60) &&
+        isStringBetween(data.specialties, 0, 240) &&
+        isApprovedBailenLocation(data.province, data.city, data.barangay) &&
+        isStringBetween(data.streetAddress, 2, 160) &&
+        isStringBetween(data.completeAddress, 4, 260) &&
+        (!('latitude' in data) || data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
+        (!('longitude' in data) || data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
+        (!('mapAddress' in data) || isStringBetween(data.mapAddress, 0, 240)) &&
+        (!('pickupInstructions' in data) || isStringBetween(data.pickupInstructions, 0, 240)) &&
+        isStringBetween(data.logoUrl, 0, 500) &&
+        isStringBetween(data.coverPhotoUrl, 0, 500) &&
+        isStringBetween(data.businessPermitUrl, 0, 500) &&
+        isStringBetween(data.operatingHours, 2, 120) &&
+        data.approvalStatus in ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED', 'INACTIVE'] &&
+        data.isActive is bool &&
+        data.isOpen is bool &&
+        data.temporaryClosure is bool &&
+        isStringBetween(data.temporaryClosureReason, 0, 200) &&
+        data.isFeatured is bool &&
+        data.featuredActive is bool &&
+        isNonNegNumber(data.featuredPriority, 999) &&
+        isNonNegNumber(data.ratingAverage, 5) &&
+        isNonNegNumber(data.ratingCount, 1000000) &&
+        isStringBetween(data.rejectionReason, 0, 300) &&
+        isStringBetween(data.additionalDocsNote, 0, 300) &&
+        (!('approvedAt' in data) || data.approvedAt == null || data.approvedAt is timestamp) &&
+        (!('approvedByAdminUid' in data) || isStringBetween(data.approvedByAdminUid, 0, 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStoreApplication(data, applicationId) {
+      return data.keys().hasOnly([
+          'applicationId', 'storeId', 'ownerUid', 'ownerName', 'mobileNumber', 'email',
+          'storeName', 'storeDescription', 'storeCategory', 'barangay', 'streetAddress',
+          'completeAddress', 'latitude', 'longitude', 'mapAddress',
+          'logoUrl', 'coverPhotoUrl', 'businessPermitUrl',
+          'operatingHours', 'specialties', 'status', 'rejectionReason', 'adminNotes',
+          'additionalDocsRequest', 'additionalDocsResponseNote', 'reviewedByAdminUid',
+          'reviewedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.applicationId == applicationId &&
+        isValidId(data.applicationId) &&
+        isValidId(data.storeId) &&
+        isValidId(data.ownerUid) &&
+        isStringBetween(data.ownerName, 2, 100) &&
+        isStringBetween(data.mobileNumber, 7, 20) &&
+        isStringBetween(data.email, 5, 160) &&
+        isStringBetween(data.storeName, 2, 100) &&
+        isStringBetween(data.storeDescription, 4, 400) &&
+        isStringBetween(data.storeCategory, 2, 60) &&
+        isApprovedBailenBarangay(data.barangay) &&
+        isStringBetween(data.streetAddress, 2, 160) &&
+        isStringBetween(data.completeAddress, 4, 260) &&
+        (!('latitude' in data) || data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
+        (!('longitude' in data) || data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
+        (!('mapAddress' in data) || isStringBetween(data.mapAddress, 0, 240)) &&
+        isStringBetween(data.logoUrl, 0, 500) &&
+        isStringBetween(data.coverPhotoUrl, 0, 500) &&
+        isStringBetween(data.businessPermitUrl, 0, 500) &&
+        isStringBetween(data.operatingHours, 2, 120) &&
+        isStringBetween(data.specialties, 0, 240) &&
+        data.status in ['PENDING', 'APPROVED', 'REJECTED', 'DOCS_REQUESTED'] &&
+        isStringBetween(data.rejectionReason, 0, 300) &&
+        isStringBetween(data.adminNotes, 0, 300) &&
+        isStringBetween(data.additionalDocsRequest, 0, 300) &&
+        isStringBetween(data.additionalDocsResponseNote, 0, 300) &&
+        isStringBetween(data.reviewedByAdminUid, 0, 128) &&
+        (!('reviewedAt' in data) || data.reviewedAt == null || data.reviewedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVendorProduct(data, productId) {
+      return data.keys().hasOnly([
+          'id', 'storeId', 'storeName', 'ownerUid', 'name', 'category', 'description',
+          'price', 'servingSize', 'imageUrl', 'isAvailable', 'isFeatured', 'sortOrder',
+          'orderCount', 'customizationEnabled', 'customizationGroups',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.id == productId &&
+        isValidId(data.id) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 2, 100) &&
+        isValidId(data.ownerUid) &&
+        isStringBetween(data.name, 2, 100) &&
+        isStringBetween(data.category, 2, 40) &&
+        isStringBetween(data.description, 4, 300) &&
+        isPosNumber(data.price, 100000) &&
+        isStringBetween(data.servingSize, 1, 60) &&
+        isStringBetween(data.imageUrl, 0, 500) &&
+        data.isAvailable is bool &&
+        data.isFeatured is bool &&
+        isNonNegNumber(data.sortOrder, 10000) &&
+        (!('orderCount' in data) || isNonNegNumber(data.orderCount, 10000000)) &&
+        (!('customizationEnabled' in data) || data.customizationEnabled is bool) &&
+        (!('customizationGroups' in data) || (data.customizationGroups is list && data.customizationGroups.size() <= 12)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVendorCategory(data, categoryId) {
+      return data.keys().hasOnly([
+          'id', 'storeId', 'ownerUid', 'name', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id == categoryId &&
+        isValidId(data.id) &&
+        isValidId(data.storeId) &&
+        isValidId(data.ownerUid) &&
+        isStringBetween(data.name, 2, 40) &&
+        isNonNegNumber(data.sortOrder, 1000) &&
+        data.isActive is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStoreReview(data, reviewId) {
+      return data.keys().hasOnly([
+          'reviewId', 'storeId', 'customerId', 'customerName', 'orderId',
+          'rating', 'comment', 'createdAt', 'updatedAt'
+        ]) &&
+        data.reviewId == reviewId &&
+        isValidId(data.reviewId) &&
+        isValidId(data.storeId) &&
+        isValidId(data.customerId) &&
+        isStringBetween(data.customerName, 1, 100) &&
+        isStringBetween(data.orderId, 0, 128) &&
+        data.rating is number && data.rating >= 1 && data.rating <= 5 &&
+        isStringBetween(data.comment, 0, 400) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSellerNotification(data, notifId) {
+      return data.keys().hasOnly([
+          'notificationId', 'recipientUid', 'storeId', 'storeName', 'type',
+          'title', 'message', 'relatedOrderId', 'orderNumber',
+          'conversationId', 'senderUid', 'senderName', 'senderRole', 'actionTarget',
+          'isRead', 'createdAt', 'updatedAt'
+        ]) &&
+        data.notificationId == notifId &&
+        isValidId(data.notificationId) &&
+        isValidId(data.recipientUid) &&
+        isStringBetween(data.storeId, 0, 128) &&
+        isStringBetween(data.storeName, 0, 100) &&
+        data.type in [
+          'new_order', 'order_cancelled', 'order_status', 'customer_message',
+          'seller_message', 'store_status', 'admin_announcement',
+          'wallet_earnings', 'withdrawal_submitted', 'withdrawal_approved',
+          'withdrawal_rejected', 'withdrawal_paid', 'wallet_suspended',
+          'featured_activated', 'featured_expiring_24h', 'featured_expiring_1h',
+          'featured_expired', 'featured_renewed',
+          'cashin_submitted', 'cashin_approved', 'cashin_rejected',
+          'wallet_transfer_completed', 'insufficient_topup'
+        ] &&
+        isStringBetween(data.title, 1, 140) &&
+        isStringBetween(data.message, 1, 600) &&
+        isStringBetween(data.relatedOrderId, 0, 128) &&
+        isStringBetween(data.orderNumber, 0, 40) &&
+        (!('conversationId' in data) || isStringBetween(data.conversationId, 0, 128)) &&
+        (!('senderUid' in data) || isStringBetween(data.senderUid, 0, 128)) &&
+        (!('senderName' in data) || isStringBetween(data.senderName, 0, 100)) &&
+        (!('senderRole' in data) || data.senderRole in ['', 'customer', 'seller', 'admin', 'rider']) &&
+        (!('actionTarget' in data) || data.actionTarget in ['', 'seller', 'seller_messages', 'customer_messages', 'orders', 'wallet', 'featured_menu']) &&
+        data.isRead is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // === Validation Blueprints (Seller Wallet & Withdrawal Management System) ===
+
+    function isValidSellerWallet(data, sellerUid) {
+      return data.keys().hasOnly([
+          'sellerUid', 'storeId', 'storeName', 'sellerName', 'sellerEmail',
+          'availableBalance', 'topUpBalance', 'pendingBalance', 'totalEarnings', 'totalWithdrawals',
+          'totalCommissionPaid', 'totalTopUps', 'totalPromoSpent',
+          'walletStatus', 'suspensionReason', 'lastTransactionId',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.sellerUid == sellerUid &&
+        isValidId(data.sellerUid) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 1, 100) &&
+        isStringBetween(data.sellerName, 1, 100) &&
+        isStringBetween(data.sellerEmail, 0, 160) &&
+        isNonNegNumber(data.availableBalance, 100000000) &&
+        (!('topUpBalance' in data) || isNonNegNumber(data.topUpBalance, 100000000)) &&
+        isNonNegNumber(data.pendingBalance, 100000000) &&
+        isNonNegNumber(data.totalEarnings, 1000000000) &&
+        isNonNegNumber(data.totalWithdrawals, 1000000000) &&
+        isNonNegNumber(data.totalCommissionPaid, 1000000000) &&
+        (!('totalTopUps' in data) || isNonNegNumber(data.totalTopUps, 1000000000)) &&
+        (!('totalPromoSpent' in data) || isNonNegNumber(data.totalPromoSpent, 1000000000)) &&
+        data.walletStatus in ['active', 'suspended', 'inactive'] &&
+        isStringBetween(data.suspensionReason, 0, 300) &&
+        isStringBetween(data.lastTransactionId, 0, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSellerPayoutAccount(data, sellerUid) {
+      return data.keys().hasOnly([
+          'sellerUid', 'storeId', 'storeName', 'defaultMethod', 'gcashNumber',
+          'gcashAccountName', 'bankName', 'bankAccountNumber', 'bankAccountName',
+          'kycStatus', 'kycDocumentType', 'kycDocumentUrl', 'kycRejectionReason',
+          'kycSubmittedAt', 'kycReviewedAt', 'kycReviewedByAdminUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.sellerUid == sellerUid &&
+        isValidId(data.sellerUid) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 0, 100) &&
+        data.defaultMethod in ['gcash', 'bank_transfer'] &&
+        isStringBetween(data.gcashNumber, 0, 24) &&
+        isStringBetween(data.gcashAccountName, 0, 100) &&
+        isStringBetween(data.bankName, 0, 80) &&
+        isStringBetween(data.bankAccountNumber, 0, 40) &&
+        isStringBetween(data.bankAccountName, 0, 100) &&
+        data.kycStatus in ['not_submitted', 'pending', 'verified', 'rejected'] &&
+        isStringBetween(data.kycDocumentType, 0, 60) &&
+        isStringBetween(data.kycDocumentUrl, 0, 500) &&
+        isStringBetween(data.kycRejectionReason, 0, 300) &&
+        (!('kycSubmittedAt' in data) || data.kycSubmittedAt == null || data.kycSubmittedAt is timestamp) &&
+        (!('kycReviewedAt' in data) || data.kycReviewedAt == null || data.kycReviewedAt is timestamp) &&
+        isStringBetween(data.kycReviewedByAdminUid, 0, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWalletTransaction(data, txId) {
+      return data.keys().hasOnly([
+          'transactionId', 'sellerUid', 'storeId', 'storeName', 'orderId',
+          'orderNumber', 'withdrawalRequestId', 'type', 'amount', 'grossAmount',
+          'commissionDeduction', 'previousBalance', 'newBalance', 'status',
+          'authorizedSource', 'authorizedByUid', 'description', 'payoutReference',
+          'walletBucket', 'sourceWallet', 'destinationWallet', 'cashInRequestId',
+          'idempotencyKey', 'createdAt', 'createdAtMs'
+        ]) &&
+        data.transactionId == txId &&
+        isValidId(data.transactionId) &&
+        isValidId(data.sellerUid) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 0, 100) &&
+        isStringBetween(data.orderId, 0, 128) &&
+        isStringBetween(data.orderNumber, 0, 40) &&
+        isStringBetween(data.withdrawalRequestId, 0, 128) &&
+        data.type in [
+          'order_earnings', 'commission_deduction', 'commission_refund',
+          'withdrawal_reservation', 'withdrawal_refund', 'withdrawal_payment',
+          'admin_adjustment', 'featured_menu_fee',
+          'cash_in_credit', 'earning_to_topup_out', 'earning_to_topup_in', 'topup_adjustment'
+        ] &&
+        data.amount is number && data.amount >= -10000000 && data.amount <= 10000000 &&
+        isNonNegNumber(data.grossAmount, 10000000) &&
+        isNonNegNumber(data.commissionDeduction, 10000000) &&
+        isNonNegNumber(data.previousBalance, 100000000) &&
+        isNonNegNumber(data.newBalance, 100000000) &&
+        data.status in ['completed', 'reserved', 'refunded', 'reversed'] &&
+        data.authorizedSource in [
+          'rider_cod_collection', 'rider_remittance_reconciliation',
+          'admin_withdrawal_approval', 'admin_withdrawal_payment',
+          'admin_withdrawal_rejection', 'admin_manual_adjustment',
+          'admin_commission_reversal', 'featured_menu_payment',
+          'admin_cashin_approval', 'seller_earning_transfer', 'cloud_function'
+        ] &&
+        isStringBetween(data.authorizedByUid, 1, 128) &&
+        isStringBetween(data.description, 1, 300) &&
+        isStringBetween(data.payoutReference, 0, 120) &&
+        (!('walletBucket' in data) || data.walletBucket in ['earning', 'topup']) &&
+        (!('sourceWallet' in data) || isStringBetween(data.sourceWallet, 0, 40)) &&
+        (!('destinationWallet' in data) || isStringBetween(data.destinationWallet, 0, 40)) &&
+        (!('cashInRequestId' in data) || isStringBetween(data.cashInRequestId, 0, 128)) &&
+        (!('idempotencyKey' in data) || isStringBetween(data.idempotencyKey, 0, 128)) &&
+        data.createdAt is timestamp &&
+        isNonNegNumber(data.createdAtMs, 9999999999999);
+    }
+
+    function isValidWithdrawalRequest(data, reqId) {
+      return data.keys().hasOnly([
+          'requestId', 'sellerUid', 'sellerName', 'sellerEmail', 'storeId', 'storeName',
+          'requestedAmount', 'withdrawalMethod', 'accountNumber', 'accountHolderName',
+          'bankName', 'kycStatusSnapshot', 'status', 'payoutReference', 'rejectionReason',
+          'adminNote', 'processedByAdminUid', 'paidByAdminUid',
+          'approvedAt', 'paidAt', 'rejectedAt',
+          'requestedAtMs', 'createdAt', 'updatedAt'
+        ]) &&
+        data.requestId == reqId &&
+        isValidId(data.requestId) &&
+        isValidId(data.sellerUid) &&
+        isStringBetween(data.sellerName, 1, 100) &&
+        isStringBetween(data.sellerEmail, 0, 160) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 1, 100) &&
+        isPosNumber(data.requestedAmount, 10000000) &&
+        data.withdrawalMethod in ['gcash', 'bank_transfer'] &&
+        isStringBetween(data.accountNumber, 4, 40) &&
+        isStringBetween(data.accountHolderName, 2, 100) &&
+        isStringBetween(data.bankName, 0, 80) &&
+        data.kycStatusSnapshot in ['not_submitted', 'pending', 'verified', 'rejected'] &&
+        data.status in ['pending', 'processing', 'paid', 'rejected'] &&
+        isStringBetween(data.payoutReference, 0, 120) &&
+        isStringBetween(data.rejectionReason, 0, 300) &&
+        isStringBetween(data.adminNote, 0, 300) &&
+        isStringBetween(data.processedByAdminUid, 0, 128) &&
+        isStringBetween(data.paidByAdminUid, 0, 128) &&
+        (!('approvedAt' in data) || data.approvedAt == null || data.approvedAt is timestamp) &&
+        (!('paidAt' in data) || data.paidAt == null || data.paidAt is timestamp) &&
+        (!('rejectedAt' in data) || data.rejectedAt == null || data.rejectedAt is timestamp) &&
+        isNonNegNumber(data.requestedAtMs, 9999999999999) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isEligibleSellerWalletForWithdrawal(sellerUid, requestedAmount) {
+      return exists(/databases/$(database)/documents/sellerWallets/$(sellerUid)) &&
+        isEligibleSellerWalletData(
+          get(/databases/$(database)/documents/sellerWallets/$(sellerUid)).data,
+          requestedAmount
+        );
+    }
+
+    function isEligibleSellerWalletData(walletData, requestedAmount) {
+      return 'walletStatus' in walletData &&
+        walletData.walletStatus == 'active' &&
+        'availableBalance' in walletData &&
+        walletData.availableBalance is number &&
+        walletData.availableBalance >= requestedAmount;
+    }
+
+    function isValidWithdrawalStatusTransition(prevStatus, nextStatus, nextData) {
+      return (
+        // Approve: pending -> processing (reserves funds; NEVER skips directly to paid)
+        (
+          prevStatus == 'pending' &&
+          nextStatus == 'processing' &&
+          nextData.processedByAdminUid == request.auth.uid &&
+          nextData.payoutReference == ''
+        ) ||
+        // Mark as Paid: processing -> paid (requires payout reference & admin UID)
+        (
+          prevStatus == 'processing' &&
+          nextStatus == 'paid' &&
+          isStringBetween(nextData.payoutReference, 3, 120) &&
+          nextData.paidByAdminUid == request.auth.uid
+        ) ||
+        // Reject: pending or processing -> rejected (requires clear admin reason)
+        (
+          prevStatus in ['pending', 'processing'] &&
+          nextStatus == 'rejected' &&
+          isStringBetween(nextData.rejectionReason, 4, 300) &&
+          nextData.processedByAdminUid == request.auth.uid
+        )
+      );
+    }
+
+    function isValidWalletSettings(data, settingId) {
+      return data.keys().hasOnly([
+          'settingId', 'commissionRatePercent', 'minWithdrawalAmount',
+          'maxWithdrawalAmount', 'requireKycForWithdrawal', 'updatedByAdminUid', 'updatedAt'
+        ]) &&
+        data.settingId == settingId &&
+        settingId == 'default' &&
+        isNonNegNumber(data.commissionRatePercent, 50) &&
+        isPosNumber(data.minWithdrawalAmount, 1000000) &&
+        isPosNumber(data.maxWithdrawalAmount, 10000000) &&
+        data.maxWithdrawalAmount >= data.minWithdrawalAmount &&
+        data.requireKycForWithdrawal is bool &&
+        isStringBetween(data.updatedByAdminUid, 1, 128) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWalletAuditLog(data, logId) {
+      return data.keys().hasOnly([
+          'logId', 'action', 'adminUid', 'sellerUid', 'storeId', 'relatedId',
+          'amount', 'previousBalance', 'newBalance', 'reason', 'createdAt', 'createdAtMs'
+        ]) &&
+        data.logId == logId &&
+        isValidId(data.logId) &&
+        data.action in [
+          'wallet_created', 'wallet_suspended', 'wallet_reactivated', 'remittance_settled',
+          'withdrawal_approved', 'withdrawal_paid', 'withdrawal_rejected',
+          'manual_adjustment', 'kyc_verified', 'kyc_rejected', 'settings_updated',
+          'commission_settings_updated', 'commission_reversed',
+          'featured_menu_settings_updated', 'featured_dish_moderated',
+          'cashin_approved', 'cashin_rejected', 'gcash_settings_updated',
+          'reconciliation_run', 'security_alert'
+        ] &&
+        isValidId(data.adminUid) &&
+        isStringBetween(data.sellerUid, 0, 128) &&
+        isStringBetween(data.storeId, 0, 128) &&
+        isStringBetween(data.relatedId, 0, 128) &&
+        data.amount is number && data.amount >= -10000000 && data.amount <= 10000000 &&
+        isNonNegNumber(data.previousBalance, 100000000) &&
+        isNonNegNumber(data.newBalance, 100000000) &&
+        isStringBetween(data.reason, 1, 300) &&
+        data.createdAt is timestamp &&
+        isNonNegNumber(data.createdAtMs, 9999999999999);
+    }
+
+    function isValidGcashSettings(data) {
+      return data.settingId == 'default' &&
+        isStringBetween(data.gcashAccountName, 2, 120) &&
+        isStringBetween(data.gcashNumber, 7, 24) &&
+        isStringBetween(data.gcashQrImageUrl, 0, 1000) &&
+        isStringBetween(data.paymentInstructions, 0, 800) &&
+        isPosNumber(data.minCashInAmount, 1000000) &&
+        isPosNumber(data.maxCashInAmount, 10000000) &&
+        data.maxCashInAmount >= data.minCashInAmount &&
+        data.enabled is bool &&
+        isStringBetween(data.updatedByAdminUid, 1, 128) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCashInRequest(data, reqId) {
+      return data.requestId == reqId &&
+        isValidId(data.requestId) &&
+        isStringBetween(data.referenceNumber, 4, 64) &&
+        isValidId(data.sellerUid) &&
+        isStringBetween(data.sellerName, 1, 100) &&
+        isStringBetween(data.sellerEmail, 0, 160) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 1, 100) &&
+        isPosNumber(data.requestedAmount, 10000000) &&
+        isStringBetween(data.gcashReferenceNumber, 4, 80) &&
+        isStringBetween(data.paymentDate, 4, 40) &&
+        isStringBetween(data.proofImageUrl, 4, 1000) &&
+        data.status in ['pending_verification', 'approved', 'rejected'] &&
+        isStringBetween(data.rejectionReason, 0, 300) &&
+        isStringBetween(data.adminNote, 0, 300) &&
+        isStringBetween(data.verifiedByAdminUid, 0, 128) &&
+        isStringBetween(data.walletTransactionId, 0, 128) &&
+        isNonNegNumber(data.submittedAtMs, 9999999999999) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFeaturedPlanEntry(entry, expectedKey, expectedDays) {
+      return entry is map &&
+        entry.keys().hasOnly(['planKey', 'durationDays', 'label', 'price', 'enabled']) &&
+        entry.planKey == expectedKey &&
+        entry.durationDays == expectedDays &&
+        isStringBetween(entry.label, 2, 60) &&
+        isPosNumber(entry.price, 100000) &&
+        entry.enabled is bool;
+    }
+
+    function isValidFeaturedPlansMap(plans) {
+      return plans is map &&
+        plans.keys().hasOnly(['1d', '3d', '7d', '14d', '15d', '30d']) &&
+        isValidFeaturedPlanEntry(plans['1d'], '1d', 1) &&
+        isValidFeaturedPlanEntry(plans['3d'], '3d', 3) &&
+        isValidFeaturedPlanEntry(plans['7d'], '7d', 7) &&
+        isValidFeaturedPlanEntry(plans['14d'], '14d', 14) &&
+        isValidFeaturedPlanEntry(plans['15d'], '15d', 15) &&
+        isValidFeaturedPlanEntry(plans['30d'], '30d', 30);
+    }
+
+    function isValidFeaturedMenuSettings(data, settingId) {
+      return data.keys().hasOnly([
+          'settingId', 'freeSlotsPerSeller', 'paidSlotPrice', 'paidSlotsEnabled',
+          'maxFeaturedPerSeller', 'maxPaidFeaturedPerSeller', 'plans',
+          'updatedByAdminUid', 'updatedAt'
+        ]) &&
+        data.settingId == settingId &&
+        settingId == 'default' &&
+        data.freeSlotsPerSeller == 1 &&
+        isPosNumber(data.paidSlotPrice, 100000) &&
+        data.paidSlotsEnabled is bool &&
+        isNonNegInt(data.maxFeaturedPerSeller, 51) &&
+        data.maxFeaturedPerSeller >= 1 &&
+        (!('maxPaidFeaturedPerSeller' in data) || isNonNegInt(data.maxPaidFeaturedPerSeller, 50)) &&
+        (!('plans' in data) || isValidFeaturedPlansMap(data.plans)) &&
+        isStringBetween(data.updatedByAdminUid, 1, 128) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFeaturedDish(data, featuredId) {
+      return data.keys().hasOnly([
+          'featuredId', 'sellerUid', 'storeId', 'storeName', 'productId', 'dishName',
+          'category', 'description', 'price', 'servingSize', 'imageUrl', 'isAvailable',
+          'slotType', 'status', 'feePaid', 'paymentId', 'moderationReason',
+          'moderatedByAdminUid', 'activeSubscriptionId', 'planKey', 'durationDays',
+          'planLabel', 'purchasedAtMs', 'activatedAtMs', 'expiresAt', 'expiresAtMs',
+          'subscriptionStatus', 'isRenewed', 'renewalCount',
+          'createdAt', 'updatedAt', 'createdAtMs'
+        ]) &&
+        data.featuredId == featuredId &&
+        isValidId(data.featuredId) &&
+        isValidId(data.sellerUid) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 1, 100) &&
+        isValidId(data.productId) &&
+        isStringBetween(data.dishName, 1, 120) &&
+        isStringBetween(data.category, 1, 80) &&
+        isStringBetween(data.description, 0, 500) &&
+        isNonNegNumber(data.price, 1000000) &&
+        isStringBetween(data.servingSize, 0, 80) &&
+        isStringBetween(data.imageUrl, 0, 2000) &&
+        data.isAvailable is bool &&
+        data.slotType in ['free', 'paid'] &&
+        data.status in ['approved', 'suspended', 'removed'] &&
+        isNonNegNumber(data.feePaid, 100000) &&
+        isStringBetween(data.paymentId, 0, 128) &&
+        isStringBetween(data.moderationReason, 0, 300) &&
+        isStringBetween(data.moderatedByAdminUid, 0, 128) &&
+        (!('activeSubscriptionId' in data) || isStringBetween(data.activeSubscriptionId, 0, 128)) &&
+        (!('planKey' in data) || data.planKey in ['', '1d', '3d', '7d', '14d', '15d', '30d']) &&
+        (!('durationDays' in data) || isNonNegInt(data.durationDays, 365)) &&
+        (!('planLabel' in data) || isStringBetween(data.planLabel, 0, 60)) &&
+        (!('purchasedAtMs' in data) || isNonNegNumber(data.purchasedAtMs, 9999999999999)) &&
+        (!('activatedAtMs' in data) || isNonNegNumber(data.activatedAtMs, 9999999999999)) &&
+        (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp) &&
+        (!('expiresAtMs' in data) || isNonNegNumber(data.expiresAtMs, 9999999999999)) &&
+        (!('subscriptionStatus' in data) || data.subscriptionStatus in ['free', 'active', 'expired', 'renewed']) &&
+        (!('isRenewed' in data) || data.isRenewed is bool) &&
+        (!('renewalCount' in data) || isNonNegInt(data.renewalCount, 1000)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isNonNegNumber(data.createdAtMs, 9999999999999);
+    }
+
+    function isValidFeaturedDishSubscription(data, subId) {
+      return data.keys().hasOnly([
+          'subscriptionId', 'featuredId', 'sellerUid', 'sellerName', 'storeId', 'storeName',
+          'productId', 'dishName', 'planKey', 'durationDays', 'planLabel', 'amountPaid',
+          'paymentId', 'walletTransactionId', 'idempotencyKey', 'isRenewal',
+          'previousSubscriptionId', 'purchasedAt', 'activatedAt', 'expiresAt',
+          'purchasedAtMs', 'activatedAtMs', 'expiresAtMs', 'status',
+          'notified24hSent', 'notified1hSent', 'notifiedExpiredSent', 'createdAt', 'updatedAt'
+        ]) &&
+        data.subscriptionId == subId &&
+        isValidId(data.subscriptionId) &&
+        isValidId(data.featuredId) &&
+        isValidId(data.sellerUid) &&
+        isStringBetween(data.sellerName, 1, 100) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 1, 100) &&
+        isValidId(data.productId) &&
+        isStringBetween(data.dishName, 1, 120) &&
+        isValidFeaturedPlanKey(data.planKey) &&
+        data.durationDays == featuredPlanDurationDays(data.planKey) &&
+        isStringBetween(data.planLabel, 2, 60) &&
+        isPosNumber(data.amountPaid, 100000) &&
+        isValidId(data.paymentId) &&
+        data.walletTransactionId == data.paymentId &&
+        isStringBetween(data.idempotencyKey, 1, 128) &&
+        data.isRenewal is bool &&
+        isStringBetween(data.previousSubscriptionId, 0, 128) &&
+        data.purchasedAt is timestamp &&
+        data.activatedAt is timestamp &&
+        data.expiresAt is timestamp &&
+        isNonNegNumber(data.purchasedAtMs, 9999999999999) &&
+        isNonNegNumber(data.activatedAtMs, 9999999999999) &&
+        isNonNegNumber(data.expiresAtMs, 9999999999999) &&
+        data.status in ['active', 'expired', 'renewed', 'cancelled'] &&
+        data.notified24hSent is bool &&
+        data.notified1hSent is bool &&
+        data.notifiedExpiredSent is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFeaturedMenuPayment(data, paymentId) {
+      return data.keys().hasOnly([
+          'paymentId', 'featuredId', 'subscriptionId', 'sellerUid', 'sellerName',
+          'storeId', 'storeName', 'productId', 'dishName', 'planKey', 'durationDays',
+          'planLabel', 'paymentType', 'idempotencyKey', 'amount', 'previousBalance',
+          'newBalance', 'walletTransactionId', 'status', 'authorizedSource',
+          'createdAt', 'createdAtMs'
+        ]) &&
+        data.paymentId == paymentId &&
+        isValidId(data.paymentId) &&
+        data.walletTransactionId == paymentId &&
+        isValidId(data.featuredId) &&
+        (!('subscriptionId' in data) || isStringBetween(data.subscriptionId, 0, 128)) &&
+        isValidId(data.sellerUid) &&
+        isStringBetween(data.sellerName, 1, 100) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 1, 100) &&
+        isValidId(data.productId) &&
+        isStringBetween(data.dishName, 1, 120) &&
+        (!('planKey' in data) || data.planKey in ['', '1d', '3d', '7d', '14d', '15d', '30d']) &&
+        (!('durationDays' in data) || isNonNegInt(data.durationDays, 365)) &&
+        (!('planLabel' in data) || isStringBetween(data.planLabel, 0, 60)) &&
+        (!('paymentType' in data) || data.paymentType in ['initial', 'renewal']) &&
+        (!('idempotencyKey' in data) || isStringBetween(data.idempotencyKey, 0, 128)) &&
+        isPosNumber(data.amount, 100000) &&
+        isNonNegNumber(data.previousBalance, 100000000) &&
+        isNonNegNumber(data.newBalance, 100000000) &&
+        data.status == 'completed' &&
+        data.authorizedSource in ['featured_menu_payment', 'cloud_function'] &&
+        data.createdAt is timestamp &&
+        isNonNegNumber(data.createdAtMs, 9999999999999);
+    }
+
+    function isValidSellerCommissionConfig(data, sellerUid) {
+      return data.keys().hasOnly([
+          'sellerUid', 'storeId', 'storeName', 'sellerName', 'commissionEnabled',
+          'useDefaultRate', 'customCommissionRatePercent', 'notes', 'updatedByAdminUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.sellerUid == sellerUid &&
+        isValidId(data.sellerUid) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 1, 100) &&
+        isStringBetween(data.sellerName, 1, 100) &&
+        data.commissionEnabled is bool &&
+        data.useDefaultRate is bool &&
+        isNonNegNumber(data.customCommissionRatePercent, 50) &&
+        isStringBetween(data.notes, 0, 240) &&
+        isStringBetween(data.updatedByAdminUid, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCommissionTransaction(data, commissionId) {
+      return data.keys().hasOnly([
+          'commissionId', 'orderId', 'orderNumber', 'sellerUid', 'storeId', 'storeName',
+          'sellerName', 'entryType', 'grossFoodSubtotal', 'deliveryFeeExcluded',
+          'commissionRatePercent', 'commissionAmount', 'sellerNetEarnings', 'status',
+          'walletTransactionId', 'authorizedSource', 'authorizedByUid', 'reason',
+          'createdAt', 'createdAtMs'
+        ]) &&
+        data.commissionId == commissionId &&
+        isValidId(data.commissionId) &&
+        isValidId(data.orderId) &&
+        isStringBetween(data.orderNumber, 1, 40) &&
+        isValidId(data.sellerUid) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 1, 100) &&
+        isStringBetween(data.sellerName, 0, 100) &&
+        data.entryType in ['deduction', 'reversal'] &&
+        isNonNegNumber(data.grossFoodSubtotal, 10000000) &&
+        isNonNegNumber(data.deliveryFeeExcluded, 100000) &&
+        isNonNegNumber(data.commissionRatePercent, 50) &&
+        data.commissionAmount is number && data.commissionAmount >= -10000000 && data.commissionAmount <= 10000000 &&
+        data.sellerNetEarnings is number && data.sellerNetEarnings >= -10000000 && data.sellerNetEarnings <= 10000000 &&
+        data.status in ['paid', 'pending', 'reversed'] &&
+        isStringBetween(data.walletTransactionId, 0, 128) &&
+        data.authorizedSource in [
+          'rider_cod_collection', 'rider_remittance_reconciliation',
+          'admin_withdrawal_approval', 'admin_withdrawal_payment',
+          'admin_withdrawal_rejection', 'admin_manual_adjustment',
+          'admin_commission_reversal', 'cloud_function'
+        ] &&
+        isStringBetween(data.authorizedByUid, 1, 128) &&
+        isStringBetween(data.reason, 1, 300) &&
+        data.createdAt is timestamp &&
+        isNonNegNumber(data.createdAtMs, 9999999999999);
+    }
+
+    function isValidStoreCustomerMessage(data, msgId) {
+      return data.keys().hasOnly([
+          'messageId', 'storeId', 'storeName', 'storeOwnerUid', 'customerId',
+          'customerName', 'senderRole', 'messageText', 'relatedOrderId', 'isRead', 'createdAt'
+        ]) &&
+        data.messageId == msgId &&
+        isValidId(data.messageId) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 0, 100) &&
+        isValidId(data.storeOwnerUid) &&
+        isValidId(data.customerId) &&
+        isStringBetween(data.customerName, 1, 100) &&
+        data.senderRole in ['customer', 'seller'] &&
+        isStringBetween(data.messageText, 1, 1000) &&
+        isStringBetween(data.relatedOrderId, 0, 128) &&
+        data.isRead is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isApprovedActiveStoreForOwner(storeId, expectedOwnerUid) {
+      return isValidId(storeId) &&
+        isValidId(expectedOwnerUid) &&
+        exists(/databases/$(database)/documents/stores/$(storeId)) &&
+        isApprovedActiveStoreForOwnerData(
+          get(/databases/$(database)/documents/stores/$(storeId)).data,
+          expectedOwnerUid
+        );
+    }
+
+    function isApprovedActiveStoreForOwnerData(storeData, expectedOwnerUid) {
+      return 'ownerUid' in storeData &&
+        storeData.ownerUid == expectedOwnerUid &&
+        'approvalStatus' in storeData &&
+        storeData.approvalStatus == 'APPROVED' &&
+        'isActive' in storeData &&
+        storeData.isActive == true;
+    }
+
+    function isValidStoreConversation(data, convId) {
+      return data.keys().hasOnly([
+          'conversationId', 'storeId', 'storeName', 'storeLogoUrl', 'storeOwnerUid',
+          'customerId', 'customerName', 'customerPhotoUrl', 'lastMessage',
+          'lastMessageSenderUid', 'lastMessageSenderRole', 'lastMessageAt',
+          'unreadCustomerCount', 'unreadSellerCount', 'relatedOrderId', 'status',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.conversationId == convId &&
+        isValidId(data.conversationId) &&
+        isValidId(data.storeId) &&
+        isStringBetween(data.storeName, 1, 100) &&
+        isStringBetween(data.storeLogoUrl, 0, 500) &&
+        isValidId(data.storeOwnerUid) &&
+        isValidId(data.customerId) &&
+        data.customerId != data.storeOwnerUid &&
+        isStringBetween(data.customerName, 1, 100) &&
+        isStringBetween(data.customerPhotoUrl, 0, 500) &&
+        isStringBetween(data.lastMessage, 0, 500) &&
+        isValidId(data.lastMessageSenderUid) &&
+        data.lastMessageSenderRole in ['customer', 'seller'] &&
+        data.lastMessageAt is timestamp &&
+        isNonNegInt(data.unreadCustomerCount, 10000) &&
+        isNonNegInt(data.unreadSellerCount, 10000) &&
+        isStringBetween(data.relatedOrderId, 0, 128) &&
+        data.status in ['open', 'archived'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStoreMessage(data, msgId) {
+      return data.keys().hasOnly([
+          'messageId', 'conversationId', 'storeId', 'storeOwnerUid', 'customerId',
+          'senderUid', 'recipientUid', 'senderRole', 'senderName', 'content',
+          'topic', 'relatedOrderId', 'deliveryStatus', 'isRead',
+          'deliveredAtMs', 'readAtMs', 'createdAt'
+        ]) &&
+        data.messageId == msgId &&
+        isValidId(data.messageId) &&
+        isValidId(data.conversationId) &&
+        isValidId(data.storeId) &&
+        isValidId(data.storeOwnerUid) &&
+        isValidId(data.customerId) &&
+        data.customerId != data.storeOwnerUid &&
+        isValidId(data.senderUid) &&
+        isValidId(data.recipientUid) &&
+        data.senderUid != data.recipientUid &&
+        data.senderRole in ['customer', 'seller'] &&
+        isStringBetween(data.senderName, 1, 100) &&
+        isStringBetween(data.content, 1, 1000) &&
+        data.topic in ['general', 'availability', 'ingredients', 'order', 'menu'] &&
+        isStringBetween(data.relatedOrderId, 0, 128) &&
+        data.deliveryStatus in ['sent', 'delivered', 'read'] &&
+        data.isRead is bool &&
+        isNonNegInt(data.deliveredAtMs, 9999999999999) &&
+        isNonNegInt(data.readAtMs, 9999999999999) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidMessageParticipant(data, partId) {
+      return data.keys().hasOnly([
+          'participantId', 'conversationId', 'storeId', 'storeOwnerUid', 'customerId',
+          'userUid', 'role', 'displayName', 'avatarUrl', 'unreadCount',
+          'lastReadAtMs', 'joinedAt', 'updatedAt'
+        ]) &&
+        data.participantId == partId &&
+        isValidId(data.participantId) &&
+        isValidId(data.conversationId) &&
+        isValidId(data.storeId) &&
+        isValidId(data.storeOwnerUid) &&
+        isValidId(data.customerId) &&
+        data.customerId != data.storeOwnerUid &&
+        isValidId(data.userUid) &&
+        data.role in ['customer', 'seller'] &&
+        (
+          (data.role == 'customer' && data.userUid == data.customerId) ||
+          (data.role == 'seller' && data.userUid == data.storeOwnerUid)
+        ) &&
+        isStringBetween(data.displayName, 1, 100) &&
+        isStringBetween(data.avatarUrl, 0, 500) &&
+        isNonNegInt(data.unreadCount, 10000) &&
+        isNonNegInt(data.lastReadAtMs, 9999999999999) &&
+        data.joinedAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // === Collection Rules ===
 
     // 1. Admins directory
@@ -832,6 +2159,8 @@ service cloud.firestore {
         isValidUserProfile(incoming(), userId) &&
         (!('role' in incoming()) || incoming().role == 'customer') &&
         (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
+        (!('sellerStatus' in incoming()) || incoming().sellerStatus == '') &&
+        (!('storeId' in incoming()) || incoming().storeId == '') &&
         (
           (hasCustomerEmailSignedIn() && incoming().email.lower() == request.auth.token.email.lower()) ||
           (isLegacyPhoneSignedIn() && incoming().email == '' && incoming().mobileNumber == request.auth.token.phone_number)
@@ -906,8 +2235,10 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
+          'createdBy', 'storeId', 'storeName',
           'name', 'category', 'description', 'price', 'servingSize',
-          'imageUrl', 'isAvailable', 'isFeatured', 'sortOrder',
+          'imageUrl', 'isAvailable', 'isPublished',
+          'isFeatured', 'featuredVisible', 'featuredSortOrder', 'sortOrder',
           'customizationEnabled', 'customizationGroups', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(itemId);
@@ -986,11 +2317,12 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(riderId);
     }
 
-    // 6. Orders (Delivery Only, COD Only, Shared Real-Time Source of Truth)
+    // 6. Orders (Delivery Only, COD Only, Shared Real-Time Source of Truth Across Customer, Seller, Admin & Rider)
     match /orders/{orderId} {
       allow get: if isValidId(orderId) && isVerifiedSignedIn() && (
         isAdmin() ||
         existing().customerId == request.auth.uid ||
+        ('storeOwnerUid' in existing() && existing().storeOwnerUid == request.auth.uid && 'storeId' in existing() && isApprovedActiveStoreOwner(existing().storeId)) ||
         (hasCustomerEmailSignedIn() && existing().riderId != '' && existing().riderId == emailToId(request.auth.token.email) && isActiveRider())
       );
 
@@ -998,11 +2330,12 @@ service cloud.firestore {
       allow list: if isVerifiedSignedIn() && (
         isBootstrappedAdmin() ||
         resource.data.customerId == request.auth.uid ||
+        resource.data.storeOwnerUid == request.auth.uid ||
         (hasCustomerEmailSignedIn() && resource.data.riderId != '' && resource.data.riderId == emailToId(request.auth.token.email))
       );
 
       allow create: if isVerifiedSignedIn() && isValidId(orderId) && (
-        isValidCustomerOrderCreate(incoming(), orderId) ||
+        isValidCustomerOrderCreate(orderId) ||
         (
           isAdmin() &&
           incoming().id == orderId &&
@@ -1031,7 +2364,7 @@ service cloud.firestore {
             incoming().paymentStatus in ['pending_collection', 'collected'] &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'orderId', 'customerName', 'customerPhone', 'barangay',
-              'status', 'orderStatus',
+              'status', 'orderStatus', 'riderDeliveryStage',
               'riderId', 'assignedRiderId', 'riderName', 'riderPhone', 'riderAcknowledged',
               'paymentStatus', 'codCollectedAtMs', 'codCollectedBy',
               'codCollectedAmount', 'codCollectionStatus', 'codReconciliationStatus', 'codReconciliationNote',
@@ -1048,29 +2381,44 @@ service cloud.firestore {
             existing().riderId != '' &&
             existing().riderId == emailToId(request.auth.token.email) &&
             isActiveRider() && (
-              // Action 1: Acknowledge assignment
+              // Action 1: Acknowledge, arrived at store, en route to customer, or arrived at customer
               (
-                existing().status in ['ready_for_delivery', 'rider_assigned'] &&
                 incoming().status == existing().status &&
-                incoming().riderAcknowledged == true &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['riderAcknowledged', 'statusHistory', 'updatedAt'])
-              ) ||
-              // Action 2: Pick up food (Out for Delivery)
-              (
-                existing().status in ['ready_for_delivery', 'rider_assigned'] &&
-                incoming().status == 'out_for_delivery' &&
-                incoming().riderAcknowledged == true &&
+                (
+                  (
+                    existing().status in ['confirmed', 'preparing', 'ready_for_delivery', 'rider_assigned'] &&
+                    incoming().riderAcknowledged == true &&
+                    (!('riderDeliveryStage' in incoming()) || incoming().riderDeliveryStage in ['assigned', 'arrived_at_store'])
+                  ) ||
+                  (
+                    existing().status == 'out_for_delivery' &&
+                    incoming().riderDeliveryStage in ['on_the_way', 'arrived_at_customer']
+                  )
+                ) &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'orderStatus', 'riderAcknowledged', 'pickedUpAt', 'statusHistory', 'updatedAt'
+                  'riderAcknowledged', 'riderDeliveryStage', 'arrivedAtStoreAt', 'onTheWayAt', 'arrivedAtCustomerAt', 'statusHistory', 'updatedAt'
+                ])
+              ) ||
+              // Action 2: Confirm order picked up (moves canonical status to out_for_delivery)
+              (
+                existing().status in ['confirmed', 'preparing', 'ready_for_delivery', 'rider_assigned'] &&
+                incoming().status == 'out_for_delivery' &&
+                incoming().orderStatus == 'out_for_delivery' &&
+                incoming().riderAcknowledged == true &&
+                (!('riderDeliveryStage' in incoming()) || incoming().riderDeliveryStage in ['picked_up', 'on_the_way']) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'orderStatus', 'riderAcknowledged', 'riderDeliveryStage', 'pickedUpAt', 'statusHistory', 'updatedAt'
                 ])
               ) ||
               // Action 3: Mark Delivered (does NOT auto-mark COD collected)
               (
                 existing().status == 'out_for_delivery' &&
                 incoming().status == 'delivered' &&
+                incoming().orderStatus == 'delivered' &&
                 incoming().paymentStatus == existing().paymentStatus &&
+                (!('riderDeliveryStage' in incoming()) || incoming().riderDeliveryStage == 'delivered') &&
                 incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'orderStatus', 'deliveredAt', 'statusHistory', 'updatedAt'
+                  'status', 'orderStatus', 'riderDeliveryStage', 'deliveredAt', 'statusHistory', 'updatedAt'
                 ])
               ) ||
               // Action 4: Confirm COD Payment Collected (separate step after delivery)
@@ -1093,7 +2441,7 @@ service cloud.firestore {
               ) ||
               // Action 5: Report Delivery Issue (never marks order delivered)
               (
-                existing().status in ['ready_for_delivery', 'rider_assigned', 'out_for_delivery'] &&
+                existing().status in ['confirmed', 'preparing', 'ready_for_delivery', 'rider_assigned', 'out_for_delivery'] &&
                 incoming().status == existing().status &&
                 incoming().deliveryIssueReason in ['customer_unavailable', 'incorrect_address', 'reschedule_requested', 'other'] &&
                 isStringBetween(incoming().deliveryIssueNote, 0, 240) &&
@@ -1125,6 +2473,55 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'orderStatus', 'cancelReason', 'cancelledAt', 'statusHistory', 'updatedAt'
             ])
+          ) ||
+          // Tier 4: Approved active Store Seller managing preparation workflow for their own store's orders ONLY
+          (
+            'storeOwnerUid' in existing() &&
+            existing().storeOwnerUid == request.auth.uid &&
+            'storeId' in existing() &&
+            isApprovedActiveStoreOwner(existing().storeId) &&
+            incoming().paymentStatus == existing().paymentStatus &&
+            incoming().riderId == existing().riderId &&
+            incoming().statusHistory is list &&
+            incoming().statusHistory.size() <= 40 && (
+              // Accept order: placed -> confirmed
+              (
+                existing().status == 'placed' &&
+                incoming().status == 'confirmed' &&
+                incoming().orderStatus == 'confirmed' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'orderStatus', 'confirmedAt', 'statusHistory', 'updatedAt'
+                ])
+              ) ||
+              // Start preparing: placed/confirmed -> preparing
+              (
+                existing().status in ['placed', 'confirmed'] &&
+                incoming().status == 'preparing' &&
+                incoming().orderStatus == 'preparing' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'orderStatus', 'preparingAt', 'statusHistory', 'updatedAt'
+                ])
+              ) ||
+              // Mark ready for rider pickup: confirmed/preparing -> ready_for_delivery
+              (
+                existing().status in ['confirmed', 'preparing'] &&
+                incoming().status == 'ready_for_delivery' &&
+                incoming().orderStatus == 'ready_for_delivery' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'orderStatus', 'readyForDeliveryAt', 'statusHistory', 'updatedAt'
+                ])
+              ) ||
+              // Reject unshipped order: placed/confirmed -> cancelled
+              (
+                existing().status in ['placed', 'confirmed'] &&
+                incoming().status == 'cancelled' &&
+                incoming().orderStatus == 'cancelled' &&
+                isStringBetween(incoming().cancelReason, 1, 240) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'orderStatus', 'cancelReason', 'cancelledAt', 'statusHistory', 'updatedAt'
+                ])
+              )
+            )
           )
         );
 
@@ -1280,31 +2677,34 @@ service cloud.firestore {
               )
             )
           ) ||
-          // Tier 2b: Active rider notifying customer of permitted delivery transitions
+          // Tier 2b: Active assigned rider notifying customer of permitted delivery transitions
           (
             incoming().notificationType == 'order' &&
             isActiveRider() &&
-            (!('orderStatus' in incoming()) || incoming().orderStatus in ['out_for_delivery', 'delivered'])
+            isValidId(incoming().relatedOrderId) &&
+            isAssignedRiderOrderFor(incoming().relatedOrderId, 'customerId', incoming().customerId) &&
+            (!('orderStatus' in incoming()) || incoming().orderStatus in ['ready_for_delivery', 'out_for_delivery', 'delivered'])
+          ) ||
+          // Tier 2c: Approved active Store Seller notifying customer of their own store order preparation updates
+          (
+            incoming().notificationType == 'order' &&
+            incoming().relatedOrderId != '' &&
+            isValidId(incoming().relatedOrderId) &&
+            exists(/databases/$(database)/documents/orders/$(incoming().relatedOrderId)) &&
+            isOrderOwnedBySellerForCustomer(
+              get(/databases/$(database)/documents/orders/$(incoming().relatedOrderId)).data,
+              incoming().customerId
+            ) &&
+            (!('orderStatus' in incoming()) || incoming().orderStatus in ['confirmed', 'preparing', 'ready_for_delivery', 'cancelled'])
           )
         );
       allow update: if isVerifiedSignedIn() &&
         isValidId(notificationId) &&
-        isValidNotification(incoming(), notificationId) &&
-        incoming().notificationId == existing().notificationId &&
-        incoming().customerId == existing().customerId &&
-        incoming().title == existing().title &&
-        incoming().message == existing().message &&
-        incoming().notificationType == existing().notificationType &&
-        incoming().relatedOrderId == existing().relatedOrderId &&
-        incoming().relatedPromotionId == existing().relatedPromotionId &&
-        incoming().actionTarget == existing().actionTarget &&
-        incoming().createdAt == existing().createdAt && (
+        incoming().isRead is bool &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt']) &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) && (
           isAdmin() ||
-          (
-            existing().customerId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt']) &&
-            (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
-          )
+          existing().customerId == request.auth.uid
         );
       allow delete: if isValidId(notificationId) && isVerifiedSignedIn() && (
         isAdmin() ||
@@ -1425,16 +2825,22 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(slideId);
     }
 
-    // 14. Shared Dish Media Assets (Public single-doc get, Admin-only create/delete)
+    // 14. Shared Dish & Marketplace Media Assets (Public single-doc get, Admin or Verified Owner create)
     match /mediaAssets/{assetId} {
       allow get: if isValidId(assetId);
       allow list: if false;
-      allow create: if isAdmin() && isValidId(assetId) &&
+      allow create: if isValidId(assetId) &&
         isValidMediaAsset(incoming(), assetId) &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (isVerifiedSignedIn() && 'ownerUid' in incoming() && incoming().ownerUid == request.auth.uid)
+        );
       allow update: if false;
-      allow delete: if isAdmin() && isValidId(assetId);
+      allow delete: if isValidId(assetId) && (
+        isAdmin() ||
+        (isVerifiedSignedIn() && 'ownerUid' in existing() && existing().ownerUid == request.auth.uid)
+      );
     }
 
     // 15. Rider Notification Inbox (Private Per-Rider Alerts: Assignments, Reassignments, Cancellations, Admin Instructions)
@@ -1503,9 +2909,9 @@ service cloud.firestore {
             incoming().riderAuthUid == request.auth.uid &&
             incoming().collectionStatus == 'collected' &&
             incoming().reconciliationStatus == 'pending_verification' &&
+            (!('walletSettled' in incoming()) || incoming().walletSettled is bool) &&
             exists(/databases/$(database)/documents/orders/$(collectionId)) &&
-            get(/databases/$(database)/documents/orders/$(collectionId)).data.riderId == emailToId(request.auth.token.email) &&
-            get(/databases/$(database)/documents/orders/$(collectionId)).data.status == 'delivered'
+            isDeliveredOrderForActiveRider(get(/databases/$(database)/documents/orders/$(collectionId)).data)
           )
         );
       allow update: if isAdmin() &&
@@ -1518,7 +2924,11 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'collectedAmount', 'collectionStatus', 'reconciliationStatus',
-          'reconciliationNote', 'verifiedAt', 'verifiedByAdminUid', 'updatedAt'
+          'reconciliationNote', 'verifiedAt', 'verifiedByAdminUid',
+          'storeId', 'storeName', 'sellerUid', 'paymentMethod', 'foodSubtotal',
+          'walletSettled', 'walletSettledAtMs', 'commissionRatePercent',
+          'commissionAmount', 'netSellerAmount', 'sellerAllocations',
+          'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(collectionId);
     }
@@ -1618,19 +3028,10 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
       allow update: if isAdmin() &&
         isValidId(receiptId) &&
-        isValidOrderReceipt(incoming(), receiptId) &&
-        incoming().receiptId == existing().receiptId &&
-        incoming().orderId == existing().orderId &&
-        incoming().receiptNumber == existing().receiptNumber &&
-        incoming().sequenceNumber == existing().sequenceNumber &&
-        incoming().orderNumber == existing().orderNumber &&
-        incoming().subtotal == existing().subtotal &&
-        incoming().addOnCharges == existing().addOnCharges &&
-        incoming().deliveryFee == existing().deliveryFee &&
-        incoming().discountAmount == existing().discountAmount &&
-        incoming().otherCharges == existing().otherCharges &&
-        incoming().totalAmount == existing().totalAmount &&
-        incoming().createdAt == existing().createdAt &&
+        incoming().paymentStatus in ['pending_collection', 'collected'] &&
+        isStringBetween(incoming().orderStatus, 2, 40) &&
+        isNonNegNumber(incoming().printCount, 100000) &&
+        isNonNegNumber(incoming().lastPrintedAtMs, 9999999999999) &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'paymentStatus', 'orderStatus', 'printCount', 'lastPrintedAtMs', 'updatedAt'
@@ -1671,7 +3072,1103 @@ service cloud.firestore {
       );
     }
 
-    // 22. Connectivity test probe (read-only non-existent doc check)
+    // 22. Multi-Vendor Marketplace Stores (Admin-Only Approval & Featuring, Owner Storefront Edits Only)
+    match /stores/{storeId} {
+      allow get: if isValidId(storeId) && (
+        isAdmin() ||
+        (existing().approvalStatus == 'APPROVED' && existing().isActive == true) ||
+        (isVerifiedSignedIn() && existing().ownerUid == request.auth.uid)
+      );
+      allow list: if isBootstrappedAdmin() ||
+        (resource.data.approvalStatus == 'APPROVED' && resource.data.isActive == true) ||
+        (isVerifiedSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(storeId) &&
+        isValidMarketplaceStore(incoming(), storeId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().approvalStatus == 'PENDING' &&
+        incoming().isActive == false &&
+        incoming().isOpen == false &&
+        incoming().temporaryClosure == false &&
+        incoming().isFeatured == false &&
+        incoming().featuredActive == false &&
+        incoming().ratingAverage == 0 &&
+        incoming().ratingCount == 0 &&
+        incoming().rejectionReason == '' &&
+        incoming().approvedByAdminUid == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(storeId) &&
+        isValidMarketplaceStore(incoming(), storeId) &&
+        incoming().storeId == existing().storeId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Tier 1: Admin full governance (approve, reject, suspend, deactivate, reactivate, feature, edit)
+          (
+            isAdmin() &&
+            (
+              (incoming().approvalStatus == 'APPROVED' && incoming().isActive == true) ||
+              (incoming().isFeatured == false && incoming().featuredActive == false)
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'description', 'category', 'specialties',
+              'barangay', 'streetAddress', 'completeAddress',
+              'latitude', 'longitude', 'mapAddress', 'pickupInstructions',
+              'ownerName', 'ownerPhone', 'logoUrl', 'coverPhotoUrl', 'businessPermitUrl',
+              'operatingHours', 'approvalStatus', 'isActive', 'isOpen',
+              'temporaryClosure', 'temporaryClosureReason',
+              'isFeatured', 'featuredActive', 'featuredPriority',
+              'rejectionReason', 'additionalDocsNote', 'approvedAt', 'approvedByAdminUid',
+              'updatedAt'
+            ])
+          ) ||
+          // Tier 2a: Approved active store owner editing their own storefront & open/closure status ONLY
+          (
+            isVerifiedSignedIn() &&
+            existing().ownerUid == request.auth.uid &&
+            existing().approvalStatus == 'APPROVED' &&
+            existing().isActive == true &&
+            incoming().approvalStatus == existing().approvalStatus &&
+            incoming().isActive == existing().isActive &&
+            incoming().isFeatured == existing().isFeatured &&
+            incoming().featuredActive == existing().featuredActive &&
+            incoming().featuredPriority == existing().featuredPriority &&
+            incoming().ratingAverage == existing().ratingAverage &&
+            incoming().ratingCount == existing().ratingCount &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'description', 'category', 'specialties',
+              'barangay', 'streetAddress', 'completeAddress',
+              'latitude', 'longitude', 'mapAddress', 'pickupInstructions',
+              'ownerPhone', 'logoUrl', 'coverPhotoUrl', 'operatingHours',
+              'isOpen', 'temporaryClosure', 'temporaryClosureReason',
+              'updatedAt'
+            ])
+          ) ||
+          // Tier 2b: Pending store owner uploading requested business permit document
+          (
+            isVerifiedSignedIn() &&
+            existing().ownerUid == request.auth.uid &&
+            existing().approvalStatus == 'PENDING' &&
+            incoming().approvalStatus == 'PENDING' &&
+            incoming().isActive == false &&
+            incoming().isFeatured == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['businessPermitUrl', 'updatedAt'])
+          ) ||
+          // Tier 3: Customer submitting/updating their own review atomically updates store rating summary
+          (
+            isVerifiedSignedIn() &&
+            existing().approvalStatus == 'APPROVED' &&
+            existing().isActive == true &&
+            existsAfter(/databases/$(database)/documents/storeReviews/$('rev_' + storeId + '_' + request.auth.uid)) &&
+            incoming().ratingCount >= existing().ratingCount &&
+            incoming().ratingCount <= existing().ratingCount + 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'ratingAverage', 'ratingCount', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(storeId);
+    }
+
+    // 23. Store Registration Applications (Applicant Create PENDING / Track Own, Admin Review)
+    match /storeApplications/{applicationId} {
+      allow get: if isValidId(applicationId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        existing().ownerUid == request.auth.uid
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.ownerUid == request.auth.uid
+      );
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(applicationId) &&
+        isValidStoreApplication(incoming(), applicationId) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().status == 'PENDING' &&
+        incoming().rejectionReason == '' &&
+        incoming().adminNotes == '' &&
+        incoming().additionalDocsRequest == '' &&
+        incoming().reviewedByAdminUid == '' &&
+        existsAfter(/databases/$(database)/documents/stores/$(incoming().storeId)) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(applicationId) &&
+        isValidStoreApplication(incoming(), applicationId) &&
+        incoming().updatedAt == request.time && (
+          // Tier 1: Admin reviewing application
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'rejectionReason', 'adminNotes', 'additionalDocsRequest',
+              'reviewedByAdminUid', 'reviewedAt', 'updatedAt'
+            ])
+          ) ||
+          // Tier 2: Applicant submitting additional requested documents
+          (
+            isVerifiedSignedIn() &&
+            existing().ownerUid == request.auth.uid &&
+            existing().status == 'DOCS_REQUESTED' &&
+            incoming().status == 'PENDING' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'businessPermitUrl', 'additionalDocsResponseNote', 'status', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 24. Vendor Food Products (Public Catalog Read, Strict Own Approved Store Seller Write)
+    match /products/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if true;
+      allow create: if isValidId(productId) &&
+        isValidVendorProduct(incoming(), productId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            incoming().ownerUid == request.auth.uid &&
+            isApprovedActiveStoreOwner(incoming().storeId)
+          )
+        );
+      allow update: if isValidId(productId) &&
+        isValidVendorProduct(incoming(), productId) &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            isApprovedActiveStoreOwner(existing().storeId)
+          )
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'storeName', 'name', 'category', 'description', 'price', 'servingSize',
+          'imageUrl', 'isAvailable', 'isFeatured', 'sortOrder',
+          'customizationEnabled', 'customizationGroups', 'updatedAt'
+        ]);
+      allow delete: if isValidId(productId) && (
+        isAdmin() ||
+        (
+          existing().ownerUid == request.auth.uid &&
+          isApprovedActiveStoreOwner(existing().storeId)
+        )
+      );
+    }
+
+    // 25. Vendor Food Categories (Public Catalog Read, Strict Own Approved Store Seller Write)
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create: if isValidId(categoryId) &&
+        isValidVendorCategory(incoming(), categoryId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            incoming().ownerUid == request.auth.uid &&
+            isApprovedActiveStoreOwner(incoming().storeId)
+          )
+        );
+      allow update: if isValidId(categoryId) &&
+        isValidVendorCategory(incoming(), categoryId) &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            isApprovedActiveStoreOwner(existing().storeId)
+          )
+        ) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'sortOrder', 'isActive', 'updatedAt'
+        ]);
+      allow delete: if isValidId(categoryId) && (
+        isAdmin() ||
+        (
+          existing().ownerUid == request.auth.uid &&
+          isApprovedActiveStoreOwner(existing().storeId)
+        )
+      );
+    }
+
+    // 26. Store Reviews (Public Read, Verified Customer Own Review Create/Update)
+    match /storeReviews/{reviewId} {
+      allow get: if isValidId(reviewId);
+      allow list: if true;
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(reviewId) &&
+        isValidStoreReview(incoming(), reviewId) &&
+        incoming().customerId == request.auth.uid &&
+        exists(/databases/$(database)/documents/stores/$(incoming().storeId)) &&
+        get(/databases/$(database)/documents/stores/$(incoming().storeId)).data.approvalStatus == 'APPROVED' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedSignedIn() &&
+        isValidId(reviewId) &&
+        isValidStoreReview(incoming(), reviewId) &&
+        existing().customerId == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'customerName', 'rating', 'comment', 'updatedAt'
+        ]);
+      allow delete: if isValidId(reviewId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid
+      );
+    }
+
+    // 27. Real-Time Store & Messaging Notifications (Private Per-Recipient Alerts)
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        existing().recipientUid == request.auth.uid
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.recipientUid == request.auth.uid
+      );
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(notificationId) &&
+        isValidSellerNotification(incoming(), notificationId) &&
+        incoming().isRead == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            incoming().type in ['new_order', 'order_cancelled', 'customer_message'] &&
+            incoming().recipientUid != request.auth.uid &&
+            isApprovedActiveStoreForOwner(incoming().storeId, incoming().recipientUid)
+          ) ||
+          (
+            incoming().type == 'seller_message' &&
+            incoming().recipientUid != request.auth.uid &&
+            'conversationId' in incoming() &&
+            isValidId(incoming().conversationId) &&
+            isApprovedActiveStoreForOwner(incoming().storeId, request.auth.uid) &&
+            isConversationAfterMatch(incoming().conversationId, incoming().storeId, incoming().recipientUid)
+          ) ||
+          (
+            incoming().type == 'withdrawal_submitted' &&
+            incoming().recipientUid == request.auth.uid &&
+            isApprovedActiveStoreForOwner(incoming().storeId, request.auth.uid)
+          ) ||
+          (
+            incoming().type == 'wallet_earnings' &&
+            incoming().relatedOrderId != '' &&
+            isValidDeliveredCollectedOrderForRider(incoming().relatedOrderId) &&
+            exists(/databases/$(database)/documents/walletTransactions/$('earn_' + incoming().relatedOrderId + '_' + incoming().recipientUid))
+          ) ||
+          (
+            incoming().type in [
+              'featured_activated', 'featured_expiring_24h', 'featured_expiring_1h',
+              'featured_expired', 'featured_renewed',
+              'cashin_submitted', 'wallet_transfer_completed'
+            ] &&
+            incoming().recipientUid == request.auth.uid &&
+            isApprovedActiveStoreOwner(incoming().storeId)
+          ) ||
+          (
+            incoming().type == 'order_status' &&
+            isActiveRider() &&
+            isValidId(incoming().relatedOrderId) &&
+            isAssignedRiderOrderFor(incoming().relatedOrderId, 'storeOwnerUid', incoming().recipientUid)
+          )
+        );
+      allow update: if isVerifiedSignedIn() &&
+        isValidId(notificationId) &&
+        incoming().isRead is bool &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt']) && (
+          isAdmin() ||
+          existing().recipientUid == request.auth.uid
+        );
+      allow delete: if isValidId(notificationId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        existing().recipientUid == request.auth.uid
+      );
+    }
+
+    // 28. Legacy Store-Customer Messages (Preserved for Backward Compatibility)
+    match /storeMessages/{messageId} {
+      allow get: if isValidId(messageId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid ||
+        existing().storeOwnerUid == request.auth.uid
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.customerId == request.auth.uid ||
+        resource.data.storeOwnerUid == request.auth.uid
+      );
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(messageId) &&
+        isValidStoreCustomerMessage(incoming(), messageId) &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/stores/$(incoming().storeId)) &&
+        get(/databases/$(database)/documents/stores/$(incoming().storeId)).data.ownerUid == incoming().storeOwnerUid && (
+          (
+            incoming().senderRole == 'customer' &&
+            incoming().customerId == request.auth.uid
+          ) ||
+          (
+            incoming().senderRole == 'seller' &&
+            incoming().storeOwnerUid == request.auth.uid &&
+            isApprovedActiveStoreOwner(incoming().storeId)
+          )
+        );
+      allow update: if isValidId(messageId) &&
+        isValidStoreCustomerMessage(incoming(), messageId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead']) && (
+          isAdmin() ||
+          (isVerifiedSignedIn() && existing().senderRole == 'customer' && existing().storeOwnerUid == request.auth.uid) ||
+          (isVerifiedSignedIn() && existing().senderRole == 'seller' && existing().customerId == request.auth.uid)
+        );
+      allow delete: if false;
+    }
+
+    // 29. Customer-to-Seller Conversations (Strict Participant & Approved-Store Privacy)
+    match /conversations/{conversationId} {
+      allow get: if isValidId(conversationId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        (resource == null && conversationId.matches('^conv_[a-zA-Z0-9_-]+$')) ||
+        (resource != null && (existing().customerId == request.auth.uid || existing().storeOwnerUid == request.auth.uid))
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.customerId == request.auth.uid ||
+        resource.data.storeOwnerUid == request.auth.uid
+      );
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(conversationId) &&
+        isValidStoreConversation(incoming(), conversationId) &&
+        incoming().customerId == request.auth.uid &&
+        incoming().lastMessageSenderUid == request.auth.uid &&
+        incoming().lastMessageSenderRole == 'customer' &&
+        incoming().unreadCustomerCount == 0 &&
+        incoming().unreadSellerCount <= 1 &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().lastMessageAt == request.time &&
+        isApprovedActiveStoreForOwner(incoming().storeId, incoming().storeOwnerUid);
+      allow update: if isValidId(conversationId) &&
+        isValidStoreConversation(incoming(), conversationId) &&
+        incoming().conversationId == existing().conversationId &&
+        incoming().storeId == existing().storeId &&
+        incoming().storeOwnerUid == existing().storeOwnerUid &&
+        incoming().customerId == existing().customerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Tier 1: Admin moderation
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'unreadCustomerCount', 'unreadSellerCount', 'updatedAt'
+            ])
+          ) ||
+          // Tier 2a: Customer sending a new message to an approved active store
+          (
+            isVerifiedSignedIn() &&
+            existing().customerId == request.auth.uid &&
+            incoming().lastMessageSenderUid == request.auth.uid &&
+            incoming().lastMessageSenderRole == 'customer' &&
+            incoming().lastMessageAt == request.time &&
+            incoming().unreadCustomerCount == 0 &&
+            incoming().unreadSellerCount >= existing().unreadSellerCount &&
+            incoming().unreadSellerCount <= existing().unreadSellerCount + 1 &&
+            incoming().status == 'open' &&
+            isApprovedActiveStoreForOwner(existing().storeId, existing().storeOwnerUid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastMessage', 'lastMessageSenderUid', 'lastMessageSenderRole',
+              'lastMessageAt', 'unreadCustomerCount', 'unreadSellerCount',
+              'relatedOrderId', 'customerName', 'customerPhotoUrl',
+              'storeName', 'storeLogoUrl', 'status', 'updatedAt'
+            ])
+          ) ||
+          // Tier 2b: Customer marking seller replies as read
+          (
+            isVerifiedSignedIn() &&
+            existing().customerId == request.auth.uid &&
+            incoming().unreadCustomerCount == 0 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'unreadCustomerCount', 'updatedAt'
+            ])
+          ) ||
+          // Tier 2c: Approved active store seller replying to customer
+          (
+            isVerifiedSignedIn() &&
+            existing().storeOwnerUid == request.auth.uid &&
+            incoming().lastMessageSenderUid == request.auth.uid &&
+            incoming().lastMessageSenderRole == 'seller' &&
+            incoming().lastMessageAt == request.time &&
+            incoming().unreadSellerCount == 0 &&
+            incoming().unreadCustomerCount >= existing().unreadCustomerCount &&
+            incoming().unreadCustomerCount <= existing().unreadCustomerCount + 1 &&
+            incoming().status == 'open' &&
+            isApprovedActiveStoreForOwner(existing().storeId, request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastMessage', 'lastMessageSenderUid', 'lastMessageSenderRole',
+              'lastMessageAt', 'unreadCustomerCount', 'unreadSellerCount',
+              'storeName', 'storeLogoUrl', 'status', 'updatedAt'
+            ])
+          ) ||
+          // Tier 2d: Store seller marking customer messages as read
+          (
+            isVerifiedSignedIn() &&
+            existing().storeOwnerUid == request.auth.uid &&
+            incoming().unreadSellerCount == 0 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'unreadSellerCount', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 30. Customer-to-Seller Messages (Atomic, Immutable Content, Strict Delivery & Read Receipts)
+    match /messages/{messageId} {
+      allow get: if isValidId(messageId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        existing().customerId == request.auth.uid ||
+        existing().storeOwnerUid == request.auth.uid
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.customerId == request.auth.uid ||
+        resource.data.storeOwnerUid == request.auth.uid
+      );
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(messageId) &&
+        isValidStoreMessage(incoming(), messageId) &&
+        incoming().senderUid == request.auth.uid &&
+        incoming().deliveryStatus == 'sent' &&
+        incoming().isRead == false &&
+        incoming().deliveredAtMs == 0 &&
+        incoming().readAtMs == 0 &&
+        incoming().createdAt == request.time &&
+        existsAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)) &&
+        isApprovedActiveStoreForOwner(incoming().storeId, incoming().storeOwnerUid) && (
+          (
+            incoming().senderRole == 'customer' &&
+            incoming().customerId == request.auth.uid &&
+            incoming().recipientUid == incoming().storeOwnerUid
+          ) ||
+          (
+            incoming().senderRole == 'seller' &&
+            incoming().storeOwnerUid == request.auth.uid &&
+            incoming().recipientUid == incoming().customerId
+          )
+        );
+      allow update: if isValidId(messageId) &&
+        isValidStoreMessage(incoming(), messageId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'deliveryStatus', 'isRead', 'deliveredAtMs', 'readAtMs'
+        ]) && (
+          isAdmin() ||
+          (
+            isVerifiedSignedIn() &&
+            existing().recipientUid == request.auth.uid && (
+              // Mark delivered (cannot revert a read message back to delivered)
+              (
+                existing().isRead == false &&
+                incoming().isRead == false &&
+                incoming().deliveryStatus == 'delivered' &&
+                incoming().deliveredAtMs > 0
+              ) ||
+              // Mark read
+              (
+                incoming().isRead == true &&
+                incoming().deliveryStatus == 'read' &&
+                incoming().readAtMs > 0
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 31. Message Participants (Explicit Participant Membership & Unread Tracking)
+    match /messageParticipants/{participantId} {
+      allow get: if isValidId(participantId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        (resource == null && participantId.matches('^part_[a-zA-Z0-9_-]+$')) ||
+        (resource != null && (existing().userUid == request.auth.uid || existing().customerId == request.auth.uid || existing().storeOwnerUid == request.auth.uid))
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.userUid == request.auth.uid ||
+        resource.data.customerId == request.auth.uid ||
+        resource.data.storeOwnerUid == request.auth.uid
+      );
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(participantId) &&
+        isValidMessageParticipant(incoming(), participantId) &&
+        incoming().joinedAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          request.auth.uid == incoming().customerId ||
+          request.auth.uid == incoming().storeOwnerUid
+        ) &&
+        existsAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)) &&
+        getAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.storeId == incoming().storeId &&
+        getAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.customerId == incoming().customerId &&
+        getAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.storeOwnerUid == incoming().storeOwnerUid;
+      allow update: if isValidId(participantId) &&
+        isValidMessageParticipant(incoming(), participantId) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'avatarUrl', 'unreadCount', 'lastReadAtMs', 'updatedAt'
+        ]) && (
+          isAdmin() ||
+          (
+            isVerifiedSignedIn() &&
+            (
+              existing().customerId == request.auth.uid ||
+              existing().storeOwnerUid == request.auth.uid
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 32. Seller Wallets (Admin Governance + Atomic Idempotent Rider COD Credit; Sellers Read Own Only)
+    match /sellerWallets/{sellerUid} {
+      allow get: if isValidId(sellerUid) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        isOwner(sellerUid) ||
+        isActiveRider()
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.sellerUid == request.auth.uid
+      );
+      allow create: if isValidId(sellerUid) &&
+        isValidSellerWallet(incoming(), sellerUid) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          isAtomicRiderWalletCredit(incoming(), incoming(), sellerUid, true)
+        );
+      allow update: if isValidId(sellerUid) &&
+        isValidSellerWallet(incoming(), sellerUid) &&
+        incoming().sellerUid == existing().sellerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'availableBalance', 'totalEarnings', 'totalCommissionPaid',
+              'lastTransactionId', 'updatedAt'
+            ]) &&
+            isAtomicRiderWalletCredit(incoming(), existing(), sellerUid, false)
+          ) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'topUpBalance', 'totalPromoSpent', 'lastTransactionId', 'updatedAt'
+            ]) &&
+            isAtomicSellerFeaturedFeeDebit(incoming(), existing(), sellerUid)
+          ) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'availableBalance', 'topUpBalance', 'lastTransactionId', 'updatedAt'
+            ]) &&
+            isAtomicSellerEarningToTopUpTransfer(incoming(), existing(), sellerUid)
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 33. Seller Payout Accounts & KYC Verification (Protected Bank/GCash & KYC Docs; Admin-Only KYC Approval)
+    match /sellerPayoutAccounts/{sellerUid} {
+      allow get: if isValidId(sellerUid) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        isOwner(sellerUid)
+      );
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(sellerUid) &&
+        isValidSellerPayoutAccount(incoming(), sellerUid) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isOwner(sellerUid) &&
+            isApprovedActiveStoreForOwner(incoming().storeId, request.auth.uid) &&
+            incoming().kycStatus in ['not_submitted', 'pending'] &&
+            incoming().kycRejectionReason == '' &&
+            incoming().kycReviewedByAdminUid == ''
+          )
+        );
+      allow update: if isValidId(sellerUid) &&
+        isValidSellerPayoutAccount(incoming(), sellerUid) &&
+        incoming().sellerUid == existing().sellerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isOwner(sellerUid) &&
+            isApprovedActiveStoreForOwner(existing().storeId, request.auth.uid) &&
+            incoming().storeId == existing().storeId &&
+            incoming().kycReviewedByAdminUid == existing().kycReviewedByAdminUid &&
+            incoming().kycRejectionReason == existing().kycRejectionReason &&
+            (
+              (
+                existing().kycStatus == 'verified' &&
+                incoming().kycStatus == 'verified' &&
+                incoming().kycDocumentType == existing().kycDocumentType &&
+                incoming().kycDocumentUrl == existing().kycDocumentUrl &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'storeName', 'defaultMethod', 'gcashNumber', 'gcashAccountName',
+                  'bankName', 'bankAccountNumber', 'bankAccountName', 'updatedAt'
+                ])
+              ) ||
+              (
+                existing().kycStatus != 'verified' &&
+                (
+                  incoming().kycStatus == existing().kycStatus ||
+                  (incoming().kycStatus == 'pending' && incoming().kycDocumentUrl != '')
+                ) &&
+                incoming().kycStatus != 'verified' &&
+                (incoming().kycStatus != 'rejected' || existing().kycStatus == 'rejected') &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'storeName', 'defaultMethod', 'gcashNumber', 'gcashAccountName',
+                  'bankName', 'bankAccountNumber', 'bankAccountName',
+                  'kycDocumentType', 'kycDocumentUrl', 'kycStatus', 'kycSubmittedAt', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 34. Wallet Transaction Ledger (Strictly Immutable Financial History)
+    match /walletTransactions/{transactionId} {
+      allow get: if isValidId(transactionId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        (isActiveRider() && transactionId.matches('^(earn|comm)_[a-zA-Z0-9_-]+$')) ||
+        (resource != null && existing().sellerUid == request.auth.uid)
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.sellerUid == request.auth.uid
+      );
+      allow create: if isValidId(transactionId) &&
+        isValidWalletTransaction(incoming(), transactionId) &&
+        incoming().createdAt == request.time && (
+          isAdmin() ||
+          isValidRiderWalletTransactionCreate(incoming(), transactionId) ||
+          isValidSellerFeaturedWalletTxCreate(incoming(), transactionId) ||
+          isValidSellerTransferTxCreate(incoming(), transactionId)
+        );
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 35. Seller Withdrawal Requests (Seller Pending Create Only; Strict Admin Two-Stage Governance)
+    match /withdrawalRequests/{requestId} {
+      allow get: if isValidId(requestId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        existing().sellerUid == request.auth.uid
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.sellerUid == request.auth.uid
+      );
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(requestId) &&
+        isValidWithdrawalRequest(incoming(), requestId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            incoming().sellerUid == request.auth.uid &&
+            incoming().status == 'pending' &&
+            incoming().payoutReference == '' &&
+            incoming().rejectionReason == '' &&
+            incoming().adminNote == '' &&
+            incoming().processedByAdminUid == '' &&
+            incoming().paidByAdminUid == '' &&
+            isApprovedActiveStoreForOwner(incoming().storeId, request.auth.uid) &&
+            isEligibleSellerWalletForWithdrawal(request.auth.uid, incoming().requestedAmount)
+          )
+        );
+      allow update: if isAdmin() &&
+        isValidId(requestId) &&
+        isValidWithdrawalRequest(incoming(), requestId) &&
+        incoming().requestId == existing().requestId &&
+        incoming().sellerUid == existing().sellerUid &&
+        incoming().storeId == existing().storeId &&
+        incoming().requestedAmount == existing().requestedAmount &&
+        incoming().withdrawalMethod == existing().withdrawalMethod &&
+        incoming().accountNumber == existing().accountNumber &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isValidWithdrawalStatusTransition(existing().status, incoming().status, incoming());
+      allow delete: if false;
+    }
+
+    // 36. Platform Wallet Configuration (Commission % & Withdrawal Limits)
+    match /walletSettings/{settingId} {
+      allow get: if settingId == 'default' && isVerifiedSignedIn();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() &&
+        settingId == 'default' &&
+        isValidWalletSettings(incoming(), settingId) &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        settingId == 'default' &&
+        isValidWalletSettings(incoming(), settingId) &&
+        incoming().settingId == existing().settingId &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 37. Immutable Wallet Admin Audit Logs
+    match /walletAuditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() &&
+        isValidId(logId) &&
+        isValidWalletAuditLog(incoming(), logId) &&
+        incoming().adminUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 38. Per-Seller Commission Configuration (Strictly Admin-Writable; Sellers Read Own Only)
+    match /sellerCommissionSettings/{sellerUid} {
+      allow get: if isValidId(sellerUid) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        isOwner(sellerUid) ||
+        isActiveRider()
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.sellerUid == request.auth.uid
+      );
+      allow create: if isAdmin() &&
+        isValidId(sellerUid) &&
+        isValidSellerCommissionConfig(incoming(), sellerUid) &&
+        incoming().updatedByAdminUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(sellerUid) &&
+        isValidSellerCommissionConfig(incoming(), sellerUid) &&
+        incoming().sellerUid == existing().sellerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedByAdminUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 39. Immutable Admin Commission Ledger (Deductions & Reversals; Admin + Atomic Rider Deduction Only)
+    match /commissionTransactions/{commissionId} {
+      allow get: if isValidId(commissionId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        (isActiveRider() && commissionId.matches('^comm_[a-zA-Z0-9_-]+$')) ||
+        (resource != null && existing().sellerUid == request.auth.uid)
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.sellerUid == request.auth.uid
+      );
+      allow create: if isValidId(commissionId) &&
+        isValidCommissionTransaction(incoming(), commissionId) &&
+        incoming().createdAt == request.time && (
+          isAdmin() ||
+          isValidRiderCommissionTransactionCreate(incoming(), commissionId)
+        );
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 40. Featured Menu Settings (Admin-Configurable Paid Slot Price & Limits; Public Read)
+    match /featuredMenuSettings/{settingId} {
+      allow get: if settingId == 'default';
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() &&
+        settingId == 'default' &&
+        isValidFeaturedMenuSettings(incoming(), settingId) &&
+        incoming().updatedByAdminUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        settingId == 'default' &&
+        isValidFeaturedMenuSettings(incoming(), settingId) &&
+        incoming().settingId == existing().settingId &&
+        incoming().updatedByAdminUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 41. Featured Dishes (Public Customer Feed; Permanent Free Slot / Independent Paid Subscriptions)
+    match /featuredDishes/{featuredId} {
+      allow get: if isValidId(featuredId);
+      allow list: if true;
+      allow create: if isValidId(featuredId) &&
+        isValidFeaturedDish(incoming(), featuredId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          isValidSellerFreeFeaturedDishWrite(incoming(), featuredId) ||
+          isValidSellerPaidFeaturedDishAtomicWrite(incoming(), featuredId)
+        );
+      allow update: if isValidId(featuredId) &&
+        isValidFeaturedDish(incoming(), featuredId) &&
+        incoming().featuredId == existing().featuredId &&
+        incoming().sellerUid == existing().sellerUid &&
+        incoming().storeId == existing().storeId &&
+        incoming().slotType == existing().slotType &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().status == 'approved' &&
+            existing().slotType == 'free' &&
+            incoming().feePaid == 0 &&
+            incoming().paymentId == '' &&
+            isValidSellerFreeFeaturedDishWrite(incoming(), featuredId)
+          ) ||
+          (
+            existing().slotType == 'paid' &&
+            incoming().productId == existing().productId &&
+            isValidSellerPaidFeaturedDishAtomicWrite(incoming(), featuredId)
+          ) ||
+          (
+            isVerifiedSignedIn() &&
+            existing().sellerUid == request.auth.uid &&
+            existing().slotType == 'paid' &&
+            'expiresAt' in existing() &&
+            existing().expiresAt is timestamp &&
+            request.time >= existing().expiresAt &&
+            incoming().subscriptionStatus == 'expired' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['subscriptionStatus', 'updatedAt'])
+          ) ||
+          (
+            isVerifiedSignedIn() &&
+            existing().sellerUid == request.auth.uid &&
+            existing().status == 'approved' &&
+            incoming().status == existing().status &&
+            incoming().productId == existing().productId &&
+            incoming().feePaid == existing().feePaid &&
+            incoming().paymentId == existing().paymentId &&
+            incoming().moderationReason == existing().moderationReason &&
+            incoming().moderatedByAdminUid == existing().moderatedByAdminUid &&
+            isApprovedActiveStoreOwner(existing().storeId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'storeName', 'dishName', 'category', 'description', 'price',
+              'servingSize', 'imageUrl', 'isAvailable', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(featuredId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        (
+          existing().sellerUid == request.auth.uid &&
+          isApprovedActiveStoreOwner(existing().storeId)
+        )
+      );
+    }
+
+    // 42. Independent Per-Dish Featured Subscriptions (Tamper-Proof Expiration & Permanent History)
+    match /featuredDishSubscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        (resource == null && subscriptionId.matches('^fmsub_[a-zA-Z0-9_-]+$')) ||
+        (resource != null && existing().sellerUid == request.auth.uid)
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.sellerUid == request.auth.uid
+      );
+      allow create: if isValidId(subscriptionId) &&
+        isValidFeaturedDishSubscription(incoming(), subscriptionId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          isValidSellerFeaturedSubscriptionCreate(incoming(), subscriptionId)
+        );
+      allow update: if isValidId(subscriptionId) &&
+        isValidFeaturedDishSubscription(incoming(), subscriptionId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'notified24hSent', 'notified1hSent', 'notifiedExpiredSent', 'updatedAt'
+        ]) &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isVerifiedSignedIn() &&
+            existing().sellerUid == request.auth.uid &&
+            existing().status == 'active' && (
+              (
+                incoming().status == 'renewed' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                existsAfter(/databases/$(database)/documents/featuredDishes/$(existing().featuredId)) &&
+                getAfter(/databases/$(database)/documents/featuredDishes/$(existing().featuredId)).data.activeSubscriptionId != subscriptionId
+              ) ||
+              (
+                request.time >= existing().expiresAt &&
+                incoming().status == 'expired' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notifiedExpiredSent', 'updatedAt'])
+              ) ||
+              (
+                existing().notified24hSent == false &&
+                incoming().notified24hSent == true &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['notified24hSent', 'updatedAt'])
+              ) ||
+              (
+                existing().notified1hSent == false &&
+                incoming().notified1hSent == true &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['notified1hSent', 'updatedAt'])
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 43. Immutable Featured Menu Payment History (Admin + Owner Seller Read; Atomic Seller Create Only)
+    match /featuredMenuPayments/{paymentId} {
+      allow get: if isValidId(paymentId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        (resource == null && paymentId.matches('^fmpay_[a-zA-Z0-9_-]+$')) ||
+        (resource != null && existing().sellerUid == request.auth.uid)
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.sellerUid == request.auth.uid
+      );
+      allow create: if isValidId(paymentId) &&
+        isValidFeaturedMenuPayment(incoming(), paymentId) &&
+        incoming().createdAt == request.time && (
+          isAdmin() ||
+          isValidSellerFeaturedPaymentCreate(incoming(), paymentId)
+        );
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 44. Official Admin GCash Payment Settings (Verified Signed-In Read; Admin-Only Write)
+    match /gcashPaymentSettings/{settingId} {
+      allow get: if settingId == 'default' && isVerifiedSignedIn();
+      allow list: if isBootstrappedAdmin();
+      allow create, update: if isAdmin() &&
+        settingId == 'default' &&
+        isValidGcashSettings(incoming()) &&
+        incoming().updatedByAdminUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 45. Seller Manual GCash Cash-In Requests (Pending Create Only; Strict One-Time Admin Verification)
+    match /cashInRequests/{requestId} {
+      allow get: if isValidId(requestId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        existing().sellerUid == request.auth.uid
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.sellerUid == request.auth.uid
+      );
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(requestId) &&
+        isValidCashInRequest(incoming(), requestId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            incoming().sellerUid == request.auth.uid &&
+            incoming().status == 'pending_verification' &&
+            incoming().verifiedByAdminUid == '' &&
+            incoming().walletTransactionId == '' &&
+            incoming().rejectionReason == '' &&
+            incoming().adminNote == '' &&
+            isApprovedActiveStoreOwner(incoming().storeId)
+          )
+        );
+      allow update: if isAdmin() &&
+        isValidId(requestId) &&
+        isValidCashInRequest(incoming(), requestId) &&
+        existing().status == 'pending_verification' &&
+        incoming().requestId == existing().requestId &&
+        incoming().sellerUid == existing().sellerUid &&
+        incoming().storeId == existing().storeId &&
+        incoming().requestedAmount == existing().requestedAmount &&
+        incoming().gcashReferenceNumber == existing().gcashReferenceNumber &&
+        incoming().proofImageUrl == existing().proofImageUrl &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().verifiedByAdminUid == request.auth.uid && (
+          (
+            incoming().status == 'approved' &&
+            incoming().walletTransactionId == 'cin_' + requestId &&
+            existsAfter(/databases/$(database)/documents/walletTransactions/$('cin_' + requestId))
+          ) ||
+          (
+            incoming().status == 'rejected' &&
+            incoming().walletTransactionId == '' &&
+            isStringBetween(incoming().rejectionReason, 4, 300)
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 46. Immutable Wallet Balance Reconciliation Reports (Admin-Only Read & Create)
+    match /walletReconciliationReports/{reportId} {
+      allow get: if isValidId(reportId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() &&
+        isValidId(reportId) &&
+        incoming().reportId == reportId &&
+        incoming().triggeredByUid == request.auth.uid &&
+        incoming().status in ['healthy', 'discrepancies_found'] &&
+        incoming().discrepancies is list &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // 47. Immutable Wallet Security & Fraud Audit Logs (Admin Read; Append-Only Create)
+    match /walletSecurityLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(logId) &&
+        incoming().logId == logId &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().severity in ['info', 'warning', 'critical'] &&
+        isStringBetween(incoming().message, 1, 400) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // 48. Rider Delivery Fee Commission Settings (Admin-Only Write; Active Rider Own/Default Read)
+    match /rider_commission_settings/{settingId} {
+      allow get: if isValidId(settingId) && (
+        isAdmin() ||
+        (isActiveRider() && (settingId == 'default' || settingId == emailToId(request.auth.token.email)))
+      );
+      allow list: if isBootstrappedAdmin();
+      allow create, update: if isAdmin() && isValidId(settingId) && isValidRiderCommissionSetting(incoming(), settingId);
+      allow delete: if isAdmin() && isValidId(settingId) && settingId != 'default';
+    }
+
+    // 49. Immutable Rider Delivery Fee & Commission Transactions (1-to-1 per Delivered+Collected Order)
+    match /rider_delivery_fee_transactions/{transactionId} {
+      allow get: if isValidId(transactionId) && (
+        isAdmin() ||
+        (isActiveRider() && existing().riderDocId == emailToId(request.auth.token.email))
+      );
+      allow list: if isBootstrappedAdmin() || (
+        hasCustomerEmailSignedIn() && resource.data.riderDocId == emailToId(request.auth.token.email)
+      );
+      allow create: if isValidId(transactionId) &&
+        isValidRiderDeliveryFeeTransaction(incoming(), transactionId) && (
+          isAdmin() ||
+          isValidRiderFeeCreateByRider(incoming(), transactionId)
+        );
+      allow update, delete: if false;
+    }
+
+    // 50. Connectivity test probe (read-only non-existent doc check)
     match /test/connection {
       allow get: if true;
       allow write: if false;
