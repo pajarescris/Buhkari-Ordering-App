@@ -14,6 +14,7 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         injectRegister: null,
         includeAssets: [
+          'favicon.ico',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
@@ -23,9 +24,9 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'BUHKARI HOUSE',
-          short_name: 'BUHKARI',
-          description: 'A Royal Arabian Rice Experience',
+          name: 'Bailen Food Hub',
+          short_name: 'Bailen Hub',
+          description: 'Bailen Food Hub — Order • Enjoy • Be Happy. Local food delivery in Bailen, Cavite.',
           start_url: '/',
           scope: '/',
           display: 'standalone',
@@ -62,7 +63,7 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
           globIgnores: ['**/uploads/**', '**/firebase-messaging-sw.js', '**/assets/aistudio/**'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/rider(?:\/|$)/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/rider(?:\/|$)/, /^\/__\//],
           runtimeCaching: [
             {
               // Serve Rider Portal HTML shell from network first so /rider/* always gets rider-manifest.webmanifest, with offline fallback
@@ -71,7 +72,7 @@ export default defineConfig(() => {
                 (url.pathname === '/rider' || url.pathname.startsWith('/rider/')),
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'buhkari-rider-shell',
+                cacheName: 'bfh-rider-shell',
                 networkTimeoutSeconds: 4,
                 expiration: {
                   maxEntries: 10,
@@ -97,7 +98,7 @@ export default defineConfig(() => {
               urlPattern: ({ url }) => url.pathname.startsWith('/uploads/'),
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'buhkari-media-uploads',
+                cacheName: 'bfh-media-uploads',
                 networkTimeoutSeconds: 4,
                 expiration: {
                   maxEntries: 60,
@@ -109,7 +110,7 @@ export default defineConfig(() => {
               urlPattern: /^https:\/\/firebasestorage\.googleapis\.com\/.*/i,
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'buhkari-firebase-storage',
+                cacheName: 'bfh-firebase-storage',
                 networkTimeoutSeconds: 4,
                 expiration: {
                   maxEntries: 60,
@@ -121,7 +122,7 @@ export default defineConfig(() => {
               urlPattern: /^https:\/\/fonts\.(googleapis|gstatic)\.com\/.*/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'buhkari-google-fonts',
+                cacheName: 'bfh-google-fonts',
                 expiration: {
                   maxEntries: 20,
                   maxAgeSeconds: 60 * 60 * 24 * 365,

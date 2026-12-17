@@ -162,6 +162,10 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   // Menu & Categories state
   const [newCatName, setNewCatName] = useState('');
   const [savingCat, setSavingCat] = useState(false);
+  const [deletingCatId, setDeletingCatId] = useState<string | null>(null);
+  const [togglingOpenStatus, setTogglingOpenStatus] = useState(false);
+  const [markingNotifId, setMarkingNotifId] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
   const [productModalOpen, setProductModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<VendorProduct | null>(null);
   const [prodName, setProdName] = useState('');
@@ -486,9 +490,9 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
               {!user
                 ? 'Please sign in with your approved store owner account to access your private Seller Dashboard.'
                 : statusLabel === 'PENDING' || statusLabel === 'DOCS_REQUESTED'
-                ? 'Your store application is still under review by BUHKARI HOUSE Admin. You will be able to open your Seller Dashboard immediately after approval.'
+                ? 'Your store application is still under review by Bailen Food Hub Admin. You will be able to open your Seller Dashboard immediately after approval.'
                 : statusLabel === 'SUSPENDED' || statusLabel === 'INACTIVE'
-                ? 'Your store is currently suspended or inactive. Contact BUHKARI HOUSE Admin for assistance.'
+                ? 'Your store is currently suspended or inactive. Contact Bailen Food Hub Admin for assistance.'
                 : 'Register your local Bailen food business from the Customer Portal and wait for Admin approval to unlock your Seller Dashboard.'}
             </p>
           </div>
@@ -548,6 +552,8 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   };
 
   const handleToggleOpenQuick = async () => {
+    if (togglingOpenStatus) return;
+    setTogglingOpenStatus(true);
     try {
       await sellerUpdateStoreProfile(sellerStore, { isOpen: !sellerStore.isOpen });
       notify(
@@ -557,6 +563,45 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
       );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to toggle store status.', 'err');
+    } finally {
+      setTogglingOpenStatus(false);
+    }
+  };
+
+  const handleDeleteCategory = async (catId: string, catName: string) => {
+    if (deletingCatId === catId) return;
+    setDeletingCatId(catId);
+    try {
+      await sellerDeleteCategory(catId);
+      notify(`Category "${catName}" deleted.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to delete category.', 'err');
+    } finally {
+      setDeletingCatId(null);
+    }
+  };
+
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    if (markingNotifId === notificationId) return;
+    setMarkingNotifId(notificationId);
+    try {
+      await markSellerNotificationRead(notificationId);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to mark notification as read.', 'err');
+    } finally {
+      setMarkingNotifId(null);
+    }
+  };
+
+  const handleSellerSignOut = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await signOut();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to sign out.', 'err');
+    } finally {
+      setSigningOut(false);
     }
   };
 
@@ -898,16 +943,23 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
             <button
               type="button"
+              disabled={togglingOpenStatus}
               onClick={() => void handleToggleOpenQuick()}
               title="Toggle Store Open / Closed"
-              className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
+              className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-colors disabled:opacity-60 ${
                 sellerStore.isOpen
                   ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300 hover:bg-emerald-950'
                   : 'bg-zinc-900 border-zinc-700 text-zinc-300 hover:bg-zinc-800'
               }`}
             >
-              <Power className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{sellerStore.isOpen ? 'Open' : 'Closed'}</span>
+              {togglingOpenStatus ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Power className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {togglingOpenStatus ? 'Saving...' : sellerStore.isOpen ? 'Open' : 'Closed'}
+              </span>
             </button>
 
             <button
@@ -921,11 +973,12 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
             <button
               type="button"
-              onClick={() => void signOut()}
+              disabled={signingOut}
+              onClick={() => void handleSellerSignOut()}
               aria-label="Sign out"
-              className="p-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white border border-zinc-800"
+              className="p-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-zinc-400 hover:text-white border border-zinc-800"
             >
-              <LogOut className="w-4 h-4" />
+              {signingOut ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogOut className="w-4 h-4" />}
             </button>
           </div>
         </div>
@@ -1004,7 +1057,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                 </h2>
                 <p className="text-xs text-zinc-400">
                   Live orders placed exclusively for {sellerStore.name}. Riders are dispatched by
-                  BUHKARI HOUSE once you mark orders Ready for Pickup.
+                  Bailen Food Hub once you mark orders Ready for Pickup.
                 </p>
               </div>
               <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -1286,11 +1339,16 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                       {cat.name}
                       <button
                         type="button"
-                        onClick={() => void sellerDeleteCategory(cat.id)}
+                        disabled={deletingCatId === cat.id}
+                        onClick={() => void handleDeleteCategory(cat.id, cat.name)}
                         aria-label={`Delete ${cat.name}`}
-                        className="text-zinc-500 hover:text-red-400"
+                        className="text-zinc-500 hover:text-red-400 disabled:opacity-50"
                       >
-                        <X className="w-3.5 h-3.5" />
+                        {deletingCatId === cat.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <X className="w-3.5 h-3.5" />
+                        )}
                       </button>
                     </span>
                   ))
@@ -2104,11 +2162,16 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                       {!n.isRead && (
                         <button
                           type="button"
-                          onClick={() => void markSellerNotificationRead(n.notificationId)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-200"
+                          disabled={markingNotifId === n.notificationId}
+                          onClick={() => void handleMarkNotificationRead(n.notificationId)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-[11px] text-zinc-200"
                         >
-                          <Check className="w-3 h-3" />
-                          Read
+                          {markingNotifId === n.notificationId ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Check className="w-3 h-3" />
+                          )}
+                          {markingNotifId === n.notificationId ? 'Saving...' : 'Read'}
                         </button>
                       )}
                     </div>

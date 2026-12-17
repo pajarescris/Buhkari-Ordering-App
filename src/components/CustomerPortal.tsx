@@ -11,6 +11,7 @@ import {
   Clock,
   Edit3,
   Home,
+  Loader2,
   Lock,
   LogOut,
   Mail,
@@ -48,6 +49,7 @@ import {
   TRACKING_STEPS,
 } from '../lib/catalog';
 import { apiRequest, isNativeBundledApp, isTransientNetworkError } from '../lib/api';
+import { handleCardKeyDown } from '../lib/clickFeedback';
 import { normalizeFirestoreMenuItem } from '../lib/catalogSync';
 import {
   db,
@@ -166,7 +168,10 @@ import {
 import { ProductCustomizationModal } from './ProductCustomizationModal';
 import { CustomerMessagesView, type CustomerMessageTarget } from './CustomerMessagesView';
 import { CustomerNotificationsView } from './CustomerNotificationsView';
-import { CustomerAuthModal, type CustomerAuthMode } from './CustomerAuthModal';
+import {
+  CustomerAuthModal,
+  type CustomerAuthMode,
+} from './CustomerAuthModal';
 import { CustomerWelcomeModal } from './CustomerWelcomeModal';
 import { PWAInstallButton } from './PWAInstallButton';
 import { MarketplaceHome } from './MarketplaceHome';
@@ -237,6 +242,8 @@ export function CustomerPortal({
     sellerApplications,
     hasPasswordProvider,
     isLegacyPhoneOnlyUser,
+    authError,
+    clearAuthError,
     signInWithGoogle,
     signOut,
     updateProfileContact,
@@ -496,6 +503,8 @@ export function CustomerPortal({
   const [showAddressForm, setShowAddressForm] = useState(false);
   const [addressForm, setAddressForm] = useState(EMPTY_ADDRESS_FORM);
   const [addressSaving, setAddressSaving] = useState(false);
+  const [deletingAddressId, setDeletingAddressId] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
 
   // Customer orders (shared real-time Firestore primary + Cloud SQL fallback)
   const [firestoreOrders, setFirestoreOrders] = useState<Order[]>([]);
@@ -653,6 +662,14 @@ export function CustomerPortal({
     const timer = window.setTimeout(() => setToast(null), 5000);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  // Surface OAuth redirect or inline social sign-in errors clearly when modal is closed
+  useEffect(() => {
+    if (authError && !showAuthModal) {
+      showToast('Sign-in Notice', authError, 'error');
+      clearAuthError();
+    }
+  }, [authError, showAuthModal, showToast, clearAuthError]);
 
   // Keep cart synced with live flagship menu, vendor products, and store metadata
   useEffect(() => {
@@ -1453,7 +1470,7 @@ export function CustomerPortal({
       if (live.status !== 'cancelled') {
         showToast(
           'Order Already Confirmed',
-          `Order ${live.orderNumber} was just confirmed by BUHKARI HOUSE and can no longer be cancelled.`,
+          `Order ${live.orderNumber} was just confirmed by Bailen Food Hub and can no longer be cancelled.`,
           'info'
         );
       }
@@ -1476,7 +1493,7 @@ export function CustomerPortal({
       setCancelOrderReason('');
       showToast(
         'Cannot Cancel Order',
-        'This order has already been confirmed by BUHKARI HOUSE and can no longer be cancelled.',
+        'This order has already been confirmed by Bailen Food Hub and can no longer be cancelled.',
         'error'
       );
       return;
@@ -2425,7 +2442,8 @@ export function CustomerPortal({
   };
 
   const handleDeleteAddress = async (addr: SavedDeliveryAddress) => {
-    if (!user) return;
+    if (!user || deletingAddressId === addr.id) return;
+    setDeletingAddressId(addr.id);
     try {
       if (isNativeBundledApp()) {
         await deleteSavedAddressFromFirestore(user.uid, addr.id);
@@ -2440,6 +2458,20 @@ export function CustomerPortal({
       showToast('Address removed', `${addr.label} was deleted from your saved addresses.`, 'info');
     } catch (err) {
       showToast('Unable to remove address', formatUserFriendlyError(err), 'error');
+    } finally {
+      setDeletingAddressId(null);
+    }
+  };
+
+  const handleCustomerSignOut = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await signOut();
+    } catch (err) {
+      showToast('Could not sign out', formatUserFriendlyError(err), 'error');
+    } finally {
+      setSigningOut(false);
     }
   };
 
@@ -2497,7 +2529,7 @@ export function CustomerPortal({
       const rawArea = areaByBarangayId.get(selectedAddressBailen.barangayId) || null;
       if (rawArea && rawArea.isActive && !rawArea.feeConfigured) {
         setCheckoutError(
-          `Admin Configuration Warning: Delivery fee for Brgy. ${selectedAddressBailen.barangay} has not been configured yet. Please contact BUHKARI HOUSE admin.`
+          `Admin Configuration Warning: Delivery fee for Brgy. ${selectedAddressBailen.barangay} has not been configured yet. Please contact Bailen Food Hub admin.`
         );
       } else {
         setCheckoutError(
@@ -2949,11 +2981,11 @@ export function CustomerPortal({
           >
             <img
               src={BRAND_LOGO_URL}
-              alt="BUHKARI HOUSE crest"
+              alt="Bailen Food Hub logo"
               className="w-8 h-8 sm:w-9 sm:h-9 rounded-full object-cover border border-amber-500/40 shrink-0"
             />
             <span className="font-display text-base sm:text-lg md:text-xl font-bold tracking-tight text-[#141416] whitespace-nowrap shrink-0">
-              BUHKARI HOUSE
+              Bailen Food Hub
             </span>
           </button>
 
@@ -3169,7 +3201,7 @@ export function CustomerPortal({
                       Special Offers & Updates
                     </h2>
                   </div>
-                  <span className="text-xs text-zinc-500">From BUHKARI HOUSE</span>
+                  <span className="text-xs text-zinc-500">From Bailen Food Hub</span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                   {visiblePromotions.map((promo) => (
@@ -3187,8 +3219,9 @@ export function CustomerPortal({
                           <img
                             src={promo.imageUrl}
                             alt={promo.title}
+                            draggable={false}
                             referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
+                            className="w-full h-full object-cover select-none"
                           />
                         </div>
                       )}
@@ -3224,7 +3257,7 @@ export function CustomerPortal({
                       Delivery service areas are currently being configured
                     </p>
                     <p className="text-xs text-amber-800 mt-0.5">
-                      BUHKARI HOUSE delivers exclusively to admin-approved service areas with transparent delivery fees.
+                      Bailen Food Hub delivers exclusively to admin-approved service areas with transparent delivery fees.
                     </p>
                   </div>
                 </div>
@@ -3248,7 +3281,7 @@ export function CustomerPortal({
                     Featured Menu
                   </h2>
                   <p className="text-sm text-zinc-500 mt-1">
-                    Official BUHKARI HOUSE &amp; approved Bailen partner store favorites · Cash on Delivery only
+                    Official Bailen Food Hub &amp; approved Bailen partner store favorites · Cash on Delivery only
                   </p>
                 </div>
 
@@ -3267,7 +3300,7 @@ export function CustomerPortal({
 
               {/* Category Segmented Buttons (Live from all Featured & Official Dishes) */}
               {featuredCategoryNames.length > 0 && (
-                <div className="flex items-center gap-2 overflow-x-auto pb-1 -mx-4 px-4 md:mx-0 md:px-0">
+                <div className="flex items-center gap-2 carousel-scroll-x no-scrollbar pb-1 -mx-4 px-4 md:mx-0 md:px-0">
                   {['All', ...featuredCategoryNames].map((cat) => {
                     const active = selectedCategory === cat;
                     return (
@@ -3320,7 +3353,7 @@ export function CustomerPortal({
                   </p>
                   <p className="text-sm text-zinc-500 max-w-md mx-auto">
                     {liveFeaturedCatalog.length === 0
-                      ? 'Official BUHKARI HOUSE specialties and approved partner store favorites will appear here as soon as they are featured.'
+                      ? 'Official Bailen Food Hub specialties and approved partner store favorites will appear here as soon as they are featured.'
                       : 'Try clearing your search or selecting another dish category.'}
                   </p>
                   {(searchQuery.trim() !== '' || selectedCategory !== 'All') && (
@@ -3431,7 +3464,7 @@ export function CustomerPortal({
                             <p className="text-[11px] sm:text-xs text-zinc-500 leading-relaxed line-clamp-2">
                               {product.description ||
                                 (source === 'admin'
-                                  ? 'Official BUHKARI HOUSE house specialty, freshly prepared to order.'
+                                  ? 'Official Bailen Food Hub house specialty, freshly prepared to order.'
                                   : 'Freshly prepared partner kitchen specialty.')}
                             </p>
 
@@ -3534,16 +3567,16 @@ export function CustomerPortal({
               )}
             </section>
 
-            {/* Official BUHKARI HOUSE Menu (All Published & Available Admin Dishes) */}
+            {/* Official Bailen Food Hub Menu (All Published & Available Admin Dishes) */}
             {publishedAvailableAdminDishes.length > 0 && (
               <section id="official-menu" className="space-y-5 pt-2">
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
                   <div>
                     <h2 className="font-display text-2xl md:text-3xl font-bold text-zinc-900">
-                      BUHKARI HOUSE Official Menu
+                      Bailen Food Hub Official Menu
                     </h2>
                     <p className="text-sm text-zinc-500 mt-1">
-                      All published official house dishes prepared directly by BUHKARI HOUSE · Cash on Delivery
+                      All published official house dishes prepared directly by Bailen Food Hub · Cash on Delivery
                     </p>
                   </div>
                   <span className="text-xs font-semibold text-zinc-500 font-mono-num">
@@ -3555,7 +3588,7 @@ export function CustomerPortal({
                 {filteredOfficialAdminDishes.length === 0 ? (
                   <div className="bg-white border border-zinc-200 rounded-2xl p-6 text-center">
                     <p className="text-sm text-zinc-500">
-                      No official BUHKARI HOUSE dishes match the active search or category filter.
+                      No official Bailen Food Hub dishes match the active search or category filter.
                     </p>
                   </div>
                 ) : (
@@ -3625,7 +3658,7 @@ export function CustomerPortal({
 
                               <p className="text-[11px] sm:text-xs text-zinc-500 leading-relaxed line-clamp-2">
                                 {item.description ||
-                                  'Official BUHKARI HOUSE specialty prepared fresh to order.'}
+                                  'Official Bailen Food Hub specialty prepared fresh to order.'}
                               </p>
 
                               {(item.servingSize || hasCustomizations) && (
@@ -3782,7 +3815,7 @@ export function CustomerPortal({
                       <p className="text-sm text-zinc-600 leading-relaxed pt-1">
                         {selectedFeaturedDish.product.description ||
                           (selectedFeaturedDish.source === 'admin'
-                            ? 'Freshly prepared to order by BUHKARI HOUSE Official Kitchen.'
+                            ? 'Freshly prepared to order by Bailen Food Hub Official Kitchen.'
                             : 'Freshly prepared to order by our approved Bailen partner store.')}
                       </p>
                     </div>
@@ -4094,7 +4127,7 @@ export function CustomerPortal({
                           {BAILEN_MUNICIPALITY}, {BAILEN_PROVINCE}
                         </h2>
                         <p className="text-xs text-zinc-500">
-                          BUHKARI HOUSE delivers exclusively within the 14 barangays of General Emilio Aguinaldo (Bailen), Cavite.
+                          Bailen Food Hub delivers exclusively within the 14 barangays of General Emilio Aguinaldo (Bailen), Cavite.
                         </p>
                       </div>
                       {user && (
@@ -4186,7 +4219,7 @@ export function CustomerPortal({
                               <span>
                                 Admin Configuration Warning: Brgy.{' '}
                                 {selectedBarangayArea.barangayName || selectedBarangayArea.barangay}{' '}
-                                is active, but its delivery fee has not been configured by BUHKARI HOUSE admin yet.
+                                is active, but its delivery fee has not been configured by Bailen Food Hub admin yet.
                               </span>
                             </span>
                           ) : (
@@ -4224,7 +4257,7 @@ export function CustomerPortal({
                             type="button"
                             onClick={() =>
                               openCustomerSignIn(
-                                'Create your BUHKARI HOUSE customer account to save delivery addresses and place COD orders.',
+                                'Create your Bailen Food Hub customer account to save delivery addresses and place COD orders.',
                                 'signup'
                               )
                             }
@@ -4296,18 +4329,24 @@ export function CustomerPortal({
                           );
                           const addrCoords = getAddressCoordinates(addr);
                           const addrPinReady = isAddressPinConfirmed(addr);
+                          const selectCheckoutAddress = () => {
+                            if (addr.id !== selectedAddressId) {
+                              setCheckoutPinReviewed(false);
+                            }
+                            setSelectedAddressId(addr.id);
+                            if (approved) {
+                              setSelectedCheckoutBarangayId(approved.barangayId);
+                            }
+                          };
                           return (
                             <div
                               key={addr.id}
-                              onClick={() => {
-                                if (addr.id !== selectedAddressId) {
-                                  setCheckoutPinReviewed(false);
-                                }
-                                setSelectedAddressId(addr.id);
-                                if (approved) {
-                                  setSelectedCheckoutBarangayId(approved.barangayId);
-                                }
-                              }}
+                              role="button"
+                              tabIndex={0}
+                              aria-pressed={isSelected}
+                              data-feedback-card="true"
+                              onClick={selectCheckoutAddress}
+                              onKeyDown={(e) => handleCardKeyDown(e, selectCheckoutAddress)}
                               className={`p-4 rounded-xl border cursor-pointer transition-colors ${
                                 isSelected
                                   ? 'border-[#991B1B] bg-red-50/30'
@@ -4423,7 +4462,7 @@ export function CustomerPortal({
                                 ) : (
                                   <p className="text-xs text-amber-900 mt-0.5">
                                     This saved address does not have a confirmed GPS pin yet. Pin your
-                                    exact house or delivery gate on the map so your BUHKARI HOUSE rider
+                                    exact house or delivery gate on the map so your Bailen Food Hub rider
                                     can navigate straight to you.
                                   </p>
                                 )}
@@ -4495,7 +4534,7 @@ export function CustomerPortal({
                             Cash on Delivery (COD)
                           </p>
                           <p className="text-xs text-zinc-600 leading-relaxed">
-                            Pay your BUHKARI HOUSE delivery rider directly in cash upon receiving your food. No online transfers or payment proofs needed.
+                            Pay your Bailen Food Hub delivery rider directly in cash upon receiving your food. No online transfers or payment proofs needed.
                           </p>
                         </div>
                       </div>
@@ -4638,7 +4677,7 @@ export function CustomerPortal({
                     type="button"
                     onClick={() =>
                       openCustomerSignIn(
-                        'Sign in with your email and password to track your BUHKARI HOUSE orders.',
+                        'Sign in with your email and password to track your Bailen Food Hub orders.',
                         'login'
                       )
                     }
@@ -4850,17 +4889,17 @@ export function CustomerPortal({
               <div className="max-w-xl mx-auto bg-white border border-zinc-200 rounded-2xl p-8 sm:p-10 text-center space-y-4">
                 <MessageSquare className="w-10 h-10 text-zinc-400 mx-auto" />
                 <h1 className="font-display text-2xl font-bold text-zinc-900">
-                  Message BUHKARI HOUSE
+                  Message Bailen Food Hub
                 </h1>
                 <p className="text-sm text-zinc-500 max-w-md mx-auto">
-                  Sign in with your email and password or Google account to chat privately with BUHKARI HOUSE about dishes, pricing, special offers, and your delivery orders.
+                  Sign in with your email and password or Google account to chat privately with Bailen Food Hub about dishes, pricing, special offers, and your delivery orders.
                 </p>
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5 pt-1">
                   <button
                     type="button"
                     onClick={() =>
                       openCustomerSignIn(
-                        'Sign in to message BUHKARI HOUSE directly.',
+                        'Sign in to message Bailen Food Hub directly.',
                         'login'
                       )
                     }
@@ -4873,7 +4912,7 @@ export function CustomerPortal({
                     type="button"
                     onClick={() =>
                       openCustomerSignIn(
-                        'Create a customer account to chat with BUHKARI HOUSE.',
+                        'Create a customer account to chat with Bailen Food Hub.',
                         'signup'
                       )
                     }
@@ -4898,7 +4937,7 @@ export function CustomerPortal({
                 customerMobile={
                   profile?.mobileNumber || user.phoneNumber || selectedAddress?.mobileNumber || ''
                 }
-                customerEmail={user.email || ''}
+                customerEmail={user.email || profile?.email || ''}
                 customerPhotoUrl={profile?.photoURL || user.photoURL || ''}
                 conversation={conversation}
                 storeConversations={storeConversations}
@@ -4926,14 +4965,14 @@ export function CustomerPortal({
                   Notification Center
                 </h1>
                 <p className="text-sm text-zinc-500 max-w-md mx-auto">
-                  Sign in with your email and password or Google account to view real-time order updates, admin replies, and exclusive BUHKARI HOUSE announcements.
+                  Sign in with your email and password or Google account to view real-time order updates, admin replies, and exclusive Bailen Food Hub announcements.
                 </p>
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5 pt-1">
                   <button
                     type="button"
                     onClick={() =>
                       openCustomerSignIn(
-                        'Sign in to view your order alerts and BUHKARI HOUSE promotions.',
+                        'Sign in to view your order alerts and Bailen Food Hub promotions.',
                         'login'
                       )
                     }
@@ -4995,7 +5034,7 @@ export function CustomerPortal({
               <div className="bg-white border border-zinc-200 rounded-2xl p-8 text-center space-y-4">
                 <UserIcon className="w-10 h-10 text-zinc-400 mx-auto" />
                 <p className="text-sm text-zinc-600 max-w-md mx-auto">
-                  Sign in or create a BUHKARI HOUSE customer account for persistent sessions, saved delivery addresses, and instant order tracking.
+                  Sign in or create a Bailen Food Hub customer account for persistent sessions, saved delivery addresses, and instant order tracking.
                 </p>
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5 pt-1">
                   <button
@@ -5032,9 +5071,6 @@ export function CustomerPortal({
                     Continue with Google
                   </button>
                 </div>
-                <div className="max-w-md mx-auto pt-4 text-left">
-                  <PWAInstallButton variant="card" />
-                </div>
                 <div className="pt-4 border-t border-zinc-100">
                   <button
                     type="button"
@@ -5042,15 +5078,12 @@ export function CustomerPortal({
                     className="text-xs font-semibold text-zinc-500 hover:text-[#991B1B] inline-flex items-center gap-1.5"
                   >
                     <Truck className="w-3.5 h-3.5" />
-                    <span>BUHKARI HOUSE Delivery Rider? Open Rider Portal (/rider/login)</span>
+                    <span>Bailen Food Hub Delivery Rider? Open Rider Portal (/rider/login)</span>
                   </button>
                 </div>
               </div>
             ) : (
               <>
-                {/* Install BUHKARI HOUSE App (Chrome PWA) */}
-                <PWAInstallButton variant="card" />
-
                 {/* Role Portals & Bailen Store Partner Access */}
                 <section className="bg-[#141416] text-white rounded-2xl p-5 space-y-3">
                   <div className="flex items-center gap-2 text-xs text-amber-300 font-medium">
@@ -5117,7 +5150,7 @@ export function CustomerPortal({
                         <span>Add Email &amp; Password to Your Account</span>
                       </h2>
                       <p className="text-xs text-amber-900/90 leading-relaxed">
-                        BUHKARI HOUSE now uses Email &amp; Password sign-in instead of SMS OTP. Link an email address and password below to keep all your existing orders, saved addresses, and messages intact.
+                        Bailen Food Hub now uses Email &amp; Password sign-in instead of SMS OTP. Link an email address and password below to keep all your existing orders, saved addresses, and messages intact.
                       </p>
                     </div>
                     <form
@@ -5151,7 +5184,7 @@ export function CustomerPortal({
                           setLegacyConfirmPasswordInput('');
                           showToast(
                             'Account upgraded',
-                            'Email & Password sign-in is now linked to your existing BUHKARI HOUSE account.',
+                            'Email & Password sign-in is now linked to your existing Bailen Food Hub account.',
                             'success'
                           );
                         } catch (err) {
@@ -5212,6 +5245,7 @@ export function CustomerPortal({
                       </h2>
                       <p className="text-xs text-zinc-500 mt-0.5">
                         {user.email ||
+                          profile?.email ||
                           (user.phoneNumber
                             ? formatPhoneDisplay(user.phoneNumber)
                             : profile?.mobileNumber || 'Signed-in Customer')}
@@ -5219,11 +5253,16 @@ export function CustomerPortal({
                     </div>
                     <button
                       type="button"
-                      onClick={signOut}
-                      className="min-h-[40px] px-3.5 py-2 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 flex items-center gap-1.5"
+                      disabled={signingOut}
+                      onClick={() => void handleCustomerSignOut()}
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-60 flex items-center gap-1.5"
                     >
-                      <LogOut className="w-3.5 h-3.5" />
-                      <span>Sign Out</span>
+                      {signingOut ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <LogOut className="w-3.5 h-3.5" />
+                      )}
+                      <span>{signingOut ? 'Signing Out...' : 'Sign Out'}</span>
                     </button>
                   </div>
 
@@ -5449,11 +5488,16 @@ export function CustomerPortal({
                               </button>
                               <button
                                 type="button"
+                                disabled={deletingAddressId === addr.id}
                                 aria-label="Delete saved address"
-                                onClick={() => handleDeleteAddress(addr)}
-                                className="min-w-[40px] min-h-[40px] rounded-lg text-zinc-500 hover:text-[#991B1B] hover:bg-red-50 flex items-center justify-center"
+                                onClick={() => void handleDeleteAddress(addr)}
+                                className="min-w-[40px] min-h-[40px] rounded-lg text-zinc-500 hover:text-[#991B1B] hover:bg-red-50 disabled:opacity-50 flex items-center justify-center"
                               >
-                                <Trash2 className="w-4 h-4" />
+                                {deletingAddressId === addr.id ? (
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-4 h-4" />
+                                )}
                               </button>
                             </div>
                           </div>
@@ -5501,7 +5545,7 @@ export function CustomerPortal({
                         },
                         {
                           key: 'messageNotifications',
-                          title: 'Messages from BUHKARI HOUSE',
+                          title: 'Messages from Bailen Food Hub',
                           desc: 'Instant alerts when restaurant admin replies to your questions.',
                         },
                         {
@@ -5667,7 +5711,7 @@ export function CustomerPortal({
                 <div className="space-y-1">
                   <p className="text-xs font-semibold text-[#991B1B] inline-flex items-center gap-1">
                     <Sparkles className="w-3.5 h-3.5" />
-                    <span>BUHKARI HOUSE Promotion</span>
+                    <span>Bailen Food Hub Promotion</span>
                   </p>
                   <h2 className="font-display text-xl font-bold text-zinc-900">
                     {selectedPromotion.title}
@@ -5731,7 +5775,7 @@ export function CustomerPortal({
                 <div className="space-y-1">
                   <p className="text-xs font-semibold text-[#991B1B] inline-flex items-center gap-1">
                     <Megaphone className="w-3.5 h-3.5" />
-                    <span>BUHKARI HOUSE Announcement</span>
+                    <span>Bailen Food Hub Announcement</span>
                   </p>
                   <h2 className="font-display text-xl font-bold text-zinc-900">
                     {selectedAnnouncement.title}
@@ -6020,7 +6064,7 @@ export function CustomerPortal({
                       PIN YOUR DELIVERY LOCATION *
                     </p>
                     <p className="text-xs text-zinc-300">
-                      Help your BUHKARI HOUSE rider find your exact gate or house entrance.
+                      Help your Bailen Food Hub rider find your exact gate or house entrance.
                     </p>
                   </div>
                   <button
@@ -6239,7 +6283,7 @@ export function CustomerPortal({
             </div>
 
             <p className="text-sm text-zinc-600 leading-relaxed">
-              You can cancel this order while it is still waiting for confirmation from BUHKARI HOUSE. Once confirmed by the kitchen, cancellation is no longer available.
+              You can cancel this order while it is still waiting for confirmation from Bailen Food Hub. Once confirmed by the kitchen, cancellation is no longer available.
             </p>
 
             <label className="block space-y-1.5">
@@ -6359,7 +6403,7 @@ function OrderDetailView({
               )}
             </div>
             <p className="text-xs text-red-900/85">
-              {order.cancelReason || 'This order was cancelled by BUHKARI HOUSE.'}
+              {order.cancelReason || 'This order was cancelled by Bailen Food Hub.'}
             </p>
           </div>
         ) : (
@@ -6428,7 +6472,7 @@ function OrderDetailView({
             <div className="space-y-0.5">
               <p className="text-sm font-semibold text-zinc-900">Need to cancel this order?</p>
               <p className="text-xs text-zinc-600">
-                Available only while your order is still pending confirmation from BUHKARI HOUSE.
+                Available only while your order is still pending confirmation from Bailen Food Hub.
               </p>
             </div>
             <button

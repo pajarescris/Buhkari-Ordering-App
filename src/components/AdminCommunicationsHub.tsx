@@ -9,6 +9,7 @@ import {
   ExternalLink,
   History,
   Image as ImageIcon,
+  Loader2,
   Megaphone,
   MessageSquare,
   Package,
@@ -95,21 +96,21 @@ interface AdminCommunicationsHubProps {
 const EXAMPLE_PROMO_TEMPLATES = [
   {
     label: 'Special Offer',
-    title: 'BUHKARI HOUSE SPECIAL OFFER!',
+    title: 'BAILEN FOOD HUB SPECIAL OFFER!',
     description:
-      'Craving delicious Biryani, Bukhari, or Kabsa? Order today and enjoy our latest special offers!',
+      'Craving local favorites, biryani, or grilled platters? Order today and enjoy our latest special offers!',
   },
   {
     label: 'New Menu Alert',
     title: 'NEW MENU ALERT!',
     description:
-      'Discover our delicious new Arabian rice specialties. Order now through BUHKARI HOUSE!',
+      'Discover delicious new dishes from Bailen kitchens. Order now through Bailen Food Hub!',
   },
   {
     label: 'Thank You Message',
     title: 'THANK YOU FOR ORDERING!',
     description:
-      'Thank you for choosing BUHKARI HOUSE. We appreciate your support and look forward to serving you again!',
+      'Thank you for choosing Bailen Food Hub. We appreciate your support and look forward to serving you again!',
   },
 ];
 
@@ -143,6 +144,7 @@ export function AdminCommunicationsHub({
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [adminAlertFilter, setAdminAlertFilter] = useState<'all' | AdminNotificationCategory>('all');
   const [markingAllAdminRead, setMarkingAllAdminRead] = useState(false);
+  const [markingSingleNotifId, setMarkingSingleNotifId] = useState<string | null>(null);
 
   // Messaging state
   const [messagesSubTab, setMessagesSubTab] = useState<'support' | 'store_moderation'>('support');
@@ -429,7 +431,7 @@ export function AdminCommunicationsHub({
     const targetEmail =
       selectedConversation?.customerEmail ||
       selectedCustomerRecord?.email ||
-      'customer@buhkarihouse.app';
+      'customer@bailenfoodhub.app';
 
     setSendingReply(true);
     try {
@@ -724,7 +726,7 @@ export function AdminCommunicationsHub({
               Customer Messaging Center
             </h1>
             <p className="text-xs sm:text-sm text-zinc-500 mt-0.5">
-              Reply to BUHKARI HOUSE customer inquiries or moderate customer-to-seller chats across Bailen.
+              Reply to Bailen Food Hub customer inquiries or moderate customer-to-seller chats across Bailen.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1366,7 +1368,7 @@ export function AdminCommunicationsHub({
                 required
                 minLength={2}
                 maxLength={FIELD_LIMITS.promotionTitle}
-                placeholder="e.g., BUHKARI HOUSE SPECIAL OFFER!"
+                placeholder="e.g., BAILEN FOOD HUB SPECIAL OFFER!"
                 value={promoForm.title}
                 onChange={(e) => setPromoForm((f) => ({ ...f, title: e.target.value }))}
                 className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
@@ -1628,7 +1630,7 @@ export function AdminCommunicationsHub({
                   No promotional campaigns yet
                 </p>
                 <p className="text-xs text-zinc-500 max-w-sm mx-auto">
-                  Compose your first BUHKARI HOUSE offer or new menu alert on the left, then send it directly to customers.
+                  Compose your first Bailen Food Hub offer or new menu alert on the left, then send it directly to customers.
                 </p>
               </div>
             ) : (
@@ -1771,10 +1773,14 @@ export function AdminCommunicationsHub({
   );
 
   const handleMarkSingleAdminNotificationRead = async (notificationId: string) => {
+    if (markingSingleNotifId === notificationId) return;
+    setMarkingSingleNotifId(notificationId);
     try {
       await markAdminNotificationRead(notificationId);
     } catch (err) {
       onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setMarkingSingleNotifId(null);
     }
   };
 
@@ -2026,11 +2032,18 @@ export function AdminCommunicationsHub({
                       {!item.isRead && (
                         <button
                           type="button"
+                          disabled={markingSingleNotifId === item.notificationId}
                           onClick={() => void handleMarkSingleAdminNotificationRead(item.notificationId)}
-                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-50 flex items-center gap-1"
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-55 flex items-center gap-1"
                         >
-                          <Check className="w-3.5 h-3.5" />
-                          <span>Mark as Read</span>
+                          {markingSingleNotifId === item.notificationId ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Check className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {markingSingleNotifId === item.notificationId ? 'Marking...' : 'Mark as Read'}
+                          </span>
                         </button>
                       )}
 

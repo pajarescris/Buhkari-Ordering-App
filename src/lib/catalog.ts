@@ -1,7 +1,6 @@
 import type { MenuCategory, OrderStatus } from '../types';
 
-export const BRAND_LOGO_URL =
-  '/assets/aistudio/file_00000000ea0c820988f49325717d725b_2f04a245.png';
+export const BRAND_LOGO_URL = '/assets/bailen-food-hub-logo.png';
 
 export const FOOD_IMAGES = {
   heroFeast: '/src/assets/images/hero_royal_feast_1796394186785.jpg',
@@ -34,7 +33,7 @@ export interface StarterMenuItemSeed {
   sortOrder: number;
 }
 
-// Signature BUHKARI HOUSE menu catalog that Admin can publish with one tap or customize freely
+// Signature Bailen Food Hub menu catalog that Admin can publish with one tap or customize freely
 export const SIGNATURE_MENU_SEEDS: StarterMenuItemSeed[] = [
   {
     id: 'dish_chicken_bukhari_solo',
@@ -174,13 +173,13 @@ export const ORDER_STATUS_META: Record<
   placed: {
     label: 'Order Placed',
     shortLabel: 'Order Placed',
-    description: 'Your BUHKARI HOUSE order has been successfully placed. Please wait for confirmation.',
+    description: 'Your Bailen Food Hub order has been successfully placed. Please wait for confirmation.',
     stepIndex: 0,
   },
   confirmed: {
     label: 'Confirmed',
     shortLabel: 'Confirmed',
-    description: 'Good news! BUHKARI HOUSE has confirmed your order.',
+    description: 'Good news! Bailen Food Hub has confirmed your order.',
     stepIndex: 1,
   },
   preparing: {
@@ -198,19 +197,19 @@ export const ORDER_STATUS_META: Record<
   rider_assigned: {
     label: 'Ready for Delivery',
     shortLabel: 'Rider Assigned',
-    description: 'A BUHKARI HOUSE rider has been assigned and is preparing for pickup.',
+    description: 'A Bailen Food Hub rider has been assigned and is preparing for pickup.',
     stepIndex: 3,
   },
   out_for_delivery: {
     label: 'Out for Delivery',
     shortLabel: 'Out for Delivery',
-    description: 'Your BUHKARI HOUSE order is now out for delivery. Please get ready to receive it.',
+    description: 'Your Bailen Food Hub order is now out for delivery. Please get ready to receive it.',
     stepIndex: 4,
   },
   delivered: {
     label: 'Delivered',
     shortLabel: 'Delivered',
-    description: 'Your order has been delivered. Thank you for choosing BUHKARI HOUSE!',
+    description: 'Your order has been delivered. Thank you for choosing Bailen Food Hub!',
     stepIndex: 5,
   },
   cancelled: {

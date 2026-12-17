@@ -222,7 +222,7 @@ export function validatePinAgainstBailenCoverage(
       detectedLocality,
       detectedProvince,
       warningMessage: placeLabel
-        ? `This map pin appears to be in ${placeLabel}, outside BUHKARI HOUSE's approved General Emilio Aguinaldo (Bailen), Cavite delivery area. Please verify or drag the pin closer to your exact delivery entrance.`
+        ? `This map pin appears to be in ${placeLabel}, outside Bailen Food Hub's approved General Emilio Aguinaldo (Bailen), Cavite delivery area. Please verify or drag the pin closer to your exact delivery entrance.`
         : `This map pin appears to be outside General Emilio Aguinaldo (Bailen), Cavite. Please verify or drag the pin to your exact delivery entrance in Bailen, Cavite.`,
     };
   }

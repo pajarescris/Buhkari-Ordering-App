@@ -125,6 +125,53 @@ function fromFirestoreRestFields(
   return out;
 }
 
+const REST_TIMEOUT_MS = 12_000;
+
+function isTransientNetworkOrTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = 'name' in err ? String((err as { name?: unknown }).name || '') : '';
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    msg.includes('timeout') ||
+    msg.includes('aborted') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('fetch failed') ||
+    msg.includes('network')
+  );
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: Omit<RequestInit, 'signal'>,
+  maxAttempts = 2
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(REST_TIMEOUT_MS),
+      });
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 350 * attempt));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxAttempts && isTransientNetworkOrTimeoutError(err)) {
+        await new Promise((r) => setTimeout(r, 350 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
 async function fetchFirestoreRestJson<T>(
   relativePath: string,
   queryParams?: Record<string, string>
@@ -140,10 +187,9 @@ async function fetchFirestoreRestJson<T>(
     }
   }
 
-  const res = await fetch(url.toString(), {
+  const res = await fetchWithRetry(url.toString(), {
     method: 'GET',
     headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(8000),
   });
 
   if (res.status === 404) return null;
@@ -165,7 +211,7 @@ async function runFirestoreRestCollectionQuery(
   const url = `${getFirestoreDocumentsBaseUrl(config)}:runQuery?key=${encodeURIComponent(
     config.apiKey
   )}`;
-  const res = await fetch(url, {
+  const res = await fetchWithRetry(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -177,7 +223,6 @@ async function runFirestoreRestCollectionQuery(
         limit: maxDocs,
       },
     }),
-    signal: AbortSignal.timeout(8000),
   });
 
   if (!res.ok) {
@@ -233,9 +278,10 @@ function parseSharedDeliveryAreaDoc(
   };
 }
 
-const DELIVERY_AREAS_CACHE_TTL_MS = 30_000;
+const DELIVERY_AREAS_CACHE_TTL_MS = 60_000;
 const MENU_ITEMS_CACHE_TTL_MS = 30_000;
 const RATE_LIMIT_COOLDOWN_MS = 60_000;
+const TRANSIENT_FAILURE_COOLDOWN_MS = 15_000;
 
 let cachedDeliveryAreasMap: Map<string, SharedFirestoreDeliveryArea> | null = null;
 let cachedDeliveryAreasAtMs = 0;
@@ -253,6 +299,7 @@ function isRateLimitError(err: unknown): boolean {
 export function invalidateSharedDeliveryAreasCache(): void {
   cachedDeliveryAreasMap = null;
   cachedDeliveryAreasAtMs = 0;
+  deliveryAreasRateLimitedUntilMs = 0;
 }
 
 export function invalidateSharedMenuItemsCache(): void {
@@ -302,8 +349,13 @@ export async function fetchSharedDeliveryAreaById(
       deliveryAreasRateLimitedUntilMs = Date.now() + RATE_LIMIT_COOLDOWN_MS;
       return cachedDeliveryAreasMap?.get(resolveBailenBarangayId(barangayId) || '') ?? null;
     }
-    console.warn(`Shared Firestore deliveryAreas/${barangayId} lookup fell back to SQL:`, err);
-    return null;
+    if (isTransientNetworkOrTimeoutError(err)) {
+      deliveryAreasRateLimitedUntilMs = Date.now() + TRANSIENT_FAILURE_COOLDOWN_MS;
+      return cachedDeliveryAreasMap?.get(resolveBailenBarangayId(barangayId) || '') ?? null;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    console.info(`Shared Firestore deliveryAreas/${barangayId} lookup using SQL fallback: ${detail}`);
+    return cachedDeliveryAreasMap?.get(resolveBailenBarangayId(barangayId) || '') ?? null;
   }
 }
 
@@ -354,7 +406,12 @@ export async function fetchAllSharedDeliveryAreas(): Promise<
         deliveryAreasRateLimitedUntilMs = Date.now() + RATE_LIMIT_COOLDOWN_MS;
         return cachedDeliveryAreasMap ?? result;
       }
-      console.warn('Shared Firestore deliveryAreas list fell back to SQL:', err);
+      if (isTransientNetworkOrTimeoutError(err)) {
+        deliveryAreasRateLimitedUntilMs = Date.now() + TRANSIENT_FAILURE_COOLDOWN_MS;
+        return cachedDeliveryAreasMap ?? result;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      console.info(`Shared Firestore deliveryAreas list using SQL fallback: ${detail}`);
       return cachedDeliveryAreasMap ?? result;
     } finally {
       inflightDeliveryAreasPromise = null;
@@ -434,8 +491,11 @@ export async function fetchSharedMenuItemsByIds(
   } catch (err) {
     if (isRateLimitError(err)) {
       menuItemsRateLimitedUntilMs = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+    } else if (isTransientNetworkOrTimeoutError(err)) {
+      menuItemsRateLimitedUntilMs = Date.now() + TRANSIENT_FAILURE_COOLDOWN_MS;
     } else {
-      console.warn('Shared Firestore menuItems lookup fell back to SQL:', err);
+      const detail = err instanceof Error ? err.message : String(err);
+      console.info(`Shared Firestore menuItems lookup using SQL fallback: ${detail}`);
     }
   }
   return result;
@@ -605,7 +665,7 @@ export async function syncCustomerOrderToSharedFirestore(
     orderNumber: order.orderNumber,
     idempotencyKey: order.id,
     storeId: 'buhkari_house',
-    storeName: 'BUHKARI HOUSE',
+    storeName: 'Bailen Food Hub',
     storeOwnerUid: '',
     customerId: order.customerId,
     customerName:
@@ -692,7 +752,7 @@ export async function syncCustomerOrderToSharedFirestore(
   }
 
   try {
-    const res = await fetch(commitUrl, {
+    const res = await fetchWithRetry(commitUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -713,7 +773,6 @@ export async function syncCustomerOrderToSharedFirestore(
           },
         ],
       }),
-      signal: AbortSignal.timeout(8000),
     });
 
     if (res.ok) {

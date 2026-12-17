@@ -45,8 +45,15 @@ service cloud.firestore {
         request.auth.token.phone_number.size() >= 10;
     }
 
+    function isFacebookCustomerSignedIn() {
+      return isSignedIn() &&
+        'firebase' in request.auth.token &&
+        'sign_in_provider' in request.auth.token.firebase &&
+        request.auth.token.firebase.sign_in_provider == 'facebook.com';
+    }
+
     function isVerifiedSignedIn() {
-      return hasCustomerEmailSignedIn() || isLegacyPhoneSignedIn();
+      return hasCustomerEmailSignedIn() || isLegacyPhoneSignedIn() || isFacebookCustomerSignedIn();
     }
 
     function emailToId(email) {
@@ -264,46 +271,33 @@ service cloud.firestore {
       return planKey in ['1d', '3d', '7d', '14d', '15d', '30d'];
     }
 
-    function featuredPlanPriceInData(settingsData, planKey) {
-      return 'plans' in settingsData && planKey in settingsData.plans
-        ? settingsData.plans[planKey].price
-        : defaultFeaturedPlanPrice(planKey);
+    function isValidFeaturedPlanInSettings(settingsData, planKey, amount) {
+      return (!('paidSlotsEnabled' in settingsData) || settingsData.paidSlotsEnabled == true) &&
+        (
+          ('plans' in settingsData && planKey in settingsData.plans)
+            ? (
+                settingsData.plans[planKey].enabled == true &&
+                math.abs(amount - settingsData.plans[planKey].price) <= 0.01
+              )
+            : math.abs(amount - defaultFeaturedPlanPrice(planKey)) <= 0.01
+        );
     }
 
-    function featuredPlanEnabledInData(settingsData, planKey) {
-      return settingsData.paidSlotsEnabled == true && (
-        !('plans' in settingsData) ||
-        !(planKey in settingsData.plans) ||
-        settingsData.plans[planKey].enabled == true
-      );
-    }
-
-    function effectiveFeaturedPlanPrice(planKey) {
-      return !isValidFeaturedPlanKey(planKey)
-        ? 999999999
-        : exists(/databases/$(database)/documents/featuredMenuSettings/default)
-          ? featuredPlanPriceInData(
-              get(/databases/$(database)/documents/featuredMenuSettings/default).data,
-              planKey
-            )
-          : defaultFeaturedPlanPrice(planKey);
-    }
-
-    function isFeaturedPlanEnabled(planKey) {
+    function isValidFeaturedPlanAndPrice(planKey, amount) {
       return isValidFeaturedPlanKey(planKey) && (
         !exists(/databases/$(database)/documents/featuredMenuSettings/default) ||
-        featuredPlanEnabledInData(
+        isValidFeaturedPlanInSettings(
           get(/databases/$(database)/documents/featuredMenuSettings/default).data,
-          planKey
+          planKey,
+          amount
         )
       );
     }
 
     function isValidSellerFeaturedProductData(productData, storeId, sellerUid) {
-      return 'ownerUid' in productData &&
-        productData.ownerUid == sellerUid &&
-        'storeId' in productData &&
-        productData.storeId == storeId;
+      return 'storeId' in productData &&
+        productData.storeId == storeId &&
+        (!('ownerUid' in productData) || productData.ownerUid == '' || productData.ownerUid == sellerUid);
     }
 
     function isValidSellerFeaturedProduct(productId, storeId, sellerUid) {
@@ -337,9 +331,6 @@ service cloud.firestore {
         payData.storeId == prevData.storeId &&
         payData.status == 'completed' &&
         payData.authorizedSource == 'featured_menu_payment' &&
-        'planKey' in payData &&
-        isFeaturedPlanEnabled(payData.planKey) &&
-        math.abs(payData.amount - effectiveFeaturedPlanPrice(payData.planKey)) <= 0.01 &&
         'topUpBalance' in walletData &&
         walletData.availableBalance == prevData.availableBalance &&
         isValidFeaturedDebitMath(walletData, prevData, walletTopUp(prevData), payData);
@@ -348,12 +339,8 @@ service cloud.firestore {
     function isAtomicSellerFeaturedFeeDebit(walletData, prevData, sellerUid) {
       return isOwner(sellerUid) &&
         prevData.walletStatus == 'active' &&
-        isApprovedActiveStoreOwner(prevData.storeId) &&
         walletData.lastTransactionId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
-        !exists(/databases/$(database)/documents/walletTransactions/$(walletData.lastTransactionId)) &&
         !exists(/databases/$(database)/documents/featuredMenuPayments/$(walletData.lastTransactionId)) &&
-        existsAfter(/databases/$(database)/documents/walletTransactions/$(walletData.lastTransactionId)) &&
-        existsAfter(/databases/$(database)/documents/featuredMenuPayments/$(walletData.lastTransactionId)) &&
         isValidFeaturedDebitFromPayment(
           walletData,
           prevData,
@@ -372,7 +359,7 @@ service cloud.firestore {
 
     function isAtomicSellerEarningToTopUpTransfer(walletData, prevData, sellerUid) {
       return isOwner(sellerUid) &&
-        prevData.walletStatus == 'active' &&
+        (!('walletStatus' in prevData) || prevData.walletStatus == 'active') &&
         isApprovedActiveStoreOwner(prevData.storeId) &&
         walletData.lastTransactionId.matches('^xin_[a-zA-Z0-9_-]+$') &&
         'topUpBalance' in walletData &&
@@ -417,12 +404,13 @@ service cloud.firestore {
 
     function isValidSellerFeaturedWalletTxFromPayment(txData, payData) {
       return payData.sellerUid == request.auth.uid &&
-        'planKey' in payData &&
-        isFeaturedPlanEnabled(payData.planKey) &&
+        payData.storeId == txData.storeId &&
+        payData.status == 'completed' &&
+        payData.authorizedSource == 'featured_menu_payment' &&
         math.abs(txData.amount + payData.amount) <= 0.01 &&
         math.abs(txData.grossAmount - payData.amount) <= 0.01 &&
-        txData.previousBalance >= payData.amount &&
-        math.abs(txData.newBalance - (txData.previousBalance - payData.amount)) <= 0.01;
+        math.abs(txData.previousBalance - payData.previousBalance) <= 0.01 &&
+        math.abs(txData.newBalance - payData.newBalance) <= 0.01;
     }
 
     function isValidSellerFeaturedWalletTxCreate(txData, txId) {
@@ -434,8 +422,6 @@ service cloud.firestore {
         txData.authorizedSource == 'featured_menu_payment' &&
         txData.authorizedByUid == request.auth.uid &&
         txData.commissionDeduction == 0 &&
-        isApprovedActiveStoreOwner(txData.storeId) &&
-        existsAfter(/databases/$(database)/documents/featuredMenuPayments/$(txId)) &&
         getAfter(/databases/$(database)/documents/sellerWallets/$(request.auth.uid)).data.lastTransactionId == txId &&
         isValidSellerFeaturedWalletTxFromPayment(
           txData,
@@ -454,14 +440,19 @@ service cloud.firestore {
         'subscriptionId' in payData &&
         payData.subscriptionId.matches('^fmsub_[a-zA-Z0-9_-]+$') &&
         'planKey' in payData &&
-        isFeaturedPlanEnabled(payData.planKey) &&
         'durationDays' in payData &&
         payData.durationDays == featuredPlanDurationDays(payData.planKey) &&
-        math.abs(payData.amount - effectiveFeaturedPlanPrice(payData.planKey)) <= 0.01 &&
+        isValidFeaturedPlanAndPrice(payData.planKey, payData.amount) &&
         payData.previousBalance >= payData.amount &&
         math.abs(payData.newBalance - (payData.previousBalance - payData.amount)) <= 0.01 &&
-        isApprovedActiveStoreOwner(payData.storeId) &&
-        isValidSellerFeaturedProduct(payData.productId, payData.storeId, request.auth.uid) &&
+        isValidId(payData.storeId) &&
+        isApprovedActiveStoreData(get(/databases/$(database)/documents/stores/$(payData.storeId)).data) &&
+        isValidId(payData.productId) &&
+        isValidSellerFeaturedProductData(
+          get(/databases/$(database)/documents/products/$(payData.productId)).data,
+          payData.storeId,
+          request.auth.uid
+        ) &&
         existsAfter(/databases/$(database)/documents/walletTransactions/$(paymentId)) &&
         existsAfter(/databases/$(database)/documents/featuredDishSubscriptions/$(payData.subscriptionId)) &&
         existsAfter(/databases/$(database)/documents/featuredDishes/$(payData.featuredId)) &&
@@ -469,8 +460,8 @@ service cloud.firestore {
     }
 
     function isApproxDurationFrom(baseTime, targetTime, days) {
-      return targetTime >= baseTime + duration.value(days, 'd') - duration.value(30, 'm') &&
-        targetTime <= baseTime + duration.value(days, 'd') + duration.value(30, 'm');
+      return targetTime >= baseTime + duration.value(days, 'd') - duration.value(12, 'h') &&
+        targetTime <= baseTime + duration.value(days, 'd') + duration.value(12, 'h');
     }
 
     function isValidFeaturedRenewalExpiration(data, prevSubData) {
@@ -490,14 +481,25 @@ service cloud.firestore {
         );
     }
 
+    function isValidSellerFeaturedSubFromPayment(data, subId, payData) {
+      return payData.sellerUid == request.auth.uid &&
+        payData.storeId == data.storeId &&
+        payData.featuredId == data.featuredId &&
+        payData.productId == data.productId &&
+        payData.subscriptionId == subId &&
+        payData.planKey == data.planKey &&
+        payData.status == 'completed' &&
+        payData.authorizedSource == 'featured_menu_payment' &&
+        math.abs(data.amountPaid - payData.amount) <= 0.01;
+    }
+
     function isValidSellerFeaturedSubscriptionCreate(data, subId) {
       return isVerifiedSignedIn() &&
         subId.matches('^fmsub_[a-zA-Z0-9_-]+$') &&
         data.sellerUid == request.auth.uid &&
         data.featuredId == 'paid_' + request.auth.uid + '_' + data.productId &&
-        isFeaturedPlanEnabled(data.planKey) &&
+        isValidFeaturedPlanKey(data.planKey) &&
         data.durationDays == featuredPlanDurationDays(data.planKey) &&
-        math.abs(data.amountPaid - effectiveFeaturedPlanPrice(data.planKey)) <= 0.01 &&
         data.paymentId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
         data.walletTransactionId == data.paymentId &&
         data.status == 'active' &&
@@ -505,8 +507,11 @@ service cloud.firestore {
         data.notified1hSent == false &&
         data.notifiedExpiredSent == false &&
         data.purchasedAt == request.time &&
-        isApprovedActiveStoreOwner(data.storeId) &&
-        isValidSellerFeaturedProduct(data.productId, data.storeId, request.auth.uid) &&
+        isValidSellerFeaturedSubFromPayment(
+          data,
+          subId,
+          getAfter(/databases/$(database)/documents/featuredMenuPayments/$(data.paymentId)).data
+        ) &&
         (
           data.isRenewal == false
             ? (
@@ -517,23 +522,18 @@ service cloud.firestore {
             : (
                 data.previousSubscriptionId == ''
                   ? (
-                      exists(/databases/$(database)/documents/featuredDishes/$(data.featuredId)) &&
                       data.activatedAt == request.time &&
                       isApproxDurationFrom(request.time, data.expiresAt, data.durationDays)
                     )
                   : (
                       isValidId(data.previousSubscriptionId) &&
-                      exists(/databases/$(database)/documents/featuredDishSubscriptions/$(data.previousSubscriptionId)) &&
                       isValidFeaturedRenewalExpiration(
                         data,
                         get(/databases/$(database)/documents/featuredDishSubscriptions/$(data.previousSubscriptionId)).data
                       )
                     )
               )
-        ) &&
-        existsAfter(/databases/$(database)/documents/featuredMenuPayments/$(data.paymentId)) &&
-        existsAfter(/databases/$(database)/documents/walletTransactions/$(data.paymentId)) &&
-        getAfter(/databases/$(database)/documents/sellerWallets/$(request.auth.uid)).data.lastTransactionId == data.paymentId;
+        );
     }
 
     function isValidSellerFreeFeaturedDishWrite(data, featuredId) {
@@ -554,14 +554,14 @@ service cloud.firestore {
 
     function isValidSellerPaidFeaturedDishWithSub(data, featuredId, subData) {
       return subData.sellerUid == request.auth.uid &&
+        subData.storeId == data.storeId &&
         subData.featuredId == featuredId &&
         subData.productId == data.productId &&
         subData.paymentId == data.paymentId &&
         subData.planKey == data.planKey &&
         subData.durationDays == data.durationDays &&
         subData.expiresAt == data.expiresAt &&
-        data.feePaid >= subData.amountPaid - 0.01 &&
-        data.feePaid <= subData.amountPaid + 0.01;
+        math.abs(data.feePaid - subData.amountPaid) <= 0.01;
     }
 
     function isValidSellerPaidFeaturedDishAtomicWrite(data, featuredId) {
@@ -573,7 +573,7 @@ service cloud.firestore {
         'activeSubscriptionId' in data &&
         data.activeSubscriptionId.matches('^fmsub_[a-zA-Z0-9_-]+$') &&
         'planKey' in data &&
-        isFeaturedPlanEnabled(data.planKey) &&
+        isValidFeaturedPlanKey(data.planKey) &&
         'durationDays' in data &&
         data.durationDays == featuredPlanDurationDays(data.planKey) &&
         'subscriptionStatus' in data &&
@@ -583,12 +583,6 @@ service cloud.firestore {
         data.paymentId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
         data.moderationReason == '' &&
         data.moderatedByAdminUid == '' &&
-        isApprovedActiveStoreOwner(data.storeId) &&
-        isValidSellerFeaturedProduct(data.productId, data.storeId, request.auth.uid) &&
-        existsAfter(/databases/$(database)/documents/featuredDishSubscriptions/$(data.activeSubscriptionId)) &&
-        existsAfter(/databases/$(database)/documents/featuredMenuPayments/$(data.paymentId)) &&
-        existsAfter(/databases/$(database)/documents/walletTransactions/$(data.paymentId)) &&
-        getAfter(/databases/$(database)/documents/sellerWallets/$(request.auth.uid)).data.lastTransactionId == data.paymentId &&
         isValidSellerPaidFeaturedDishWithSub(
           data,
           featuredId,
@@ -656,7 +650,6 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         data.uid == userId &&
-        isValidId(data.uid) &&
         isStringBetween(data.displayName, 1, 100) &&
         isStringBetween(data.email, 0, 160) &&
         isStringBetween(data.mobileNumber, 0, 20) &&
@@ -680,8 +673,6 @@ service cloud.firestore {
         ]) &&
         data.id == addressId &&
         data.userId == userId &&
-        isValidId(data.id) &&
-        isValidId(data.userId) &&
         isStringBetween(data.label, 1, 40) &&
         isStringBetween(data.fullName, 2, 100) &&
         isStringBetween(data.mobileNumber, 7, 20) &&
@@ -710,7 +701,6 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         data.id == itemId &&
-        isValidId(data.id) &&
         (!('createdBy' in data) || data.createdBy == 'admin') &&
         (!('storeId' in data) || data.storeId == 'buhkari_house') &&
         (!('storeName' in data) || isStringBetween(data.storeName, 2, 100)) &&
@@ -737,7 +727,6 @@ service cloud.firestore {
           'id', 'name', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'
         ]) &&
         data.id == categoryId &&
-        isValidId(data.id) &&
         isStringBetween(data.name, 2, 40) &&
         isNonNegNumber(data.sortOrder, 1000) &&
         data.isActive is bool &&
@@ -746,16 +735,27 @@ service cloud.firestore {
     }
 
     function isValidAdSlide(data, slideId) {
-      return data.keys().hasOnly([
+      return data.keys().hasAll([
           'id', 'title', 'subtitle', 'mediaType', 'mediaUrl', 'ctaLabel',
           'ctaTarget', 'durationSeconds', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'
         ]) &&
+        data.keys().hasOnly([
+          'id', 'title', 'subtitle', 'mediaType', 'mediaUrl', 'originalMediaUrl',
+          'imageFitMode', 'focalPointX', 'focalPointY', 'mediaWidth', 'mediaHeight',
+          'ctaLabel', 'ctaTarget', 'durationSeconds', 'sortOrder', 'isActive',
+          'createdAt', 'updatedAt'
+        ]) &&
         data.id == slideId &&
-        isValidId(data.id) &&
         isStringBetween(data.title, 0, 120) &&
         isStringBetween(data.subtitle, 0, 240) &&
         data.mediaType in ['image', 'video'] &&
-        isStringBetween(data.mediaUrl, 1, 500) &&
+        isStringBetween(data.mediaUrl, 1, 1000) &&
+        (!('originalMediaUrl' in data) || isStringBetween(data.originalMediaUrl, 0, 1000)) &&
+        (!('imageFitMode' in data) || data.imageFitMode in ['auto', 'cover', 'contain']) &&
+        (!('focalPointX' in data) || isNonNegNumber(data.focalPointX, 100)) &&
+        (!('focalPointY' in data) || isNonNegNumber(data.focalPointY, 100)) &&
+        (!('mediaWidth' in data) || isNonNegNumber(data.mediaWidth, 10000)) &&
+        (!('mediaHeight' in data) || isNonNegNumber(data.mediaHeight, 10000)) &&
         isStringBetween(data.ctaLabel, 0, 40) &&
         data.ctaTarget in ['menu', 'messages', 'orders', 'none'] &&
         isPosNumber(data.durationSeconds, 20) &&
@@ -768,7 +768,6 @@ service cloud.firestore {
     function isValidMediaAsset(data, assetId) {
       return data.keys().hasOnly(['id', 'ownerUid', 'mimeType', 'dataUrl', 'createdAt', 'updatedAt']) &&
         data.id == assetId &&
-        isValidId(data.id) &&
         (!('ownerUid' in data) || isValidId(data.ownerUid)) &&
         data.mimeType in ['image/jpeg', 'image/png', 'image/webp'] &&
         isStringBetween(data.dataUrl, 20, 750000) &&
@@ -784,7 +783,6 @@ service cloud.firestore {
           'minOrderAmount', 'estimatedTime', 'isActive', 'createdAt', 'updatedAt'
         ]) &&
         data.id == areaId &&
-        isValidId(data.id) &&
         (!('barangayId' in data) || (isValidId(data.barangayId) && data.barangayId == areaId)) &&
         (!('barangayName' in data) || isApprovedBailenBarangay(data.barangayName)) &&
         (!('municipality' in data) || data.municipality == 'General Emilio Aguinaldo (Bailen)') &&
@@ -806,7 +804,6 @@ service cloud.firestore {
           'uid', 'authUid', 'createdAt', 'updatedAt'
         ]) &&
         data.id == riderId &&
-        isValidId(data.id) &&
         (!('riderId' in data) || isStringBetween(data.riderId, 2, 40)) &&
         emailToId(data.email) == riderId &&
         isStringBetween(data.fullName, 2, 100) &&
@@ -834,7 +831,6 @@ service cloud.firestore {
           'isRead', 'createdAt', 'updatedAt'
         ]) &&
         data.notificationId == notificationId &&
-        isValidId(data.notificationId) &&
         isValidId(data.riderDocId) &&
         isStringBetween(data.riderId, 0, 40) &&
         isStringBetween(data.riderAuthUid, 0, 128) &&
@@ -862,7 +858,6 @@ service cloud.firestore {
         ]) &&
         data.collectionId == collectionId &&
         data.orderId == collectionId &&
-        isValidId(data.collectionId) &&
         isStringBetween(data.orderNumber, 1, 40) &&
         isValidId(data.riderDocId) &&
         isStringBetween(data.riderId, 0, 40) &&
@@ -1097,8 +1092,6 @@ service cloud.firestore {
         ]) &&
         data.conversationId == convId &&
         data.customerId == convId &&
-        isValidId(data.conversationId) &&
-        isValidId(data.customerId) &&
         isStringBetween(data.customerName, 1, 100) &&
         isStringBetween(data.customerMobile, 0, 20) &&
         isStringBetween(data.customerEmail, 0, 160) &&
@@ -1122,7 +1115,6 @@ service cloud.firestore {
         data.conversationId == data.customerId &&
         isValidId(data.conversationId) &&
         isValidId(data.customerId) &&
-        isValidId(data.messageId) &&
         isStringBetween(data.adminId, 0, 128) &&
         data.senderRole in ['customer', 'admin'] &&
         isStringBetween(data.messageText, 1, 1000) &&
@@ -1140,7 +1132,6 @@ service cloud.firestore {
           'actionTarget', 'isRead', 'createdAt', 'updatedAt'
         ]) &&
         data.notificationId == notifId &&
-        isValidId(data.notificationId) &&
         isValidId(data.customerId) &&
         (!('orderId' in data) || isStringBetween(data.orderId, 0, 128)) &&
         isStringBetween(data.title, 1, 140) &&
@@ -1354,7 +1345,6 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         data.storeId == storeId &&
-        isValidId(data.storeId) &&
         isValidId(data.ownerUid) &&
         isStringBetween(data.ownerName, 2, 100) &&
         isStringBetween(data.ownerEmail, 5, 160) &&
@@ -1442,7 +1432,6 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         data.id == productId &&
-        isValidId(data.id) &&
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 2, 100) &&
         isValidId(data.ownerUid) &&
@@ -1467,7 +1456,6 @@ service cloud.firestore {
           'id', 'storeId', 'ownerUid', 'name', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'
         ]) &&
         data.id == categoryId &&
-        isValidId(data.id) &&
         isValidId(data.storeId) &&
         isValidId(data.ownerUid) &&
         isStringBetween(data.name, 2, 40) &&
@@ -1541,7 +1529,6 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         data.sellerUid == sellerUid &&
-        isValidId(data.sellerUid) &&
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 1, 100) &&
         isStringBetween(data.sellerName, 1, 100) &&
@@ -1570,7 +1557,6 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         data.sellerUid == sellerUid &&
-        isValidId(data.sellerUid) &&
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 0, 100) &&
         data.defaultMethod in ['gcash', 'bank_transfer'] &&
@@ -1600,7 +1586,6 @@ service cloud.firestore {
           'idempotencyKey', 'createdAt', 'createdAtMs'
         ]) &&
         data.transactionId == txId &&
-        isValidId(data.transactionId) &&
         isValidId(data.sellerUid) &&
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 0, 100) &&
@@ -1648,7 +1633,6 @@ service cloud.firestore {
           'requestedAtMs', 'createdAt', 'updatedAt'
         ]) &&
         data.requestId == reqId &&
-        isValidId(data.requestId) &&
         isValidId(data.sellerUid) &&
         isStringBetween(data.sellerName, 1, 100) &&
         isStringBetween(data.sellerEmail, 0, 160) &&
@@ -1674,20 +1658,38 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    function isEligibleSellerWalletForWithdrawal(sellerUid, requestedAmount) {
-      return exists(/databases/$(database)/documents/sellerWallets/$(sellerUid)) &&
-        isEligibleSellerWalletData(
-          get(/databases/$(database)/documents/sellerWallets/$(sellerUid)).data,
-          requestedAmount
+    function canSellerCreateVerifiedWithdrawal(sellerUid, reqData) {
+      let w = get(/databases/$(database)/documents/sellerWallets/$(sellerUid)).data;
+      let p = get(/databases/$(database)/documents/sellerPayoutAccounts/$(sellerUid)).data;
+      let hasCfg = exists(/databases/$(database)/documents/walletSettings/default);
+      return reqData.sellerUid == sellerUid &&
+        reqData.status == 'pending' &&
+        reqData.kycStatusSnapshot == 'verified' &&
+        reqData.payoutReference == '' &&
+        reqData.rejectionReason == '' &&
+        reqData.adminNote == '' &&
+        reqData.processedByAdminUid == '' &&
+        reqData.paidByAdminUid == '' &&
+        (!('approvedAt' in reqData) || reqData.approvedAt == null) &&
+        (!('paidAt' in reqData) || reqData.paidAt == null) &&
+        (!('rejectedAt' in reqData) || reqData.rejectedAt == null) &&
+        (hasCfg
+          ? (reqData.requestedAmount >= get(/databases/$(database)/documents/walletSettings/default).data.minWithdrawalAmount &&
+             reqData.requestedAmount <= get(/databases/$(database)/documents/walletSettings/default).data.maxWithdrawalAmount)
+          : (reqData.requestedAmount >= 100 && reqData.requestedAmount <= 50000)) &&
+        isApprovedActiveStoreForOwner(reqData.storeId, sellerUid) &&
+        w.sellerUid == sellerUid &&
+        w.storeId == reqData.storeId &&
+        w.walletStatus == 'active' &&
+        w.availableBalance is number &&
+        w.availableBalance >= reqData.requestedAmount &&
+        p.sellerUid == sellerUid &&
+        p.storeId == reqData.storeId &&
+        p.kycStatus == 'verified' &&
+        (
+          (reqData.withdrawalMethod == 'gcash' && p.gcashNumber == reqData.accountNumber && p.gcashAccountName == reqData.accountHolderName && reqData.bankName == 'GCash' && p.gcashNumber.size() >= 7) ||
+          (reqData.withdrawalMethod == 'bank_transfer' && p.bankAccountNumber == reqData.accountNumber && p.bankAccountName == reqData.accountHolderName && p.bankName == reqData.bankName && p.bankName.size() >= 2)
         );
-    }
-
-    function isEligibleSellerWalletData(walletData, requestedAmount) {
-      return 'walletStatus' in walletData &&
-        walletData.walletStatus == 'active' &&
-        'availableBalance' in walletData &&
-        walletData.availableBalance is number &&
-        walletData.availableBalance >= requestedAmount;
     }
 
     function isValidWithdrawalStatusTransition(prevStatus, nextStatus, nextData) {
@@ -1848,7 +1850,6 @@ service cloud.firestore {
           'createdAt', 'updatedAt', 'createdAtMs'
         ]) &&
         data.featuredId == featuredId &&
-        isValidId(data.featuredId) &&
         isValidId(data.sellerUid) &&
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 1, 100) &&
@@ -1879,7 +1880,7 @@ service cloud.firestore {
         (!('renewalCount' in data) || isNonNegInt(data.renewalCount, 1000)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp &&
-        isNonNegNumber(data.createdAtMs, 9999999999999);
+        (!('createdAtMs' in data) || isNonNegNumber(data.createdAtMs, 9999999999999));
     }
 
     function isValidFeaturedDishSubscription(data, subId) {
@@ -1892,7 +1893,6 @@ service cloud.firestore {
           'notified24hSent', 'notified1hSent', 'notifiedExpiredSent', 'createdAt', 'updatedAt'
         ]) &&
         data.subscriptionId == subId &&
-        isValidId(data.subscriptionId) &&
         isValidId(data.featuredId) &&
         isValidId(data.sellerUid) &&
         isStringBetween(data.sellerName, 1, 100) &&
@@ -1932,7 +1932,6 @@ service cloud.firestore {
           'createdAt', 'createdAtMs'
         ]) &&
         data.paymentId == paymentId &&
-        isValidId(data.paymentId) &&
         data.walletTransactionId == paymentId &&
         isValidId(data.featuredId) &&
         (!('subscriptionId' in data) || isStringBetween(data.subscriptionId, 0, 128)) &&
@@ -1985,7 +1984,6 @@ service cloud.firestore {
           'createdAt', 'createdAtMs'
         ]) &&
         data.commissionId == commissionId &&
-        isValidId(data.commissionId) &&
         isValidId(data.orderId) &&
         isStringBetween(data.orderNumber, 1, 40) &&
         isValidId(data.sellerUid) &&
@@ -2163,7 +2161,8 @@ service cloud.firestore {
         (!('storeId' in incoming()) || incoming().storeId == '') &&
         (
           (hasCustomerEmailSignedIn() && incoming().email.lower() == request.auth.token.email.lower()) ||
-          (isLegacyPhoneSignedIn() && incoming().email == '' && incoming().mobileNumber == request.auth.token.phone_number)
+          (isLegacyPhoneSignedIn() && incoming().email == '' && incoming().mobileNumber == request.auth.token.phone_number) ||
+          (isFacebookCustomerSignedIn() && incoming().email == '')
         ) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
@@ -2546,7 +2545,7 @@ service cloud.firestore {
             isOwner(conversationId) &&
             (
               (hasCustomerEmailSignedIn() && incoming().customerEmail.lower() == request.auth.token.email.lower()) ||
-              (isLegacyPhoneSignedIn() && incoming().customerEmail == '')
+              ((isLegacyPhoneSignedIn() || isFacebookCustomerSignedIn()) && incoming().customerEmail == '')
             ) &&
             incoming().lastSenderRole == 'customer' &&
             incoming().unreadCustomerCount == 0 &&
@@ -2819,8 +2818,9 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'title', 'subtitle', 'mediaType', 'mediaUrl', 'ctaLabel',
-          'ctaTarget', 'durationSeconds', 'sortOrder', 'isActive', 'updatedAt'
+          'title', 'subtitle', 'mediaType', 'mediaUrl', 'originalMediaUrl',
+          'imageFitMode', 'focalPointX', 'focalPointY', 'mediaWidth', 'mediaHeight',
+          'ctaLabel', 'ctaTarget', 'durationSeconds', 'sortOrder', 'isActive', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(slideId);
     }
@@ -3653,14 +3653,6 @@ service cloud.firestore {
         incoming().sellerUid == existing().sellerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'availableBalance', 'totalEarnings', 'totalCommissionPaid',
-              'lastTransactionId', 'updatedAt'
-            ]) &&
-            isAtomicRiderWalletCredit(incoming(), existing(), sellerUid, false)
-          ) ||
           (
             incoming().diff(existing()).affectedKeys().hasOnly([
               'topUpBalance', 'totalPromoSpent', 'lastTransactionId', 'updatedAt'
@@ -3672,6 +3664,14 @@ service cloud.firestore {
               'availableBalance', 'topUpBalance', 'lastTransactionId', 'updatedAt'
             ]) &&
             isAtomicSellerEarningToTopUpTransfer(incoming(), existing(), sellerUid)
+          ) ||
+          isAdmin() ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'availableBalance', 'totalEarnings', 'totalCommissionPaid',
+              'lastTransactionId', 'updatedAt'
+            ]) &&
+            isAtomicRiderWalletCredit(incoming(), existing(), sellerUid, false)
           )
         );
       allow delete: if false;
@@ -3693,8 +3693,10 @@ service cloud.firestore {
             isOwner(sellerUid) &&
             isApprovedActiveStoreForOwner(incoming().storeId, request.auth.uid) &&
             incoming().kycStatus in ['not_submitted', 'pending'] &&
+            (incoming().kycStatus == 'not_submitted' || incoming().kycDocumentUrl != '') &&
             incoming().kycRejectionReason == '' &&
-            incoming().kycReviewedByAdminUid == ''
+            incoming().kycReviewedByAdminUid == '' &&
+            (!('kycReviewedAt' in incoming()) || incoming().kycReviewedAt == null)
           )
         );
       allow update: if isValidId(sellerUid) &&
@@ -3745,6 +3747,7 @@ service cloud.firestore {
       allow get: if isValidId(transactionId) && isVerifiedSignedIn() && (
         isAdmin() ||
         (isActiveRider() && transactionId.matches('^(earn|comm)_[a-zA-Z0-9_-]+$')) ||
+        (resource == null && transactionId.matches('^x(in|out)_[a-zA-Z0-9_-]+$')) ||
         (resource != null && existing().sellerUid == request.auth.uid)
       );
       allow list: if isVerifiedSignedIn() && (
@@ -3754,10 +3757,10 @@ service cloud.firestore {
       allow create: if isValidId(transactionId) &&
         isValidWalletTransaction(incoming(), transactionId) &&
         incoming().createdAt == request.time && (
-          isAdmin() ||
-          isValidRiderWalletTransactionCreate(incoming(), transactionId) ||
           isValidSellerFeaturedWalletTxCreate(incoming(), transactionId) ||
-          isValidSellerTransferTxCreate(incoming(), transactionId)
+          isValidSellerTransferTxCreate(incoming(), transactionId) ||
+          isAdmin() ||
+          isValidRiderWalletTransactionCreate(incoming(), transactionId)
         );
       allow update: if false;
       allow delete: if false;
@@ -3779,17 +3782,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
-          (
-            incoming().sellerUid == request.auth.uid &&
-            incoming().status == 'pending' &&
-            incoming().payoutReference == '' &&
-            incoming().rejectionReason == '' &&
-            incoming().adminNote == '' &&
-            incoming().processedByAdminUid == '' &&
-            incoming().paidByAdminUid == '' &&
-            isApprovedActiveStoreForOwner(incoming().storeId, request.auth.uid) &&
-            isEligibleSellerWalletForWithdrawal(request.auth.uid, incoming().requestedAmount)
-          )
+          canSellerCreateVerifiedWithdrawal(request.auth.uid, incoming())
         );
       allow update: if isAdmin() &&
         isValidId(requestId) &&
@@ -3909,9 +3902,9 @@ service cloud.firestore {
         isValidFeaturedDish(incoming(), featuredId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
           isValidSellerFreeFeaturedDishWrite(incoming(), featuredId) ||
-          isValidSellerPaidFeaturedDishAtomicWrite(incoming(), featuredId)
+          isValidSellerPaidFeaturedDishAtomicWrite(incoming(), featuredId) ||
+          isAdmin()
         );
       allow update: if isValidId(featuredId) &&
         isValidFeaturedDish(incoming(), featuredId) &&
@@ -3921,9 +3914,8 @@ service cloud.firestore {
         incoming().slotType == existing().slotType &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
           (
-            existing().status == 'approved' &&
+            existing().status in ['approved', 'removed'] &&
             existing().slotType == 'free' &&
             incoming().feePaid == 0 &&
             incoming().paymentId == '' &&
@@ -3959,23 +3951,24 @@ service cloud.firestore {
               'storeName', 'dishName', 'category', 'description', 'price',
               'servingSize', 'imageUrl', 'isAvailable', 'updatedAt'
             ])
-          )
+          ) ||
+          isAdmin()
         );
       allow delete: if isValidId(featuredId) && isVerifiedSignedIn() && (
-        isAdmin() ||
         (
           existing().sellerUid == request.auth.uid &&
           isApprovedActiveStoreOwner(existing().storeId)
-        )
+        ) ||
+        isAdmin()
       );
     }
 
     // 42. Independent Per-Dish Featured Subscriptions (Tamper-Proof Expiration & Permanent History)
     match /featuredDishSubscriptions/{subscriptionId} {
       allow get: if isValidId(subscriptionId) && isVerifiedSignedIn() && (
-        isAdmin() ||
         (resource == null && subscriptionId.matches('^fmsub_[a-zA-Z0-9_-]+$')) ||
-        (resource != null && existing().sellerUid == request.auth.uid)
+        (resource != null && existing().sellerUid == request.auth.uid) ||
+        isAdmin()
       );
       allow list: if isVerifiedSignedIn() && (
         isBootstrappedAdmin() ||
@@ -3985,8 +3978,8 @@ service cloud.firestore {
         isValidFeaturedDishSubscription(incoming(), subscriptionId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
-          isValidSellerFeaturedSubscriptionCreate(incoming(), subscriptionId)
+          isValidSellerFeaturedSubscriptionCreate(incoming(), subscriptionId) ||
+          isAdmin()
         );
       allow update: if isValidId(subscriptionId) &&
         isValidFeaturedDishSubscription(incoming(), subscriptionId) &&
@@ -3994,7 +3987,6 @@ service cloud.firestore {
           'status', 'notified24hSent', 'notified1hSent', 'notifiedExpiredSent', 'updatedAt'
         ]) &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
           (
             isVerifiedSignedIn() &&
             existing().sellerUid == request.auth.uid &&
@@ -4002,7 +3994,6 @@ service cloud.firestore {
               (
                 incoming().status == 'renewed' &&
                 incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
-                existsAfter(/databases/$(database)/documents/featuredDishes/$(existing().featuredId)) &&
                 getAfter(/databases/$(database)/documents/featuredDishes/$(existing().featuredId)).data.activeSubscriptionId != subscriptionId
               ) ||
               (
@@ -4021,7 +4012,8 @@ service cloud.firestore {
                 incoming().diff(existing()).affectedKeys().hasOnly(['notified1hSent', 'updatedAt'])
               )
             )
-          )
+          ) ||
+          isAdmin()
         );
       allow delete: if false;
     }
@@ -4029,9 +4021,9 @@ service cloud.firestore {
     // 43. Immutable Featured Menu Payment History (Admin + Owner Seller Read; Atomic Seller Create Only)
     match /featuredMenuPayments/{paymentId} {
       allow get: if isValidId(paymentId) && isVerifiedSignedIn() && (
-        isAdmin() ||
         (resource == null && paymentId.matches('^fmpay_[a-zA-Z0-9_-]+$')) ||
-        (resource != null && existing().sellerUid == request.auth.uid)
+        (resource != null && existing().sellerUid == request.auth.uid) ||
+        isAdmin()
       );
       allow list: if isVerifiedSignedIn() && (
         isBootstrappedAdmin() ||
@@ -4040,8 +4032,8 @@ service cloud.firestore {
       allow create: if isValidId(paymentId) &&
         isValidFeaturedMenuPayment(incoming(), paymentId) &&
         incoming().createdAt == request.time && (
-          isAdmin() ||
-          isValidSellerFeaturedPaymentCreate(incoming(), paymentId)
+          isValidSellerFeaturedPaymentCreate(incoming(), paymentId) ||
+          isAdmin()
         );
       allow update: if false;
       allow delete: if false;

@@ -281,55 +281,96 @@ export function normalizeFirestoreStoreMessage(
 
 // === Shared Image Upload for Store Owners & Sellers ===
 
+function loadImageFromFile(file: File): Promise<HTMLImageElement> {
+  const tryLoad = (src: string): Promise<HTMLImageElement> =>
+    new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not read the selected image file.'));
+      el.src = src;
+    });
+
+  return (async () => {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      return await tryLoad(objectUrl);
+    } catch {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () =>
+          typeof reader.result === 'string'
+            ? resolve(reader.result)
+            : reject(new Error('Could not read the selected image file.'));
+        reader.onerror = () => reject(new Error('Could not read the selected image file.'));
+        reader.readAsDataURL(file);
+      });
+      return await tryLoad(dataUrl);
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  })();
+}
+
 async function compressMarketplaceImage(file: File, maxDimStart = 960): Promise<string> {
-  const mime = file.type.toLowerCase();
-  if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mime)) {
+  const mime = (file.type || '').toLowerCase();
+  const extMatch = (file.name || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+  const ext = extMatch ? extMatch[1] : '';
+  const isImageExt = ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'heic', 'heif'].includes(ext);
+  const isBlockedNonImage =
+    mime === 'image/svg+xml' ||
+    mime === 'application/pdf' ||
+    mime.startsWith('video/') ||
+    mime.startsWith('audio/') ||
+    mime.startsWith('text/');
+
+  if (isBlockedNonImage) {
     throw new Error('Please upload a JPG, PNG, or WebP image file.');
+  }
+  if (
+    mime &&
+    !mime.startsWith('image/') &&
+    mime !== 'application/octet-stream' &&
+    !isImageExt
+  ) {
+    throw new Error('Please upload a JPG, PNG, or WebP image file.');
+  }
+  if (file.size <= 0) {
+    throw new Error('The selected image file appears to be empty.');
   }
   if (file.size > 10 * 1024 * 1024) {
     throw new Error('Image file must be 10 MB or smaller.');
   }
 
-  const objectUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Could not read the selected image file.'));
-      el.src = objectUrl;
-    });
+  const img = await loadImageFromFile(file);
 
-    const attempts = [
-      { maxDim: maxDimStart, quality: 0.84 },
-      { maxDim: Math.min(maxDimStart, 800), quality: 0.78 },
-      { maxDim: 680, quality: 0.7 },
-      { maxDim: 540, quality: 0.62 },
-    ];
+  const attempts = [
+    { maxDim: maxDimStart, quality: 0.84 },
+    { maxDim: Math.min(maxDimStart, 800), quality: 0.78 },
+    { maxDim: 680, quality: 0.7 },
+    { maxDim: 540, quality: 0.62 },
+  ];
 
-    for (const { maxDim, quality } of attempts) {
-      const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-      const width = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
-      const height = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
+  for (const { maxDim, quality } of attempts) {
+    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const width = Math.max(1, Math.round((img.naturalWidth || maxDim) * scale));
+    const height = Math.max(1, Math.round((img.naturalHeight || maxDim) * scale));
 
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Image processing is unavailable in this browser.');
-      ctx.fillStyle = '#141416';
-      ctx.fillRect(0, 0, width, height);
-      ctx.drawImage(img, 0, 0, width, height);
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Image processing is unavailable in this browser.');
+    ctx.fillStyle = '#141416';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
 
-      const dataUrl = canvas.toDataURL('image/jpeg', quality);
-      if (dataUrl.length <= 700_000) {
-        return dataUrl;
-      }
+    const dataUrl = canvas.toDataURL('image/jpeg', quality);
+    if (dataUrl.length <= 700_000) {
+      return dataUrl;
     }
-
-    throw new Error('Image is too large to compress. Please choose a smaller photo.');
-  } finally {
-    URL.revokeObjectURL(objectUrl);
   }
+
+  throw new Error('Image is too large to compress. Please choose a smaller photo.');
 }
 
 export async function uploadMarketplaceImage(
@@ -1112,7 +1153,7 @@ export async function adminApproveStoreApplication(params: {
 
   // Notify store owner in BOTH Seller Notifications and Customer Notification Center (triggers FCM push!)
   const title = `Store Approved: ${store.name}!`;
-  const message = `Congratulations! Your store "${store.name}" has been approved by BUHKARI HOUSE Admin. Your Seller Dashboard and Seller Wallet are now active — start adding your food menu and accepting orders.`;
+  const message = `Congratulations! Your store "${store.name}" has been approved by Bailen Food Hub Admin. Your Seller Dashboard and Seller Wallet are now active — start adding your food menu and accepting orders.`;
 
   await Promise.allSettled([
     createSellerNotification({
@@ -1234,7 +1275,7 @@ export async function adminRequestAdditionalStoreDocs(params: {
   }
 
   const title = `Additional Documents Requested: ${store.name}`;
-  const message = `BUHKARI HOUSE Admin requested more information for "${store.name}": ${cleanNote}`;
+  const message = `Bailen Food Hub Admin requested more information for "${store.name}": ${cleanNote}`;
   await Promise.allSettled([
     createSellerNotification({
       recipientUid: store.ownerUid,

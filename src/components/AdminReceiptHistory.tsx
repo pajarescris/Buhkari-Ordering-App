@@ -166,7 +166,7 @@ export const AdminReceiptHistory: React.FC<AdminReceiptHistoryProps> = ({
             Receipt History & Reprinting
           </h1>
           <p className="text-xs sm:text-sm text-zinc-500 mt-0.5">
-            Search permanent BUHKARI HOUSE order receipts by receipt number, customer name, order number, or date. View, reprint (A4 / 80mm / 58mm), or download as PDF anytime.
+            Search permanent Bailen Food Hub order receipts by receipt number, customer name, order number, or date. View, reprint (A4 / 80mm / 58mm), or download as PDF anytime.
           </p>
         </div>
       </div>

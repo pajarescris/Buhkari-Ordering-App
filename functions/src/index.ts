@@ -1420,7 +1420,7 @@ const DEFAULT_WALLET_SETTINGS = {
   commissionRatePercent: 10,
   minWithdrawalAmount: 100,
   maxWithdrawalAmount: 50000,
-  requireKycForWithdrawal: false,
+  requireKycForWithdrawal: true,
 };
 
 function roundMoney(value: number): number {
@@ -1479,7 +1479,7 @@ async function getPlatformWalletSettings(): Promise<{
       commissionRatePercent,
       minWithdrawalAmount,
       maxWithdrawalAmount,
-      requireKycForWithdrawal: Boolean(d.requireKycForWithdrawal),
+      requireKycForWithdrawal: true,
     };
   } catch (err) {
     logger.warn('Fallback to default walletSettings', { error: String(err) });
@@ -1956,7 +1956,11 @@ export const submitSellerWithdrawal = onCall(async (request) => {
   const sellerUid = request.auth.uid;
   const payload = (request.data || {}) as Record<string, unknown>;
   const requestedAmount = roundMoney(Number(payload.requestedAmount || 0));
-  const method = payload.withdrawalMethod === 'bank_transfer' ? 'bank_transfer' : 'gcash';
+  const rawMethod = String(payload.withdrawalMethod || '').trim();
+  if (rawMethod !== 'gcash' && rawMethod !== 'bank_transfer') {
+    throw new HttpsError('invalid-argument', 'Withdrawal method must be GCash or Bank Transfer.');
+  }
+  const method = rawMethod;
 
   if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
     throw new HttpsError('invalid-argument', 'Withdrawal amount must be greater than ₱0.');
@@ -1976,108 +1980,174 @@ export const submitSellerWithdrawal = onCall(async (request) => {
     );
   }
 
-  const [walletSnap, payoutSnap] = await Promise.all([
-    db.collection('sellerWallets').doc(sellerUid).get(),
-    db.collection('sellerPayoutAccounts').doc(sellerUid).get(),
-  ]);
-
-  if (!walletSnap.exists) {
-    throw new HttpsError('failed-precondition', 'Active seller wallet not found.');
-  }
-  const wallet = walletSnap.data() || {};
-  if (wallet.walletStatus !== 'active') {
-    throw new HttpsError(
-      'permission-denied',
-      'Your seller wallet is currently suspended or inactive. Contact Admin for assistance.'
-    );
-  }
-
-  const storeId = clampString(wallet.storeId, 128);
-  const storeSnap = await db.collection('stores').doc(storeId).get();
-  if (
-    !storeSnap.exists ||
-    storeSnap.data()?.approvalStatus !== 'APPROVED' ||
-    storeSnap.data()?.isActive !== true
-  ) {
-    throw new HttpsError(
-      'permission-denied',
-      'Only approved and active stores can submit withdrawal requests.'
-    );
-  }
-
-  const availableBalance = roundMoney(Number(wallet.availableBalance || 0));
-  if (requestedAmount > availableBalance) {
-    throw new HttpsError('failed-precondition', 'Requested amount exceeds available wallet balance.');
-  }
-
-  if (!payoutSnap.exists) {
-    throw new HttpsError(
-      'failed-precondition',
-      'Please save your GCash or Bank payout account details before withdrawing.'
-    );
-  }
-  const payout = payoutSnap.data() || {};
-  const kycStatus = clampString(payout.kycStatus, 30) || 'not_submitted';
-  if (settings.requireKycForWithdrawal && kycStatus !== 'verified') {
-    throw new HttpsError(
-      'failed-precondition',
-      'KYC verification must be approved by Admin before requesting a withdrawal.'
-    );
-  }
-
-  const accountNumber =
-    method === 'gcash'
-      ? clampString(payout.gcashNumber, 40)
-      : clampString(payout.bankAccountNumber, 40);
-  const accountHolderName =
-    method === 'gcash'
-      ? clampString(payout.gcashAccountName, 100)
-      : clampString(payout.bankAccountName, 100);
-  const bankName = method === 'gcash' ? 'GCash' : clampString(payout.bankName, 80);
-
-  if (accountNumber.length < 4 || accountHolderName.length < 2) {
-    throw new HttpsError(
-      'failed-precondition',
-      `Incomplete ${method === 'gcash' ? 'GCash' : 'Bank'} payout details.`
-    );
-  }
-
-  const requestId = makeSafeId('wdr', `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+  const rawKey = clampString(payload.idempotencyKey, 80).replace(/[^a-zA-Z0-9_-]/g, '');
+  const requestId = rawKey
+    ? makeSafeId('wdr', rawKey)
+    : makeSafeId('wdr', `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
   const nowMs = Date.now();
 
-  await db.collection('withdrawalRequests').doc(requestId).set({
-    requestId,
-    sellerUid,
-    sellerName: clampString(wallet.sellerName, 100) || 'Partner Seller',
-    sellerEmail: clampString(wallet.sellerEmail, 160),
-    storeId,
-    storeName: clampString(wallet.storeName, 100) || 'Partner Store',
-    requestedAmount,
-    withdrawalMethod: method,
-    accountNumber,
-    accountHolderName,
-    bankName,
-    kycStatusSnapshot: kycStatus,
-    status: 'pending',
-    payoutReference: '',
-    rejectionReason: '',
-    adminNote: '',
-    processedByAdminUid: '',
-    paidByAdminUid: '',
-    requestedAtMs: nowMs,
-    createdAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
+  let notifMeta: {
+    storeId: string;
+    storeName: string;
+    bankName: string;
+    accountNumber: string;
+  } | null = null;
+
+  await db.runTransaction(async (tx) => {
+    const walletRef = db.collection('sellerWallets').doc(sellerUid);
+    const payoutRef = db.collection('sellerPayoutAccounts').doc(sellerUid);
+    const reqRef = db.collection('withdrawalRequests').doc(requestId);
+    const existingQuery = db.collection('withdrawalRequests').where('sellerUid', '==', sellerUid);
+
+    const [walletSnap, payoutSnap, existingReqSnap, sellerRequestsSnap] = await Promise.all([
+      tx.get(walletRef),
+      tx.get(payoutRef),
+      tx.get(reqRef),
+      tx.get(existingQuery),
+    ]);
+
+    if (existingReqSnap.exists) {
+      throw new HttpsError(
+        'already-exists',
+        'This withdrawal request was already submitted. Please check your withdrawal history.'
+      );
+    }
+
+    if (!payoutSnap.exists) {
+      throw new HttpsError(
+        'permission-denied',
+        'Complete your KYC verification to withdraw your earnings.'
+      );
+    }
+    const payout = payoutSnap.data() || {};
+    const kycStatus = clampString(payout.kycStatus, 30) || 'not_submitted';
+    if (kycStatus !== 'verified') {
+      const kycMsg =
+        kycStatus === 'pending'
+          ? 'Your KYC application is under review. Please wait for admin approval.'
+          : kycStatus === 'rejected'
+            ? "Your KYC application was rejected. Please review the admin's remarks and resubmit your documents."
+            : 'Complete your KYC verification to withdraw your earnings.';
+      throw new HttpsError('permission-denied', kycMsg);
+    }
+
+    if (!walletSnap.exists) {
+      throw new HttpsError('failed-precondition', 'Active seller wallet not found.');
+    }
+    const wallet = walletSnap.data() || {};
+    if (wallet.walletStatus !== 'active') {
+      throw new HttpsError(
+        'permission-denied',
+        'Your seller wallet is currently suspended or inactive. Contact Admin for assistance.'
+      );
+    }
+
+    const storeId = clampString(wallet.storeId, 128);
+    const storeSnap = await tx.get(db.collection('stores').doc(storeId));
+    if (
+      !storeSnap.exists ||
+      storeSnap.data()?.ownerUid !== sellerUid ||
+      storeSnap.data()?.approvalStatus !== 'APPROVED' ||
+      storeSnap.data()?.isActive !== true
+    ) {
+      throw new HttpsError(
+        'permission-denied',
+        'Only approved and active stores can submit withdrawal requests.'
+      );
+    }
+
+    let pendingSum = 0;
+    for (const d of sellerRequestsSnap.docs) {
+      const row = d.data() || {};
+      if (row.status === 'pending') {
+        const amt = roundMoney(Number(row.requestedAmount || 0));
+        pendingSum = roundMoney(pendingSum + amt);
+        const atMs = Number(row.requestedAtMs || 0);
+        if (
+          amt === requestedAmount &&
+          row.withdrawalMethod === method &&
+          atMs > 0 &&
+          Math.abs(nowMs - atMs) < 15_000
+        ) {
+          throw new HttpsError(
+            'already-exists',
+            'A matching withdrawal request was just submitted. Please wait a moment before trying again.'
+          );
+        }
+      }
+    }
+
+    const availableBalance = roundMoney(Number(wallet.availableBalance || 0));
+    const withdrawableNow = roundMoney(Math.max(0, availableBalance - pendingSum));
+    if (requestedAmount > withdrawableNow) {
+      throw new HttpsError(
+        'failed-precondition',
+        pendingSum > 0
+          ? `Insufficient Earning Balance after pending withdrawal requests (₱${formatPhpAmount(withdrawableNow)} available).`
+          : 'Requested amount exceeds available Earning Balance.'
+      );
+    }
+
+    const accountNumber =
+      method === 'gcash'
+        ? clampString(payout.gcashNumber, 40)
+        : clampString(payout.bankAccountNumber, 40);
+    const accountHolderName =
+      method === 'gcash'
+        ? clampString(payout.gcashAccountName, 100)
+        : clampString(payout.bankAccountName, 100);
+    const bankName = method === 'gcash' ? 'GCash' : clampString(payout.bankName, 80);
+
+    if (
+      (method === 'gcash' && (accountNumber.length < 7 || accountHolderName.length < 2)) ||
+      (method === 'bank_transfer' &&
+        (bankName.length < 2 || accountNumber.length < 4 || accountHolderName.length < 2))
+    ) {
+      throw new HttpsError(
+        'failed-precondition',
+        `Incomplete ${method === 'gcash' ? 'GCash' : 'Bank'} payout details.`
+      );
+    }
+
+    const storeName = clampString(wallet.storeName, 100) || 'Partner Store';
+    tx.set(reqRef, {
+      requestId,
+      sellerUid,
+      sellerName: clampString(wallet.sellerName, 100) || 'Partner Seller',
+      sellerEmail: clampString(wallet.sellerEmail, 160),
+      storeId,
+      storeName,
+      requestedAmount,
+      withdrawalMethod: method,
+      accountNumber,
+      accountHolderName,
+      bankName,
+      kycStatusSnapshot: 'verified',
+      status: 'pending',
+      payoutReference: '',
+      rejectionReason: '',
+      adminNote: '',
+      processedByAdminUid: '',
+      paidByAdminUid: '',
+      requestedAtMs: nowMs,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    notifMeta = { storeId, storeName, bankName, accountNumber };
   });
 
-  await emitSellerWalletNotification({
-    notificationId: `sub_${requestId}`,
-    sellerUid,
-    storeId,
-    storeName: clampString(wallet.storeName, 100) || 'Partner Store',
-    type: 'withdrawal_submitted',
-    title: `Withdrawal Submitted: ₱${formatPhpAmount(requestedAmount)}`,
-    message: `Your withdrawal request (${requestId}) for ₱${formatPhpAmount(requestedAmount)} via ${bankName} (${accountNumber}) is pending Admin review.`,
-  });
+  if (notifMeta) {
+    await emitSellerWalletNotification({
+      notificationId: `sub_${requestId}`,
+      sellerUid,
+      storeId: notifMeta.storeId,
+      storeName: notifMeta.storeName,
+      type: 'withdrawal_submitted',
+      title: `Withdrawal Submitted: ₱${formatPhpAmount(requestedAmount)}`,
+      message: `Your withdrawal request (${requestId}) for ₱${formatPhpAmount(requestedAmount)} via ${notifMeta.bankName} (${notifMeta.accountNumber}) is pending Admin review.`,
+    });
+  }
 
   return { ok: true, requestId };
 });
@@ -2138,6 +2208,13 @@ export const adminProcessWithdrawal = onCall(async (request) => {
     if (action === 'approve') {
       if (status !== 'pending') {
         throw new HttpsError('failed-precondition', 'Only pending withdrawals can be approved.');
+      }
+      const payoutSnap = await tx.get(db.collection('sellerPayoutAccounts').doc(sellerUid));
+      if (!payoutSnap.exists || payoutSnap.data()?.kycStatus !== 'verified') {
+        throw new HttpsError(
+          'failed-precondition',
+          'Cannot approve withdrawal because this seller does not have verified KYC status.'
+        );
       }
       if (prevAvailable < amount) {
         throw new HttpsError(
@@ -4031,7 +4108,7 @@ export const submitSellerCashInRequest = onCall(async (request) => {
   if (store.ownerUid !== sellerUid || store.approvalStatus !== 'APPROVED' || store.isActive !== true) {
     throw new HttpsError('permission-denied', 'Only approved active partner sellers can submit Cash-In requests.');
   }
-  if (walletSnap.exists && walletSnap.data()?.walletStatus !== 'active') {
+  if (walletSnap.exists && String(walletSnap.data()?.walletStatus || 'active') !== 'active') {
     throw new HttpsError('failed-precondition', 'Your Seller Wallet is currently suspended or inactive.');
   }
 
@@ -4419,7 +4496,7 @@ export const transferEarningToTopUp = onCall(async (request) => {
       throw new HttpsError('failed-precondition', 'Seller Wallet not found.');
     }
     const wallet = walletSnap.data() || {};
-    if (wallet.walletStatus !== 'active') {
+    if (String(wallet.walletStatus || 'active') !== 'active') {
       throw new HttpsError('failed-precondition', 'Your Seller Wallet is not active.');
     }
 

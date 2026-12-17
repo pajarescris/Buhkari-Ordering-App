@@ -39,10 +39,10 @@ const config: CapacitorConfig = {
     ? 'com.buhkarihouse.admin'
     : 'com.buhkarihouse.delivery',
   appName: isRiderTarget
-    ? 'BUHKARI Rider'
+    ? 'Bailen Food Hub Rider'
     : isAdminTarget
-    ? 'BUHKARI Admin'
-    : 'BUHKARI HOUSE',
+    ? 'Bailen Food Hub Admin'
+    : 'Bailen Food Hub',
   webDir: 'dist',
   android: {
     allowMixedContent: false,

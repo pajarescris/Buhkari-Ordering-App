@@ -199,12 +199,12 @@ function BuhkariHouseShell() {
       : '/manifest.webmanifest';
 
     document.title = isRiderSection
-      ? 'BUHKARI Rider Portal'
+      ? 'Bailen Food Hub Rider Portal'
       : route.section === 'admin'
-      ? 'BUHKARI Admin Panel'
+      ? 'Bailen Food Hub Admin Panel'
       : route.section === 'seller'
-      ? 'BUHKARI Seller Dashboard'
-      : 'BUHKARI HOUSE Delivery';
+      ? 'Bailen Food Hub Seller Dashboard'
+      : 'Bailen Food Hub Delivery';
 
     let manifestLink = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
     if (!manifestLink) {
@@ -222,7 +222,7 @@ function BuhkariHouseShell() {
     if (appleTitle) {
       appleTitle.setAttribute(
         'content',
-        isRiderSection ? 'BH Rider' : route.section === 'admin' ? 'BH Admin' : 'BUHKARI'
+        isRiderSection ? 'BFH Rider' : route.section === 'admin' ? 'BFH Admin' : 'Bailen Hub'
       );
     }
   }, [route.section]);
@@ -255,11 +255,11 @@ function BuhkariHouseShell() {
       <div className="min-h-screen bg-[#141416] text-white flex flex-col items-center justify-center p-6 gap-4">
         <img
           src={BRAND_LOGO_URL}
-          alt="BUHKARI HOUSE crest"
+          alt="Bailen Food Hub logo"
           className="w-24 h-24 rounded-full object-cover border-2 border-amber-500/60"
         />
         <div className="text-center space-y-1">
-          <p className="font-display text-2xl font-bold tracking-tight">BUHKARI HOUSE</p>
+          <p className="font-display text-2xl font-bold tracking-tight">Bailen Food Hub</p>
           <p className="text-xs text-zinc-400">Loading delivery operations and account session...</p>
         </div>
       </div>

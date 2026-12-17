@@ -31,6 +31,7 @@ export function AdminLoginPage() {
   const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [signingInGoogle, setSigningInGoogle] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
   const activeError = localError || authError;
@@ -76,7 +77,7 @@ export function AdminLoginPage() {
             </div>
             <div>
               <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-amber-400">
-                BUHKARI HOUSE Admin
+                Bailen Food Hub Admin
               </p>
               <h1 className="font-display text-lg font-bold text-white">
                 Admin Access Required
@@ -85,7 +86,7 @@ export function AdminLoginPage() {
           </div>
 
           <div className="rounded-xl bg-red-950/50 border border-red-800/60 p-4 text-sm text-red-100 leading-relaxed">
-            This app is exclusively for authorized BUHKARI HOUSE administrators. Sign in with your
+            This app is exclusively for authorized Bailen Food Hub administrators. Sign in with your
             verified admin Google account to manage orders, menu items, delivery areas, riders, and
             communications.
           </div>
@@ -99,11 +100,24 @@ export function AdminLoginPage() {
 
           <button
             type="button"
-            onClick={() => void signOut()}
-            className="w-full min-h-[48px] rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+            disabled={signingOut}
+            onClick={async () => {
+              if (signingOut) return;
+              setSigningOut(true);
+              try {
+                await signOut();
+              } finally {
+                setSigningOut(false);
+              }
+            }}
+            className="w-full min-h-[48px] rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-60 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
           >
-            <LogOut className="w-4 h-4" />
-            <span>Sign Out &amp; Switch Account</span>
+            {signingOut ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <LogOut className="w-4 h-4" />
+            )}
+            <span>{signingOut ? 'Signing Out...' : 'Sign Out & Switch Account'}</span>
           </button>
         </div>
       </div>
@@ -117,7 +131,7 @@ export function AdminLoginPage() {
         <div className="flex flex-col items-center text-center space-y-3">
           <img
             src={BRAND_LOGO_URL}
-            alt="BUHKARI HOUSE crest"
+            alt="Bailen Food Hub logo"
             className="w-20 h-20 rounded-full object-cover border-2 border-amber-500/60 shadow-lg"
           />
           <div className="space-y-1">
@@ -126,10 +140,10 @@ export function AdminLoginPage() {
               <span>Authorized Administration</span>
             </p>
             <h1 className="font-display text-2xl font-bold tracking-tight text-white">
-              BUHKARI Admin Panel
+              Bailen Food Hub Admin
             </h1>
             <p className="text-xs text-zinc-400">
-              Sign in with your authorized BUHKARI HOUSE admin account
+              Sign in with your authorized Bailen Food Hub admin account
             </p>
           </div>
         </div>
@@ -159,7 +173,7 @@ export function AdminLoginPage() {
             )}
           </button>
           <p className="text-[11px] text-center text-zinc-400">
-            Recommended: uses your verified BUHKARI HOUSE admin Google account.
+            Recommended: uses your verified Bailen Food Hub admin Google account.
           </p>
         </div>
 

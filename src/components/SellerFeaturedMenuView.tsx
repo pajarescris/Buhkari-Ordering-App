@@ -42,6 +42,7 @@ import {
   subscribeToSellerFeaturedSubscriptions,
   type FeaturedDisplayBadgeStatus,
 } from '../lib/featuredMenu';
+import { formatUserFriendlyError } from '../lib/firebase';
 import { getWalletTimestampMs, subscribeToSellerWallet } from '../lib/sellerWallet';
 import type {
   FeaturedDishListing,
@@ -139,11 +140,13 @@ export function SellerFeaturedMenuView({
   // Remove confirmation modal state
   const [removeTarget, setRemoveTarget] = useState<FeaturedDishListing | null>(null);
 
-  // Busy flags
+  // Busy & inline modal error state
   const [submittingFree, setSubmittingFree] = useState(false);
+  const [submittingProductId, setSubmittingProductId] = useState<string | null>(null);
   const [submittingPaid, setSubmittingPaid] = useState(false);
   const [submittingRenew, setSubmittingRenew] = useState(false);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   // Live ticker for countdowns & automatic expiration reflection
   useEffect(() => {
@@ -333,6 +336,7 @@ export function SellerFeaturedMenuView({
   }, [products, pickerMode, pickerSearch, activeNonExpiredPaidListings, freeListing, featuredProductIds]);
 
   const handleOpenAddFeatured = () => {
+    setModalError(null);
     setPickerSearch('');
     if (!freeListing) {
       setPickerMode('free');
@@ -342,8 +346,10 @@ export function SellerFeaturedMenuView({
   };
 
   const handleSelectProductInPicker = async (product: VendorProduct) => {
+    setModalError(null);
     if (pickerMode === 'free') {
       setSubmittingFree(true);
+      setSubmittingProductId(product.id);
       try {
         await sellerSetFreeFeaturedDish({
           store,
@@ -351,21 +357,26 @@ export function SellerFeaturedMenuView({
           existingSellerFeatured: activeFeatured,
         });
         setPickerMode(null);
+        setModalError(null);
         onNotify(
           freeListing
             ? `Permanent Free Featured Dish updated to "${product.name}" (₱0.00 charged).`
             : `"${product.name}" is now featured in your permanent Free Slot!`
         );
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : 'Unable to update free featured dish.', 'err');
+        const msg = formatUserFriendlyError(err);
+        setModalError(msg);
+        onNotify(msg, 'err');
       } finally {
         setSubmittingFree(false);
+        setSubmittingProductId(null);
       }
       return;
     }
 
     if (pickerMode === 'paid') {
       setPickerMode(null);
+      setModalError(null);
       setSelectedBuyPlan(defaultEnabledPlanKey);
       setBuyIdempotencyKey(generateFeaturedIdempotencyKey(sellerUid, 'buy'));
       setConfirmPaidProduct(product);
@@ -377,6 +388,7 @@ export function SellerFeaturedMenuView({
       listing.planKey && settings.plans[listing.planKey]?.enabled
         ? listing.planKey
         : defaultEnabledPlanKey;
+    setModalError(null);
     setSelectedRenewPlan(preferredKey);
     setRenewIdempotencyKey(generateFeaturedIdempotencyKey(sellerUid, 'ren'));
     setRenewTarget(listing);
@@ -389,15 +401,17 @@ export function SellerFeaturedMenuView({
 
   const handleConfirmPaidPurchase = async () => {
     if (!confirmPaidProduct || submittingPaid || !activeBuyPlan) return;
+    setModalError(null);
     if (!settings.paidSlotsEnabled || !activeBuyPlan.enabled) {
-      onNotify('This featured dish duration plan is currently disabled by Admin.', 'err');
+      const msg = 'This featured dish duration plan is currently disabled by Admin.';
+      setModalError(msg);
+      onNotify(msg, 'err');
       return;
     }
     if (!canAffordBuyPlan) {
-      onNotify(
-        `Insufficient Top-Up Balance. You need ${formatPhp(buyPlanPrice)} (short by ${formatPhp(buyShortfall)}). Please Cash In first.`,
-        'err'
-      );
+      const msg = `Insufficient Top-Up Balance. You need ${formatPhp(buyPlanPrice)} (short by ${formatPhp(buyShortfall)}). Please Cash In first.`;
+      setModalError(msg);
+      onNotify(msg, 'err');
       return;
     }
 
@@ -413,14 +427,15 @@ export function SellerFeaturedMenuView({
       });
       const addedName = confirmPaidProduct.name;
       setConfirmPaidProduct(null);
+      setModalError(null);
       onNotify(
         `"${addedName}" is now featured for ${activeBuyPlan.label}! ${formatPhp(res.feePaid)} deducted from Top-Up Balance. Expires ${formatFeaturedDateTime(res.expiresAtMs)}.`
       );
     } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Could not process Featured Menu payment.',
-        'err'
-      );
+      const msg = formatUserFriendlyError(err);
+      setModalError(msg);
+      setBuyIdempotencyKey(generateFeaturedIdempotencyKey(sellerUid, 'buy'));
+      onNotify(msg, 'err');
     } finally {
       setSubmittingPaid(false);
     }
@@ -443,15 +458,17 @@ export function SellerFeaturedMenuView({
 
   const handleConfirmRenewal = async () => {
     if (!renewTarget || submittingRenew || !activeRenewPlan) return;
+    setModalError(null);
     if (!settings.paidSlotsEnabled || !activeRenewPlan.enabled) {
-      onNotify('This duration plan is currently disabled by Admin.', 'err');
+      const msg = 'This duration plan is currently disabled by Admin.';
+      setModalError(msg);
+      onNotify(msg, 'err');
       return;
     }
     if (!canAffordRenewPlan) {
-      onNotify(
-        `Insufficient Top-Up Balance. You need ${formatPhp(renewPlanPrice)} (short by ${formatPhp(renewShortfall)}). Please Cash In first.`,
-        'err'
-      );
+      const msg = `Insufficient Top-Up Balance. You need ${formatPhp(renewPlanPrice)} (short by ${formatPhp(renewShortfall)}). Please Cash In first.`;
+      setModalError(msg);
+      onNotify(msg, 'err');
       return;
     }
 
@@ -469,14 +486,15 @@ export function SellerFeaturedMenuView({
       });
       const dishName = liveProd?.name ?? renewTarget.dishName;
       setRenewTarget(null);
+      setModalError(null);
       onNotify(
         `"${dishName}" renewed for ${activeRenewPlan.label}! ${formatPhp(res.feePaid)} deducted. New expiration: ${formatFeaturedDateTime(res.expiresAtMs)}.`
       );
     } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Could not complete Featured Dish renewal.',
-        'err'
-      );
+      const msg = formatUserFriendlyError(err);
+      setModalError(msg);
+      setRenewIdempotencyKey(generateFeaturedIdempotencyKey(sellerUid, 'ren'));
+      onNotify(msg, 'err');
     } finally {
       setSubmittingRenew(false);
     }
@@ -484,6 +502,7 @@ export function SellerFeaturedMenuView({
 
   const handleConfirmRemove = async () => {
     if (!removeTarget || removingId) return;
+    setModalError(null);
     setRemovingId(removeTarget.featuredId);
     try {
       const name = removeTarget.dishName;
@@ -492,9 +511,12 @@ export function SellerFeaturedMenuView({
         featuredId: removeTarget.featuredId,
       });
       setRemoveTarget(null);
+      setModalError(null);
       onNotify(`Removed "${name}" from Featured Menu.`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Unable to remove featured dish.', 'err');
+      const msg = formatUserFriendlyError(err);
+      setModalError(msg);
+      onNotify(msg, 'err');
     } finally {
       setRemovingId(null);
     }
@@ -519,7 +541,7 @@ export function SellerFeaturedMenuView({
             <span>Featured Menu</span>
           </h2>
           <p className="text-xs text-zinc-400 mt-1">
-            Promote your dishes on the Buhkari House Customer Home Page. You get{' '}
+            Promote your dishes on the Bailen Food Hub Customer Home Page. You get{' '}
             <span className="text-emerald-300 font-semibold">1 Permanent Free Featured Dish</span>{' '}
             (never expires) plus independent paid duration plans deducted from your Seller Wallet.
           </p>
@@ -716,6 +738,7 @@ export function SellerFeaturedMenuView({
             type="button"
             disabled={products.length === 0}
             onClick={() => {
+              setModalError(null);
               setPickerSearch('');
               setPickerMode('free');
             }}
@@ -818,6 +841,7 @@ export function SellerFeaturedMenuView({
                       <button
                         type="button"
                         onClick={() => {
+                          setModalError(null);
                           setPickerSearch('');
                           setPickerMode('free');
                         }}
@@ -828,7 +852,10 @@ export function SellerFeaturedMenuView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setRemoveTarget(freeListing)}
+                        onClick={() => {
+                          setModalError(null);
+                          setRemoveTarget(freeListing);
+                        }}
                         className="px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 text-[#991B1B] text-xs font-semibold flex items-center gap-1"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -866,6 +893,7 @@ export function SellerFeaturedMenuView({
             type="button"
             disabled={products.length === 0 || !canPurchaseMorePaid}
             onClick={() => {
+              setModalError(null);
               setPickerSearch('');
               setPickerMode('paid');
             }}
@@ -1076,7 +1104,10 @@ export function SellerFeaturedMenuView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setRemoveTarget(listing)}
+                        onClick={() => {
+                          setModalError(null);
+                          setRemoveTarget(listing);
+                        }}
                         title="Remove from Featured Menu"
                         className="p-1.5 rounded-xl bg-red-50 hover:bg-red-100 text-[#991B1B] transition-colors"
                       >
@@ -1189,14 +1220,18 @@ export function SellerFeaturedMenuView({
               </div>
               <button
                 type="button"
-                onClick={() => setPickerMode(null)}
-                className="p-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white"
+                disabled={submittingFree}
+                onClick={() => {
+                  setModalError(null);
+                  setPickerMode(null);
+                }}
+                className="p-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white disabled:opacity-50"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="px-5 py-3 border-b border-zinc-800">
+            <div className="px-5 py-3 border-b border-zinc-800 space-y-2.5">
               <div className="relative">
                 <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
@@ -1207,6 +1242,12 @@ export function SellerFeaturedMenuView({
                   className="w-full pl-9 pr-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#991B1B]"
                 />
               </div>
+              {modalError && (
+                <div className="rounded-xl border border-red-500/40 bg-red-950/50 px-3.5 py-2.5 text-xs text-red-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">{modalError}</span>
+                </div>
+              )}
             </div>
 
             <div className="p-5 overflow-y-auto flex-1">
@@ -1220,41 +1261,57 @@ export function SellerFeaturedMenuView({
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {pickerProducts.map((product) => (
-                    <button
-                      key={product.id}
-                      type="button"
-                      disabled={submittingFree}
-                      onClick={() => void handleSelectProductInPicker(product)}
-                      className="text-left rounded-xl border border-zinc-800 hover:border-[#991B1B] bg-zinc-950/70 hover:bg-zinc-900 p-3 flex items-center gap-3 transition-colors disabled:opacity-60"
-                    >
-                      <div className="relative w-16 h-16 rounded-lg overflow-hidden bg-zinc-900 shrink-0">
-                        <FoodImage
-                          src={product.imageUrl}
-                          alt={product.name}
-                          aspectClass="w-full h-full"
-                          className={!product.isAvailable ? 'brightness-50' : ''}
-                        />
-                        {!product.isAvailable && (
-                          <span className="absolute inset-0 flex items-center justify-center text-[9px] font-bold text-white bg-black/50">
-                            SOLD OUT
-                          </span>
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[10px] font-semibold uppercase tracking-wide text-amber-400 truncate">
-                          {product.category}
-                        </p>
-                        <p className="text-sm font-bold text-white truncate">{product.name}</p>
-                        <p className="text-xs text-zinc-400 tabular-nums mt-0.5">
-                          {formatPhp(product.price)} ·{' '}
-                          <span className={product.isAvailable ? 'text-emerald-400' : 'text-red-400'}>
-                            {product.isAvailable ? 'Available' : 'Sold Out'}
-                          </span>
-                        </p>
-                      </div>
-                    </button>
-                  ))}
+                  {pickerProducts.map((product) => {
+                    const isSavingThis = submittingFree && submittingProductId === product.id;
+                    return (
+                      <button
+                        key={product.id}
+                        type="button"
+                        disabled={submittingFree}
+                        onClick={() => void handleSelectProductInPicker(product)}
+                        className="text-left rounded-xl border border-zinc-800 hover:border-[#991B1B] bg-zinc-950/70 hover:bg-zinc-900 p-3 flex items-center gap-3 transition-colors disabled:opacity-60"
+                      >
+                        <div className="relative w-16 h-16 rounded-lg overflow-hidden bg-zinc-900 shrink-0">
+                          <FoodImage
+                            src={product.imageUrl}
+                            alt={product.name}
+                            aspectClass="w-full h-full"
+                            className={!product.isAvailable ? 'brightness-50' : ''}
+                          />
+                          {!product.isAvailable && (
+                            <span className="absolute inset-0 flex items-center justify-center text-[9px] font-bold text-white bg-black/50">
+                              SOLD OUT
+                            </span>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[10px] font-semibold uppercase tracking-wide text-amber-400 truncate">
+                            {product.category}
+                          </p>
+                          <p className="text-sm font-bold text-white truncate">{product.name}</p>
+                          <p className="text-xs text-zinc-400 tabular-nums mt-0.5 flex items-center gap-1.5">
+                            {isSavingThis ? (
+                              <span className="inline-flex items-center gap-1 text-amber-300 font-semibold">
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                Saving free slot...
+                              </span>
+                            ) : (
+                              <>
+                                <span>{formatPhp(product.price)} ·</span>
+                                <span
+                                  className={
+                                    product.isAvailable ? 'text-emerald-400' : 'text-red-400'
+                                  }
+                                >
+                                  {product.isAvailable ? 'Available' : 'Sold Out'}
+                                </span>
+                              </>
+                            )}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1276,7 +1333,10 @@ export function SellerFeaturedMenuView({
               <button
                 type="button"
                 disabled={submittingPaid}
-                onClick={() => setConfirmPaidProduct(null)}
+                onClick={() => {
+                  setModalError(null);
+                  setConfirmPaidProduct(null);
+                }}
                 className="p-1.5 rounded-lg text-zinc-400 hover:text-white"
               >
                 <X className="w-4 h-4" />
@@ -1319,7 +1379,10 @@ export function SellerFeaturedMenuView({
                         key={key}
                         type="button"
                         disabled={!plan.enabled || submittingPaid}
-                        onClick={() => setSelectedBuyPlan(key)}
+                        onClick={() => {
+                          setModalError(null);
+                          setSelectedBuyPlan(key);
+                        }}
                         className={`rounded-xl border p-2.5 text-left transition-colors ${
                           isSelected
                             ? 'border-[#991B1B] bg-[#991B1B]/20 ring-1 ring-[#991B1B]'
@@ -1404,11 +1467,21 @@ export function SellerFeaturedMenuView({
                 </div>
               )}
 
+              {modalError && (
+                <div className="rounded-xl border border-red-500/40 bg-red-950/50 px-3.5 py-2.5 text-xs text-red-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">{modalError}</span>
+                </div>
+              )}
+
               <div className="flex items-center gap-2 pt-1">
                 <button
                   type="button"
                   disabled={submittingPaid}
-                  onClick={() => setConfirmPaidProduct(null)}
+                  onClick={() => {
+                    setModalError(null);
+                    setConfirmPaidProduct(null);
+                  }}
                   className="flex-1 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200"
                 >
                   Cancel
@@ -1450,7 +1523,10 @@ export function SellerFeaturedMenuView({
               <button
                 type="button"
                 disabled={submittingRenew}
-                onClick={() => setRenewTarget(null)}
+                onClick={() => {
+                  setModalError(null);
+                  setRenewTarget(null);
+                }}
                 className="p-1.5 rounded-lg text-zinc-400 hover:text-white"
               >
                 <X className="w-4 h-4" />
@@ -1501,7 +1577,10 @@ export function SellerFeaturedMenuView({
                         key={key}
                         type="button"
                         disabled={!plan.enabled || submittingRenew}
-                        onClick={() => setSelectedRenewPlan(key)}
+                        onClick={() => {
+                          setModalError(null);
+                          setSelectedRenewPlan(key);
+                        }}
                         className={`rounded-xl border p-2.5 text-left transition-colors ${
                           isSelected
                             ? 'border-[#991B1B] bg-[#991B1B]/20 ring-1 ring-[#991B1B]'
@@ -1588,11 +1667,21 @@ export function SellerFeaturedMenuView({
                 </div>
               )}
 
+              {modalError && (
+                <div className="rounded-xl border border-red-500/40 bg-red-950/50 px-3.5 py-2.5 text-xs text-red-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">{modalError}</span>
+                </div>
+              )}
+
               <div className="flex items-center gap-2 pt-1">
                 <button
                   type="button"
                   disabled={submittingRenew}
-                  onClick={() => setRenewTarget(null)}
+                  onClick={() => {
+                    setModalError(null);
+                    setRenewTarget(null);
+                  }}
                   className="flex-1 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200"
                 >
                   Cancel
@@ -1636,11 +1725,20 @@ export function SellerFeaturedMenuView({
                 ? ' Your 1 Permanent Free Featured Slot will become available again immediately.'
                 : ''}
             </p>
+            {modalError && (
+              <div className="rounded-xl border border-red-500/40 bg-red-950/50 px-3.5 py-2.5 text-xs text-red-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{modalError}</span>
+              </div>
+            )}
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 disabled={Boolean(removingId)}
-                onClick={() => setRemoveTarget(null)}
+                onClick={() => {
+                  setModalError(null);
+                  setRemoveTarget(null);
+                }}
                 className="flex-1 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200"
               >
                 Cancel

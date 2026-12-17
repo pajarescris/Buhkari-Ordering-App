@@ -1,8 +1,8 @@
 {
   "id": "/rider/",
-  "name": "BUHKARI Rider",
-  "short_name": "BH Rider",
-  "description": "Official BUHKARI HOUSE delivery rider portal for Bailen, Cavite Cash on Delivery operations.",
+  "name": "Bailen Food Hub Rider",
+  "short_name": "BFH Rider",
+  "description": "Official Bailen Food Hub delivery rider portal for Bailen, Cavite Cash on Delivery operations.",
   "start_url": "/rider/login",
   "scope": "/rider/",
   "display": "standalone",

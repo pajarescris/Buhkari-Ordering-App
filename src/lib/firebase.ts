@@ -5,13 +5,53 @@ import {
   GoogleAuthProvider,
   setPersistence,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  type Firestore,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+} from 'firebase/firestore';
+import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export { firebaseConfig };
 export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function initFirestoreClient(): Firestore {
+  const databaseId = firebaseConfig.firestoreDatabaseId;
+  if (typeof window !== 'undefined') {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalAutoDetectLongPolling: true,
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        },
+        databaseId
+      );
+    } catch {
+      try {
+        return initializeFirestore(
+          app,
+          { experimentalAutoDetectLongPolling: true },
+          databaseId
+        );
+      } catch {
+        // Fall through to getFirestore if already initialized
+      }
+    }
+  }
+  return getFirestore(app, databaseId);
+}
+
+export const db = initFirestoreClient();
+export const storage = getStorage(app);
 
 // Keep customer, rider, and admin sessions persistent across reloads and Android restarts
 setPersistence(auth, browserLocalPersistence).catch((err) => {
@@ -138,17 +178,30 @@ export function formatUserFriendlyError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   const combined = `${code} ${raw}`.toLowerCase();
 
-  if (combined.includes('popup-closed-by-user')) {
+  if (
+    combined.includes('popup-closed-by-user') ||
+    combined.includes('cancelled-popup-request') ||
+    combined.includes('user_cancelled')
+  ) {
     return 'Sign-in was cancelled before completion.';
+  }
+  if (combined.includes('popup-blocked')) {
+    return 'The sign-in popup was blocked by your browser. Please allow popups for this site and try again.';
+  }
+  if (combined.includes('account-exists-with-different-credential')) {
+    return 'An account already exists with this email address. Please sign in with your existing method first.';
+  }
+  if (combined.includes('unauthorized-domain')) {
+    return 'This website domain is not authorized for social sign-in in Firebase Console yet.';
   }
   if (
     combined.includes('operation-not-allowed') ||
     combined.includes('admin-restricted-operation')
   ) {
-    return 'Email & Password sign-in is not enabled in Firebase Console yet. Enable Authentication > Sign-in method > Email/Password, or continue with Google.';
+    return 'This sign-in method is not enabled in Firebase Console yet. Enable it in Authentication > Sign-in method, or sign in with Email & Password.';
   }
   if (combined.includes('email-already-in-use') || combined.includes('credential-already-in-use')) {
-    return 'This email address is already registered. Please sign in or use Forgot Password.';
+    return 'This email address or login credential is already linked to another account.';
   }
   if (combined.includes('invalid-email')) {
     return 'Please enter a valid email address.';
@@ -165,7 +218,7 @@ export function formatUserFriendlyError(error: unknown): string {
     return 'Incorrect email address or password. Please check your credentials and try again.';
   }
   if (combined.includes('user-disabled')) {
-    return 'This account is currently disabled. Please contact BUHKARI HOUSE support.';
+    return 'This account is currently disabled. Please contact Bailen Food Hub support.';
   }
   if (combined.includes('requires-recent-login')) {
     return 'For your security, please sign in again before making this account change.';
@@ -191,11 +244,27 @@ export function formatUserFriendlyError(error: unknown): string {
 }
 
 async function testConnection() {
+  if (typeof window === 'undefined') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+  const probe = () => getDocFromServer(doc(db, 'test', 'connection'));
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    await probe();
+  } catch (firstError) {
+    const firstMsg = firstError instanceof Error ? firstError.message : String(firstError);
+    if (!firstMsg.includes('the client is offline')) {
+      return;
+    }
+    // Allow auto-detected long-polling fallback to establish before reporting a config issue
+    await new Promise((resolve) => window.setTimeout(resolve, 2500));
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    try {
+      await probe();
+    } catch (retryError) {
+      const retryMsg = retryError instanceof Error ? retryError.message : String(retryError);
+      if (retryMsg.includes('the client is offline')) {
+        console.error('Please check your Firebase configuration.');
+      }
     }
   }
 }

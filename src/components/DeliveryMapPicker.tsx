@@ -348,7 +348,7 @@ export function DeliveryLocationPickerModal({
             </div>
             <div className="min-w-0">
               <p className="text-[10px] font-bold uppercase tracking-widest text-amber-400">
-                BUHKARI HOUSE • Bailen, Cavite Delivery
+                Bailen Food Hub • Bailen, Cavite Delivery
               </p>
               <h3 className="font-display text-base sm:text-lg font-bold truncate">
                 PIN YOUR DELIVERY LOCATION
@@ -576,7 +576,7 @@ export function DeliveryLocationPickerModal({
               <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-800 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <span>
-                  Pin is inside BUHKARI HOUSE&apos;s General Emilio Aguinaldo (Bailen), Cavite delivery area.
+                  Pin is inside Bailen Food Hub&apos;s General Emilio Aguinaldo (Bailen), Cavite delivery area.
                 </span>
               </div>
             )}

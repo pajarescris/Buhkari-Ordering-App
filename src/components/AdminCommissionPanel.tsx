@@ -754,7 +754,7 @@ export function AdminCommissionPanel({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `buhkari-seller-commission-breakdown-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `bailen-food-hub-seller-commission-breakdown-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -799,7 +799,7 @@ export function AdminCommissionPanel({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `buhkari-commission-history-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `bailen-food-hub-commission-history-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };

@@ -443,7 +443,7 @@ export function buildRiderDeliveryFeeCsv(params: {
   transactions: RiderDeliveryFeeTransaction[];
 }): string {
   const lines: string[] = [];
-  lines.push(['BUHKARI FOOD HUB — RIDER DELIVERY FEE & COMMISSION REPORT', params.reportLabel].map(escapeCsvCell).join(','));
+  lines.push(['BAILEN FOOD HUB — RIDER DELIVERY FEE & COMMISSION REPORT', params.reportLabel].map(escapeCsvCell).join(','));
   lines.push('');
   lines.push('PER-RIDER SUMMARY');
   lines.push(
@@ -568,7 +568,7 @@ export function buildRiderDeliveryFeeExcelXml(params: {
   transactions: RiderDeliveryFeeTransaction[];
 }): string {
   const summaryRows = [
-    xmlRow([{ value: `BUHKARI FOOD HUB — Rider Delivery Fee Report (${params.reportLabel})`, style: 'Title' }]),
+    xmlRow([{ value: `BAILEN FOOD HUB — Rider Delivery Fee Report (${params.reportLabel})`, style: 'Title' }]),
     xmlRow([
       { value: 'Rider ID', style: 'Header' },
       { value: 'Rider Name', style: 'Header' },

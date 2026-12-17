@@ -102,7 +102,7 @@ const ReceiptDocument: React.FC<ReceiptDocumentProps> = ({
       <div className="text-center pb-3 border-b-2 border-zinc-900/80 receipt-no-break">
         <img
           src={BRAND_LOGO_URL}
-          alt="BUHKARI HOUSE logo"
+          alt="Bailen Food Hub logo"
           className={`mx-auto rounded-full object-cover border border-zinc-300 ${
             is58 ? 'w-10 h-10 mb-1.5' : isThermal ? 'w-12 h-12 mb-2' : 'w-16 h-16 mb-2.5'
           }`}
@@ -534,7 +534,7 @@ export const OrderReceiptModal: React.FC<OrderReceiptModalProps> = ({
       // Update print count in Firestore (non-blocking)
       void recordReceiptPrint(receipt, order);
 
-      const jobName = `BUHKARI-Receipt-${receipt.receiptNumber}`;
+      const jobName = `Bailen-Food-Hub-Receipt-${receipt.receiptNumber}`;
       const androidPrinter = window.BuhkariAndroidPrint;
 
       await new Promise((resolve) => window.setTimeout(resolve, 120));
@@ -577,7 +577,7 @@ export const OrderReceiptModal: React.FC<OrderReceiptModalProps> = ({
       onNotify(
         outcome === 'shared'
           ? `Prepared PDF receipt ${receipt.receiptNumber} (${paperSize.toUpperCase()}).`
-          : `Downloaded BUHKARI-Receipt-${receipt.receiptNumber}.pdf (${paperSize.toUpperCase()}).`
+          : `Downloaded Bailen-Food-Hub-Receipt-${receipt.receiptNumber}.pdf (${paperSize.toUpperCase()}).`
       );
     } catch (err) {
       onNotify(

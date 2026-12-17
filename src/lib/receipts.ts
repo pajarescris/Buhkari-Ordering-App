@@ -35,12 +35,12 @@ function enqueueReceiptOperation<T>(task: () => Promise<T>): Promise<T> {
 }
 
 export const RECEIPT_BUSINESS_INFO = {
-  name: 'BUHKARI HOUSE',
-  tagline: 'Arabic & Biryani Food Delivery',
+  name: 'Bailen Food Hub',
+  tagline: 'Order • Enjoy • Be Happy',
   location: 'General Emilio Aguinaldo (Bailen), Cavite',
-  facebookPage: 'Facebook: BUHKARI HOUSE',
-  supportNote: 'Message us anytime via the BUHKARI HOUSE App',
-  footerPrimary: 'Thank you for ordering at Buhkari House!',
+  facebookPage: 'Facebook: Bailen Food Hub',
+  supportNote: 'Message us anytime via the Bailen Food Hub App',
+  footerPrimary: 'Thank you for ordering at Bailen Food Hub!',
   footerSecondary: 'We appreciate your support. Enjoy your meal!',
 } as const;
 

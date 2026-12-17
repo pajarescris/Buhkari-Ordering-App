@@ -166,7 +166,7 @@ export function MarketplaceHome({
               onClick={onJumpToFlagshipMenu}
               className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#991B1B] hover:text-[#7F1D1D] hover:underline shrink-0 self-start sm:self-center"
             >
-              Browse BUHKARI HOUSE Menu
+              Browse Bailen Food Hub Menu
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -244,7 +244,7 @@ export function MarketplaceHome({
               onClick={onJumpToFlagshipMenu}
               className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#991B1B] hover:text-[#7F1D1D] hover:underline shrink-0 self-start sm:self-center"
             >
-              Browse BUHKARI HOUSE Menu
+              Browse Bailen Food Hub Menu
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -380,7 +380,7 @@ function CompactStoreCarousel({
             ref={trackRef}
             role="region"
             aria-label={ariaLabel}
-            className="flex items-stretch gap-2.5 sm:gap-3 overflow-x-auto scroll-smooth snap-x snap-mandatory touch-pan-x no-scrollbar -mx-3 px-3 sm:mx-0 sm:px-0.5 py-1"
+            className="flex items-stretch gap-2.5 sm:gap-3 carousel-scroll-x snap-x snap-proximity no-scrollbar -mx-3 px-3 sm:mx-0 sm:px-0.5 py-1"
           >
             {stores.map((store) => {
               const openNow = isStoreCurrentlyAcceptingOrders(store);
@@ -389,7 +389,7 @@ function CompactStoreCarousel({
                   key={store.storeId}
                   type="button"
                   onClick={() => onSelectStore(store)}
-                  className="group snap-start shrink-0 w-[144px] min-w-[144px] sm:w-[208px] sm:min-w-[208px] md:w-[228px] md:min-w-[228px] lg:w-[244px] lg:min-w-[244px] text-left rounded-xl bg-white border border-zinc-200/90 shadow-sm hover:shadow-md hover:border-[#991B1B]/35 transition-all duration-200 ease-out hover:-translate-y-0.5 active:scale-[0.985] p-2 sm:p-2.5 flex items-center gap-2 sm:gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#991B1B] focus-visible:ring-offset-1"
+                  className="group snap-start shrink-0 w-[144px] min-w-[144px] sm:w-[208px] sm:min-w-[208px] md:w-[228px] md:min-w-[228px] lg:w-[244px] lg:min-w-[244px] text-left rounded-xl bg-white border border-zinc-200/90 shadow-sm hover:shadow-md hover:border-[#991B1B]/35 transition-all duration-200 ease-out hover:-translate-y-0.5 active:scale-[0.985] p-2 sm:p-2.5 flex items-center gap-2 sm:gap-3 touch-manipulation select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#991B1B] focus-visible:ring-offset-1"
                 >
                   <StoreLogoThumb src={store.logoUrl} alt={store.name} />
 
@@ -500,9 +500,10 @@ function StoreLogoThumb({ src, alt }: { src?: string; alt: string }) {
         src={resolvedSrc}
         alt={alt}
         loading="lazy"
+        draggable={false}
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
-        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+        className="w-full h-full object-cover select-none group-hover:scale-105 transition-transform duration-300"
       />
     </div>
   );
@@ -617,7 +618,7 @@ function PopularFoodCarousel({
             ref={trackRef}
             role="region"
             aria-label="Popular food from Bailen partner stores carousel"
-            className="flex items-stretch gap-2.5 sm:gap-3 overflow-x-auto scroll-smooth snap-x snap-mandatory touch-pan-x no-scrollbar -mx-3 px-3 sm:mx-0 sm:px-0.5 py-1"
+            className="flex items-stretch gap-2.5 sm:gap-3 carousel-scroll-x snap-x snap-proximity no-scrollbar -mx-3 px-3 sm:mx-0 sm:px-0.5 py-1"
           >
             {products.map((product) => {
               const store = storeById.get(product.storeId);
@@ -628,7 +629,7 @@ function PopularFoodCarousel({
                   key={product.id}
                   type="button"
                   onClick={() => onSelectProduct(product, store)}
-                  className="group snap-start shrink-0 w-[138px] min-w-[138px] sm:w-[176px] sm:min-w-[176px] md:w-[192px] md:min-w-[192px] lg:w-[208px] lg:min-w-[208px] text-left rounded-xl bg-white border border-zinc-200/90 shadow-sm hover:shadow-md hover:border-[#991B1B]/35 transition-all duration-200 ease-out hover:-translate-y-0.5 active:scale-[0.985] overflow-hidden flex flex-col focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#991B1B] focus-visible:ring-offset-1"
+                  className="group snap-start shrink-0 w-[138px] min-w-[138px] sm:w-[176px] sm:min-w-[176px] md:w-[192px] md:min-w-[192px] lg:w-[208px] lg:min-w-[208px] text-left rounded-xl bg-white border border-zinc-200/90 shadow-sm hover:shadow-md hover:border-[#991B1B]/35 transition-all duration-200 ease-out hover:-translate-y-0.5 active:scale-[0.985] overflow-hidden flex flex-col touch-manipulation select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#991B1B] focus-visible:ring-offset-1"
                 >
                   <div className="relative h-24 sm:h-28 w-full bg-[#141416] overflow-hidden shrink-0">
                     <FoodImage

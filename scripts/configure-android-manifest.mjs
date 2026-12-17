@@ -97,8 +97,9 @@ if (Number.isFinite(runNumber) && runNumber > 0 && fs.existsSync(buildGradlePath
   console.log(`Updated build.gradle versionCode=${runNumber}, versionName=${versionName}`);
 }
 
-// 3. Apply BUHKARI HOUSE icon to Android mipmap folders and dark gold-theme adaptive background
+// 3. Apply Bailen Food Hub icon to Android mipmap folders and adaptive background
 const sourceIcon = path.join(rootDir, 'public', 'pwa-512x512.png');
+const sourceAdaptiveForeground = path.join(rootDir, 'public', 'pwa-maskable-512x512.png');
 if (fs.existsSync(sourceIcon) && fs.existsSync(resDir)) {
   const mipmapDirs = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
   for (const dirName of mipmapDirs) {
@@ -107,7 +108,11 @@ if (fs.existsSync(sourceIcon) && fs.existsSync(resDir)) {
     for (const fileName of ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']) {
       const dest = path.join(targetDir, fileName);
       if (fs.existsSync(dest)) {
-        fs.copyFileSync(sourceIcon, dest);
+        const iconSrc =
+          fileName === 'ic_launcher_foreground.png' && fs.existsSync(sourceAdaptiveForeground)
+            ? sourceAdaptiveForeground
+            : sourceIcon;
+        fs.copyFileSync(iconSrc, dest);
       }
     }
   }
@@ -116,10 +121,10 @@ if (fs.existsSync(sourceIcon) && fs.existsSync(resDir)) {
   if (fs.existsSync(bgColorsPath)) {
     const bgXml = fs
       .readFileSync(bgColorsPath, 'utf8')
-      .replace(/#[0-9a-fA-F]{6,8}/, '#141416');
+      .replace(/#[0-9a-fA-F]{6,8}/, '#FFFFFF');
     fs.writeFileSync(bgColorsPath, bgXml, 'utf8');
   }
-  console.log('Applied BUHKARI HOUSE launcher icon and #141416 adaptive background.');
+  console.log('Applied Bailen Food Hub launcher icon and #FFFFFF adaptive background.');
 }
 
 // 4. Guard @capacitor/push-notifications against uncaught IllegalStateException when
@@ -229,7 +234,7 @@ import android.webkit.WebView;
         }
         NotificationChannel channel = new NotificationChannel(
             "buhkari_admin_notifications",
-            "Buhkari House Admin Notifications",
+            "Bailen Food Hub Admin Notifications",
             NotificationManager.IMPORTANCE_HIGH
         );
         channel.setDescription("Real-time alerts for new orders, order status updates, rider delivery progress, and customer messages.");
@@ -267,7 +272,7 @@ import android.webkit.WebView;
                 }
                 String safeJobName = (jobName != null && !jobName.trim().isEmpty())
                     ? jobName.trim()
-                    : "BUHKARI-HOUSE-Receipt";
+                    : "Bailen-Food-Hub-Receipt";
                 PrintDocumentAdapter adapter = webView.createPrintDocumentAdapter(safeJobName);
                 printManager.print(safeJobName, adapter, new PrintAttributes.Builder().build());
             });
@@ -441,7 +446,7 @@ public class MainActivity extends BridgeActivity {
         }
         NotificationChannel channel = new NotificationChannel(
             "buhkari_updates",
-            "BUHKARI HOUSE Alerts",
+            "Bailen Food Hub Alerts",
             NotificationManager.IMPORTANCE_HIGH
         );
         channel.setDescription("Live delivery order updates, restaurant messages, and promotions.");

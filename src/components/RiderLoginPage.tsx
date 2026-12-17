@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Loader2,
   Lock,
   LogOut,
   Mail,
@@ -16,7 +17,6 @@ import { useAuth } from '../context/AuthContext';
 import { isRiderOnlyBuild } from '../lib/router';
 import { sendRiderPasswordReset } from '../lib/riderService';
 import { formatUserFriendlyError } from '../lib/firebase';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface RiderLoginPageProps {
   onNavigate: (path: string, options?: { replace?: boolean }) => void;
@@ -44,6 +44,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
   const [resetEmail, setResetEmail] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
   const [resetSentMsg, setResetSentMsg] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,7 +93,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
           <Bike className="w-6 h-6 text-amber-300" />
         </div>
         <p className="text-sm font-semibold text-amber-200 tracking-wide">
-          Verifying BUHKARI HOUSE Rider Credentials...
+          Verifying Bailen Food Hub Rider Credentials...
         </p>
       </div>
     );
@@ -109,14 +110,14 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
             </div>
             <div>
               <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-amber-400">
-                BUHKARI HOUSE Rider Portal
+                Bailen Food Hub Rider Portal
               </p>
               <h1 className="text-lg font-bold text-white">Account Inactive</h1>
             </div>
           </div>
 
           <div className="rounded-xl bg-red-950/50 border border-red-800/60 p-4 text-sm text-red-100 leading-relaxed font-medium">
-            Your rider account is currently inactive. Please contact BUHKARI HOUSE administration.
+            Your rider account is currently inactive. Please contact Bailen Food Hub administration.
           </div>
 
           <p className="text-xs text-zinc-400">
@@ -125,11 +126,24 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
 
           <button
             type="button"
-            onClick={() => void signOut()}
-            className="w-full min-h-[48px] rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+            disabled={signingOut}
+            onClick={async () => {
+              if (signingOut) return;
+              setSigningOut(true);
+              try {
+                await signOut();
+              } finally {
+                setSigningOut(false);
+              }
+            }}
+            className="w-full min-h-[48px] rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-60 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
           >
-            <LogOut className="w-4 h-4" />
-            <span>Sign Out</span>
+            {signingOut ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <LogOut className="w-4 h-4" />
+            )}
+            <span>{signingOut ? 'Signing Out...' : 'Sign Out'}</span>
           </button>
         </div>
       </div>
@@ -154,7 +168,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
           </div>
 
           <p className="text-sm text-zinc-300 leading-relaxed">
-            This portal is exclusively for authorized BUHKARI HOUSE delivery riders. The account{' '}
+            This portal is exclusively for authorized Bailen Food Hub delivery riders. The account{' '}
             <span className="text-white font-semibold">{user.email || user.phoneNumber}</span> does
             not have active rider access.
           </p>
@@ -162,11 +176,24 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
           <div className="space-y-2.5 pt-1">
             <button
               type="button"
-              onClick={() => void signOut()}
-              className="w-full min-h-[48px] rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+              disabled={signingOut}
+              onClick={async () => {
+                if (signingOut) return;
+                setSigningOut(true);
+                try {
+                  await signOut();
+                } finally {
+                  setSigningOut(false);
+                }
+              }}
+              className="w-full min-h-[48px] rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-60 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
             >
-              <LogOut className="w-4 h-4" />
-              <span>Sign Out &amp; Log In as Rider</span>
+              {signingOut ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <LogOut className="w-4 h-4" />
+              )}
+              <span>{signingOut ? 'Signing Out...' : 'Sign Out & Log In as Rider'}</span>
             </button>
             {!isRiderOnlyBuild() && (
               <button
@@ -194,7 +221,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-400 hover:text-amber-300 mb-6 min-h-[36px]"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Back to BUHKARI HOUSE</span>
+            <span>Back to Bailen Food Hub</span>
           </button>
         )}
 
@@ -205,7 +232,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
           </div>
           <div>
             <p className="text-[11px] font-bold uppercase tracking-[0.22em] text-amber-400">
-              BUHKARI HOUSE
+              Bailen Food Hub
             </p>
             <h1 className="text-2xl font-extrabold tracking-tight text-white">
               Rider Portal
@@ -223,7 +250,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
               <div>
                 <h2 className="text-base font-bold text-white">Rider Sign In</h2>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Sign in with your BUHKARI HOUSE rider credentials issued by administration.
+                  Sign in with your Bailen Food Hub rider credentials issued by administration.
                 </p>
               </div>
 
@@ -246,7 +273,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="rider@buhkarihouse.com"
+                    placeholder="rider@bailenfoodhub.com"
                     className="w-full min-h-[48px] pl-10 pr-4 rounded-xl bg-[#141416] border border-zinc-700 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
                   />
                 </div>
@@ -312,7 +339,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
 
               <div className="pt-3 border-t border-zinc-800 text-[11px] text-zinc-500 leading-relaxed">
                 Rider accounts cannot be self-registered. New rider onboarding and account activation
-                are managed exclusively by BUHKARI HOUSE Administration.
+                are managed exclusively by Bailen Food Hub Administration.
               </div>
             </form>
           ) : (
@@ -350,7 +377,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
                   required
                   value={resetEmail}
                   onChange={(e) => setResetEmail(e.target.value)}
-                  placeholder="rider@buhkarihouse.com"
+                  placeholder="rider@bailenfoodhub.com"
                   className="w-full min-h-[48px] px-4 rounded-xl bg-[#141416] border border-zinc-700 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
                 />
               </div>
@@ -377,14 +404,10 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
             </form>
           )}
         </div>
-
-        <div className="mt-4">
-          <PWAInstallButton variant="card" appTarget="rider" />
-        </div>
       </div>
 
       <footer className="max-w-md w-full mx-auto text-center py-6 text-[11px] text-zinc-500">
-        BUHKARI HOUSE · Cash on Delivery Operations · Bailen, Cavite
+        Bailen Food Hub · Cash on Delivery Operations · Bailen, Cavite
       </footer>
     </div>
   );

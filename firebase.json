@@ -3,6 +3,9 @@
     "database": "ai-studio-3f1c6657-3b11-47d0-884b-dd92d8e8554c",
     "rules": "firestore.rules"
   },
+  "storage": {
+    "rules": "storage.rules"
+  },
   "functions": [
     {
       "source": "functions",

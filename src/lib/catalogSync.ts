@@ -87,12 +87,29 @@ function normalizeFirestoreAdSlide(id: string, raw: Record<string, unknown>): Ad
     raw.ctaTarget === 'messages' || raw.ctaTarget === 'orders' || raw.ctaTarget === 'none'
       ? raw.ctaTarget
       : 'menu';
+  const imageFitMode =
+    raw.imageFitMode === 'cover' || raw.imageFitMode === 'contain' || raw.imageFitMode === 'auto'
+      ? raw.imageFitMode
+      : 'auto';
+  const rawFocalX = Number(raw.focalPointX);
+  const rawFocalY = Number(raw.focalPointY);
+  const rawWidth = Number(raw.mediaWidth);
+  const rawHeight = Number(raw.mediaHeight);
+
   return {
     id: String(raw.id || id),
     title: String(raw.title || ''),
     subtitle: String(raw.subtitle || ''),
     mediaType,
     mediaUrl: String(raw.mediaUrl || ''),
+    ...(typeof raw.originalMediaUrl === 'string' && raw.originalMediaUrl.trim()
+      ? { originalMediaUrl: raw.originalMediaUrl.trim() }
+      : {}),
+    imageFitMode,
+    focalPointX: Number.isFinite(rawFocalX) ? Math.min(100, Math.max(0, rawFocalX)) : 50,
+    focalPointY: Number.isFinite(rawFocalY) ? Math.min(100, Math.max(0, rawFocalY)) : 50,
+    ...(Number.isFinite(rawWidth) && rawWidth > 0 ? { mediaWidth: Math.round(rawWidth) } : {}),
+    ...(Number.isFinite(rawHeight) && rawHeight > 0 ? { mediaHeight: Math.round(rawHeight) } : {}),
     ctaLabel: String(raw.ctaLabel || ''),
     ctaTarget,
     durationSeconds: Number(raw.durationSeconds ?? 5),
@@ -357,11 +374,35 @@ export async function deleteCategoryFromFirestore(categoryId: string): Promise<v
 export async function saveAdSlideToFirestore(slide: AdSlide): Promise<void> {
   const path = `adSlides/${slide.id}`;
   const docRef = doc(db, 'adSlides', slide.id);
-  const mutableFields = {
+  const cleanOriginalUrl = sanitizeStr(slide.originalMediaUrl || '', 1000);
+  const fitMode =
+    slide.imageFitMode === 'cover' || slide.imageFitMode === 'contain'
+      ? slide.imageFitMode
+      : 'auto';
+  const focalX = Number.isFinite(Number(slide.focalPointX))
+    ? Math.round(Math.min(100, Math.max(0, Number(slide.focalPointX))))
+    : 50;
+  const focalY = Number.isFinite(Number(slide.focalPointY))
+    ? Math.round(Math.min(100, Math.max(0, Number(slide.focalPointY))))
+    : 50;
+  const mediaWidth = Number.isFinite(Number(slide.mediaWidth))
+    ? Math.max(0, Math.min(10000, Math.round(Number(slide.mediaWidth))))
+    : 0;
+  const mediaHeight = Number.isFinite(Number(slide.mediaHeight))
+    ? Math.max(0, Math.min(10000, Math.round(Number(slide.mediaHeight))))
+    : 0;
+
+  const mutableFields: Record<string, unknown> = {
     title: sanitizeStr(slide.title || '', 120),
     subtitle: sanitizeStr(slide.subtitle || '', 240),
     mediaType: slide.mediaType === 'video' ? 'video' : 'image',
-    mediaUrl: sanitizeStr(slide.mediaUrl, 500),
+    mediaUrl: sanitizeStr(slide.mediaUrl, 1000),
+    originalMediaUrl: cleanOriginalUrl,
+    imageFitMode: fitMode,
+    focalPointX: focalX,
+    focalPointY: focalY,
+    mediaWidth,
+    mediaHeight,
     ctaLabel: sanitizeStr(slide.ctaLabel || '', 40),
     ctaTarget:
       slide.ctaTarget === 'messages' || slide.ctaTarget === 'orders' || slide.ctaTarget === 'none'
@@ -504,13 +545,18 @@ async function compressImageBlobToDataUrl(blob: Blob): Promise<string> {
   }
 }
 
-async function saveCompressedPhotoToFirestore(dataUrl: string): Promise<string> {
-  const assetId = `dishimg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+export async function saveMediaAssetDataUrl(
+  assetIdPrefix: string,
+  dataUrl: string,
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' = 'image/jpeg'
+): Promise<string> {
+  const safePrefix = assetIdPrefix.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'img';
+  const assetId = `${safePrefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   const path = `mediaAssets/${assetId}`;
   try {
     await setDoc(doc(db, 'mediaAssets', assetId), {
       id: assetId,
-      mimeType: 'image/jpeg',
+      mimeType,
       dataUrl,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -520,6 +566,10 @@ async function saveCompressedPhotoToFirestore(dataUrl: string): Promise<string> 
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
+}
+
+async function saveCompressedPhotoToFirestore(dataUrl: string): Promise<string> {
+  return saveMediaAssetDataUrl('dishimg', dataUrl, 'image/jpeg');
 }
 
 /**

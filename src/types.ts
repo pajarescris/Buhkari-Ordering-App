@@ -45,7 +45,7 @@ export type ActorRole = 'customer' | 'admin' | 'rider' | 'seller';
 export type AppPortal = 'customer' | 'admin' | 'rider' | 'seller';
 
 export const FLAGSHIP_STORE_ID = 'buhkari_house';
-export const FLAGSHIP_STORE_NAME = 'BUHKARI HOUSE';
+export const FLAGSHIP_STORE_NAME = 'Bailen Food Hub';
 
 // Synced verbatim with firebase-blueprint.json maxLength boundaries
 export const FIELD_LIMITS = {
@@ -623,6 +623,7 @@ export interface PushDispatchLog {
 
 export type AdSlideMediaType = 'image' | 'video';
 export type AdSlideCtaTarget = 'menu' | 'messages' | 'orders' | 'none';
+export type AdSlideFitMode = 'auto' | 'cover' | 'contain';
 
 export interface AdSlide {
   id: string;
@@ -630,6 +631,12 @@ export interface AdSlide {
   subtitle: string;
   mediaType: AdSlideMediaType;
   mediaUrl: string;
+  originalMediaUrl?: string;
+  imageFitMode?: AdSlideFitMode;
+  focalPointX?: number;
+  focalPointY?: number;
+  mediaWidth?: number;
+  mediaHeight?: number;
   ctaLabel: string;
   ctaTarget: AdSlideCtaTarget;
   durationSeconds: number;

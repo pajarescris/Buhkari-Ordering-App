@@ -100,9 +100,10 @@ export function FoodImage({
         src={resolvedSrc}
         alt={alt}
         loading="lazy"
+        draggable={false}
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
-        className="w-full h-full object-cover transition-transform duration-300"
+        className="w-full h-full object-cover select-none transition-transform duration-300"
       />
     </div>
   );

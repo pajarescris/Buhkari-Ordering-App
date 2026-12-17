@@ -1145,7 +1145,7 @@ export function AdminStoreManagementPanel({
               </button>
             </div>
             <p className="text-xs text-zinc-400">
-              Delivers an official BUHKARI HOUSE Admin alert to all {counts.approved} approved
+              Delivers an official Bailen Food Hub Admin alert to all {counts.approved} approved
               Bailen partner stores.
             </p>
             <input

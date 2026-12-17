@@ -49,7 +49,7 @@ export function CustomerWelcomeModal({
             <div className="relative">
               <img
                 src={BRAND_LOGO_URL}
-                alt="BUHKARI HOUSE crest"
+                alt="Bailen Food Hub logo"
                 className="w-20 h-20 rounded-full object-cover border-2 border-amber-400/70 shadow-lg"
               />
               <span className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-[#991B1B] border-2 border-[#141416] flex items-center justify-center text-amber-300 shadow">
@@ -67,7 +67,7 @@ export function CustomerWelcomeModal({
               id="customer-welcome-title"
               className="font-display text-2xl sm:text-[26px] font-bold tracking-tight text-white leading-snug"
             >
-              Welcome to BUHKARI HOUSE! 🎉
+              Welcome to Bailen Food Hub! 🎉
             </h2>
           </div>
         </div>
@@ -84,7 +84,7 @@ export function CustomerWelcomeModal({
               right from your phone.
             </p>
             <p className="text-zinc-800 font-medium">
-              Thank you for choosing BUHKARI HOUSE!
+              Thank you for choosing Bailen Food Hub!
             </p>
             <p className="text-base font-display font-bold text-[#991B1B]">
               Happy ordering! ❤️

@@ -398,7 +398,11 @@ export async function recordRiderDeliveryFeeTransaction(input: {
     riderName: String(input.riderName || order.riderName || 'Rider').slice(0, 100),
     customerName: String(order.deliveryAddress?.fullName || 'Customer').slice(0, 100),
     barangay: String(order.deliveryAddress?.barangay || '').slice(0, 80),
-    storeName: String(order.storeName || 'BUHKARI HOUSE').slice(0, 100),
+    storeName: String(
+      order.storeId === 'buhkari_house'
+        ? 'Bailen Food Hub'
+        : order.storeName || 'Bailen Food Hub'
+    ).slice(0, 100),
     deliveryFee: calc.deliveryFee,
     totalOrderAmount,
     totalAmountCollected,

@@ -320,7 +320,7 @@ export function StorefrontPage({
           )}
 
           {/* Storefront Section Tabs */}
-          <div className="flex items-center gap-1 mt-5 pt-4 border-t border-zinc-200 overflow-x-auto">
+          <div className="flex items-center gap-1 mt-5 pt-4 border-t border-zinc-200 carousel-scroll-x no-scrollbar">
             {(
               [
                 ['menu', `Menu (${products.length})`],
@@ -361,7 +361,7 @@ export function StorefrontPage({
       {section === 'menu' && (
         <div className="space-y-4">
           {categoryTabs.length > 1 && (
-            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+            <div className="flex items-center gap-2 carousel-scroll-x no-scrollbar pb-1">
               {categoryTabs.map((cat) => (
                 <button
                   key={cat}

@@ -156,7 +156,7 @@ export function CustomerNotificationsView({
           </h1>
           <p className="text-sm text-zinc-500 mt-0.5">
             {unreadCount > 0
-              ? `${unreadCount} unread ${unreadCount === 1 ? 'update' : 'updates'} from BUHKARI HOUSE`
+              ? `${unreadCount} unread ${unreadCount === 1 ? 'update' : 'updates'} from Bailen Food Hub`
               : 'All order, message, and promotional alerts are up to date.'}
           </p>
         </div>
@@ -236,7 +236,7 @@ export function CustomerNotificationsView({
               No notifications yet
             </h2>
             <p className="text-sm text-zinc-500 max-w-sm mx-auto">
-              Order status updates, replies from BUHKARI HOUSE, and special offers will appear here in real time.
+              Order status updates, replies from Bailen Food Hub, and special offers will appear here in real time.
             </p>
           </div>
         </div>

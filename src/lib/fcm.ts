@@ -102,7 +102,7 @@ async function ensureAndroidNotificationChannel(isAdminChannel = false): Promise
     if (isAdminChannel) {
       await LocalNotifications.createChannel({
         id: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
-        name: 'Buhkari House Admin Notifications',
+        name: 'Bailen Food Hub Admin Notifications',
         description:
           'Real-time alerts for new orders, order status updates, rider delivery progress, and customer messages',
         importance: 5,
@@ -114,7 +114,7 @@ async function ensureAndroidNotificationChannel(isAdminChannel = false): Promise
     } else {
       await LocalNotifications.createChannel({
         id: ANDROID_NOTIFICATION_CHANNEL_ID,
-        name: 'BUHKARI HOUSE Alerts',
+        name: 'Bailen Food Hub Alerts',
         description: 'Live delivery order updates, restaurant messages, and promotions',
         importance: 5,
         visibility: 1,
@@ -279,7 +279,7 @@ export async function showNativeDeviceNotification(
       notifications: [
         {
           id,
-          title: (input.title || 'BUHKARI HOUSE').slice(0, 120),
+          title: (input.title || 'Bailen Food Hub').slice(0, 120),
           body: (input.body || '').slice(0, 300),
           channelId: targetChannelId,
           smallIcon: 'ic_launcher',
@@ -366,7 +366,7 @@ export async function registerDeviceForPush(
           status: 'denied',
           platform: 'android',
           message:
-            'Android notification permission was declined. Enable notifications for BUHKARI HOUSE in Android App Settings.',
+            'Android notification permission was declined. Enable notifications for Bailen Food Hub in Android App Settings.',
         };
       }
 
@@ -660,7 +660,7 @@ export function subscribeToForegroundPush(
         const dedupeKey = data.dedupeKey || notification.id || `native_fcm_${Date.now()}`;
         if (markAlertSeen(dedupeKey)) return;
 
-        const title = notification.title || data.title || 'BUHKARI HOUSE';
+        const title = notification.title || data.title || 'Bailen Food Hub';
         const body = notification.body || data.body || '';
         const actionTarget = (data.actionTarget || data.tab || 'notifications') as ForegroundPushPayload['actionTarget'];
         const notificationType = (data.notificationType || 'account') as ForegroundPushPayload['notificationType'];
@@ -751,7 +751,7 @@ export function subscribeToForegroundPush(
           const dedupeKey = data.dedupeKey || `fcm_${Date.now()}`;
           if (markAlertSeen(dedupeKey)) return;
 
-          const title = msg.notification?.title || data.title || 'BUHKARI HOUSE';
+          const title = msg.notification?.title || data.title || 'Bailen Food Hub';
           const body = msg.notification?.body || data.body || '';
           const actionTarget = (data.actionTarget || data.tab || 'notifications') as ForegroundPushPayload['actionTarget'];
           const notificationType = (data.notificationType || 'account') as ForegroundPushPayload['notificationType'];

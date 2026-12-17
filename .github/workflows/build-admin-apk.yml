@@ -1,4 +1,4 @@
-name: Build Admin Android APK (BUHKARI Admin)
+name: Build Admin Android APK (Bailen Food Hub Admin)
 
 on:
   push:
@@ -188,11 +188,11 @@ jobs:
         run: |
           mkdir -p apk-output
           if [ "$BUILD_TYPE" = "debug" ]; then
-            cp android/app/build/outputs/apk/debug/app-debug.apk "apk-output/buhkari-admin-debug-v1.0.${GITHUB_RUN_NUMBER}.apk"
+            cp android/app/build/outputs/apk/debug/app-debug.apk "apk-output/bailen-admin-debug-v1.0.${GITHUB_RUN_NUMBER}.apk"
           elif [ -f android/app/build/outputs/apk/release/app-release-signed.apk ]; then
-            cp android/app/build/outputs/apk/release/app-release-signed.apk "apk-output/buhkari-admin-release-signed-v1.0.${GITHUB_RUN_NUMBER}.apk"
+            cp android/app/build/outputs/apk/release/app-release-signed.apk "apk-output/bailen-admin-release-signed-v1.0.${GITHUB_RUN_NUMBER}.apk"
           else
-            cp android/app/build/outputs/apk/release/app-release-unsigned.apk "apk-output/buhkari-admin-release-unsigned-v1.0.${GITHUB_RUN_NUMBER}.apk"
+            cp android/app/build/outputs/apk/release/app-release-unsigned.apk "apk-output/bailen-admin-release-unsigned-v1.0.${GITHUB_RUN_NUMBER}.apk"
           fi
           ls -lh apk-output
 
@@ -213,8 +213,8 @@ jobs:
             SHA256=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA256:" | sed 's/.*SHA256:\s*//')
           fi
           {
-            echo "### BUHKARI Admin Android APK"
-            echo "- **App Name:** \`BUHKARI Admin\`"
+            echo "### Bailen Food Hub Admin Android APK"
+            echo "- **App Name:** \`Bailen Food Hub Admin\`"
             echo "- **Package Name:** \`${PKG}\`"
             echo "- **SHA-1:** \`${SHA1:-Unavailable (unsigned APK)}\`"
             echo "- **SHA-256:** \`${SHA256:-Unavailable (unsigned APK)}\`"
@@ -225,6 +225,6 @@ jobs:
       - name: Upload Admin Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: buhkari-admin-${{ github.event.inputs.build_type || 'debug' }}-apk
+          name: bailen-admin-${{ github.event.inputs.build_type || 'debug' }}-apk
           path: apk-output/*.apk
           retention-days: 30

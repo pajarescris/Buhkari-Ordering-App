@@ -3,6 +3,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   onSnapshot,
   query,
@@ -14,8 +15,7 @@ import {
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { getFunctions, httpsCallable } from 'firebase/functions';
-import { app, db, handleFirestoreError, OperationType } from './firebase';
+import { db, handleFirestoreError, OperationType } from './firebase';
 import { getWalletTimestampMs } from './sellerWallet';
 import type {
   FeaturedDishListing,
@@ -484,7 +484,10 @@ export async function sellerSetFreeFeaturedDish(params: {
   if (store.approvalStatus !== 'APPROVED' || !store.isActive) {
     throw new Error('Only approved and active partner stores can manage Featured Menu dishes.');
   }
-  if (product.ownerUid !== store.ownerUid || product.storeId !== store.storeId) {
+  if (
+    product.storeId !== store.storeId ||
+    (product.ownerUid && product.ownerUid !== store.ownerUid)
+  ) {
     throw new Error('You can only feature dishes that belong to your own store menu.');
   }
 
@@ -502,7 +505,6 @@ export async function sellerSetFreeFeaturedDish(params: {
 
   const featuredId = sanitizeId(`free_${store.ownerUid}`);
   const ref = doc(db, 'featuredDishes', featuredId);
-  const existingFree = existingSellerFeatured.find((item) => item.featuredId === featuredId);
   const nowMs = Date.now();
 
   const payload = {
@@ -539,48 +541,56 @@ export async function sellerSetFreeFeaturedDish(params: {
   };
 
   try {
-    if (existingFree && existingFree.status === 'approved') {
-      await updateDoc(ref, payload);
-    } else {
-      if (existingFree && existingFree.status !== 'approved') {
-        await deleteDoc(ref);
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      if (existingData.status === 'suspended') {
+        throw new Error(
+          'Your permanent Free Featured Dish slot is currently suspended by Admin. Please contact Admin to restore it.'
+        );
       }
-      await setDoc(ref, {
-        ...payload,
-        createdAt: serverTimestamp(),
-        createdAtMs: nowMs,
-      });
+      const existingCreatedAt = existingData.createdAt;
+      const existingCreatedAtMs = Number(existingData.createdAtMs) || nowMs;
+      const canUpdateInPlace =
+        (existingData.status === 'approved' || existingData.status === 'removed') &&
+        existingData.slotType === 'free' &&
+        existingData.sellerUid === store.ownerUid &&
+        existingData.storeId === store.storeId &&
+        Boolean(existingCreatedAt);
+
+      if (canUpdateInPlace) {
+        await updateDoc(ref, {
+          ...payload,
+          createdAtMs: existingCreatedAtMs,
+        });
+        return {
+          ...payload,
+          createdAt: (existingCreatedAt as FeaturedDishListing['createdAt']) ?? null,
+          updatedAt: null,
+          createdAtMs: existingCreatedAtMs,
+        };
+      }
+
+      await deleteDoc(ref);
     }
+
+    await setDoc(ref, {
+      ...payload,
+      createdAt: serverTimestamp(),
+      createdAtMs: nowMs,
+    });
     return {
       ...payload,
-      createdAt: existingFree?.createdAt ?? null,
+      createdAt: null,
       updatedAt: null,
-      createdAtMs: existingFree?.createdAtMs ?? nowMs,
+      createdAtMs: nowMs,
     };
   } catch (err) {
+    if (err instanceof Error && err.message.includes('suspended by Admin')) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, `featuredDishes/${featuredId}`);
   }
-}
-
-function shouldFallbackFromCallableError(err: unknown): boolean {
-  const code =
-    typeof err === 'object' && err !== null && 'code' in err
-      ? String((err as { code?: unknown }).code || '').toLowerCase()
-      : '';
-
-  // Only stop fallback on explicit business/auth rejections returned by a live Cloud Function
-  if (
-    code.includes('failed-precondition') ||
-    code.includes('already-exists') ||
-    code.includes('invalid-argument') ||
-    code.includes('permission-denied') ||
-    code.includes('unauthenticated')
-  ) {
-    return false;
-  }
-
-  // Fall back to the atomic Firestore transaction on undeployed functions, CORS, 404, network, or unknown errors
-  return true;
 }
 
 export interface PaidFeaturedPurchaseResult {
@@ -621,37 +631,16 @@ export async function sellerPurchasePaidFeaturedDish(params: {
   if (store.approvalStatus !== 'APPROVED' || !store.isActive) {
     throw new Error('Only approved and active partner stores can purchase Featured Menu plans.');
   }
-  if (product.ownerUid !== store.ownerUid || product.storeId !== store.storeId) {
+  if (
+    product.storeId !== store.storeId ||
+    (product.ownerUid && product.ownerUid !== store.ownerUid)
+  ) {
     throw new Error('You can only feature dishes that belong to your own store menu.');
   }
 
   inFlightFeaturedPurchases.add(lockKey);
   try {
-    // 1. Try server-side Cloud Function first
-    try {
-      const fns = getFunctions(app);
-      const callable = httpsCallable<
-        { storeId: string; productId: string; planKey: FeaturedPlanKey; idempotencyKey: string },
-        PaidFeaturedPurchaseResult
-      >(fns, 'purchaseFeaturedDishSlot', { timeout: 4500 });
-      const response = await callable({
-        storeId: store.storeId,
-        productId: product.id,
-        planKey,
-        idempotencyKey,
-      });
-      if (response.data && response.data.paymentId) {
-        return response.data;
-      }
-    } catch (fnErr) {
-      if (!shouldFallbackFromCallableError(fnErr)) {
-        const cleanMsg =
-          fnErr instanceof Error ? fnErr.message.replace(/^FirebaseError:\s*/i, '') : String(fnErr);
-        throw new Error(cleanMsg || 'Could not complete Featured Menu payment.');
-      }
-    }
-
-    // 2. Hardened Atomic Firestore Transaction (enforced end-to-end by firestore.rules)
+    // Hardened Atomic Firestore Transaction (enforced end-to-end by firestore.rules)
     const sellerUid = store.ownerUid;
     const featuredId = sanitizeId(`paid_${sellerUid}_${product.id}`);
     const freeFeaturedId = sanitizeId(`free_${sellerUid}`);
@@ -727,17 +716,41 @@ export async function sellerPurchasePaidFeaturedDish(params: {
         throw new Error('This dish no longer exists in your Food Menu.');
       }
       const liveProd = productSnap.data() as Record<string, unknown>;
-      if (liveProd.ownerUid !== sellerUid || liveProd.storeId !== store.storeId) {
+      if (
+        liveProd.storeId !== store.storeId ||
+        (liveProd.ownerUid && liveProd.ownerUid !== sellerUid)
+      ) {
         throw new Error('You do not own this dish.');
       }
 
-      if (freeSnap.exists() && freeSnap.data()?.productId === product.id) {
+      if (
+        freeSnap.exists() &&
+        freeSnap.data()?.status === 'approved' &&
+        freeSnap.data()?.productId === product.id
+      ) {
         throw new Error('This dish is already featured in your permanent FREE slot.');
       }
+
+      let reuseExistingPaidDoc = false;
       if (paidSnap.exists()) {
-        throw new Error(
-          'This dish already has a paid featured listing. Use the Renew button to extend or reactivate it.'
-        );
+        const existingPaid = paidSnap.data() as Record<string, unknown>;
+        if (existingPaid.status === 'suspended') {
+          throw new Error(
+            'This dish\'s paid featured slot is currently suspended by Admin. Please contact Admin.'
+          );
+        }
+        const existingExpMs =
+          getFeaturedTimestampMs(existingPaid.expiresAt) || Number(existingPaid.expiresAtMs) || 0;
+        const isExistingStillActive =
+          existingPaid.status === 'approved' &&
+          existingPaid.subscriptionStatus !== 'expired' &&
+          (existingExpMs === 0 || existingExpMs > nowMs);
+        if (isExistingStillActive) {
+          throw new Error(
+            'This dish already has an active paid featured listing. Use the Renew button to extend it.'
+          );
+        }
+        reuseExistingPaidDoc = true;
       }
 
       if (activePaidCountExcludingThis + 1 > settings.maxPaidFeaturedPerSeller) {
@@ -876,13 +889,9 @@ export async function sellerPurchasePaidFeaturedDish(params: {
         updatedAt: serverTimestamp(),
       });
 
-      // 5. Paid Featured Dish Listing
-      tx.set(paidRef, {
-        featuredId,
-        sellerUid,
-        storeId: store.storeId,
+      // 5. Paid Featured Dish Listing (create new or cleanly reactivate removed/expired doc)
+      const paidDocFields = {
         storeName: liveStoreName,
-        productId: product.id,
         dishName: liveDishName,
         category: clampString(liveProd.category || product.category, 80) || 'Menu',
         description: clampString(liveProd.description ?? product.description, 500),
@@ -890,7 +899,6 @@ export async function sellerPurchasePaidFeaturedDish(params: {
         servingSize: clampString(liveProd.servingSize ?? product.servingSize, 80),
         imageUrl: clampString(liveProd.imageUrl ?? product.imageUrl, 2000),
         isAvailable: liveProd.isAvailable !== false,
-        slotType: 'paid',
         status: 'approved',
         feePaid: fee,
         paymentId,
@@ -907,10 +915,23 @@ export async function sellerPurchasePaidFeaturedDish(params: {
         renewalCount: 0,
         moderationReason: '',
         moderatedByAdminUid: '',
-        createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-        createdAtMs: nowMs,
-      });
+      };
+
+      if (reuseExistingPaidDoc) {
+        tx.update(paidRef, paidDocFields);
+      } else {
+        tx.set(paidRef, {
+          featuredId,
+          sellerUid,
+          storeId: store.storeId,
+          productId: product.id,
+          slotType: 'paid',
+          ...paidDocFields,
+          createdAt: serverTimestamp(),
+          createdAtMs: nowMs,
+        });
+      }
 
       return {
         featuredId,
@@ -937,7 +958,7 @@ export async function sellerPurchasePaidFeaturedDish(params: {
         featuredId: txResult.featuredId,
         type: 'featured_activated',
         title: `Featured Dish Active (${DEFAULT_FEATURED_PLANS[txResult.planKey].label})`,
-        message: `"${txResult.dishName}" is now featured on the Buhkari House Customer Menu until ${formatFeaturedDateTime(txResult.expiresAtMs)}.`,
+        message: `"${txResult.dishName}" is now featured on the Bailen Food Hub Customer Menu until ${formatFeaturedDateTime(txResult.expiresAtMs)}.`,
       });
     }
 
@@ -980,31 +1001,7 @@ export async function sellerRenewFeaturedDish(params: {
 
   inFlightFeaturedPurchases.add(lockKey);
   try {
-    // 1. Try server-side Cloud Function first
-    try {
-      const fns = getFunctions(app);
-      const callable = httpsCallable<
-        { storeId: string; productId: string; planKey: FeaturedPlanKey; idempotencyKey: string },
-        PaidFeaturedPurchaseResult
-      >(fns, 'renewFeaturedDishSlot', { timeout: 4500 });
-      const response = await callable({
-        storeId: store.storeId,
-        productId: listing.productId,
-        planKey,
-        idempotencyKey,
-      });
-      if (response.data && response.data.paymentId) {
-        return response.data;
-      }
-    } catch (fnErr) {
-      if (!shouldFallbackFromCallableError(fnErr)) {
-        const cleanMsg =
-          fnErr instanceof Error ? fnErr.message.replace(/^FirebaseError:\s*/i, '') : String(fnErr);
-        throw new Error(cleanMsg || 'Could not complete Featured Menu renewal.');
-      }
-    }
-
-    // 2. Hardened Atomic Firestore Transaction fallback
+    // Hardened Atomic Firestore Transaction (enforced end-to-end by firestore.rules)
     const sellerUid = store.ownerUid;
     const featuredId = sanitizeId(`paid_${sellerUid}_${listing.productId}`);
     const paymentId = sanitizeId(`fmpay_${idempotencyKey}`);
@@ -1068,7 +1065,10 @@ export async function sellerRenewFeaturedDish(params: {
         throw new Error('This dish no longer exists in your Food Menu.');
       }
       const liveProd = productSnap.data() as Record<string, unknown>;
-      if (liveProd.ownerUid !== sellerUid || liveProd.storeId !== store.storeId) {
+      if (
+        liveProd.storeId !== store.storeId ||
+        (liveProd.ownerUid && liveProd.ownerUid !== sellerUid)
+      ) {
         throw new Error('You do not own this dish.');
       }
 

@@ -320,7 +320,7 @@ export function StoreRegistrationModal({
                   Sign in to Register Your Bailen Food Store
                 </h3>
                 <p className="text-sm text-zinc-400">
-                  Use your verified customer account so BUHKARI HOUSE Admin can review your store
+                  Use your verified customer account so Bailen Food Hub Admin can review your store
                   application and unlock your private Seller Dashboard once approved.
                 </p>
               </div>
@@ -347,7 +347,7 @@ export function StoreRegistrationModal({
                     </p>
                     <p className="text-xs text-emerald-300/90 leading-relaxed">
                       Your store registration is now saved with status <strong>PENDING</strong>. Our
-                      BUHKARI HOUSE Admin team will review your details and notify you as soon as
+                      Bailen Food Hub Admin team will review your details and notify you as soon as
                       your Seller Dashboard is approved.
                     </p>
                   </div>
@@ -376,7 +376,7 @@ export function StoreRegistrationModal({
                   </p>
                   <p className="text-xs text-zinc-400 max-w-md mx-auto">
                     Own a food business in General Emilio Aguinaldo (Bailen), Cavite? Join the
-                    BUHKARI HOUSE Multi-Vendor Marketplace and reach local customers across all 14
+                    Bailen Food Hub Multi-Vendor Marketplace and reach local customers across all 14
                     barangays.
                   </p>
                   <button
@@ -627,7 +627,7 @@ export function StoreRegistrationModal({
                         </h4>
                         <p className="text-xs sm:text-sm text-red-100/85">
                           Your store is hidden from the marketplace and Seller Dashboard access is
-                          paused. Please contact BUHKARI HOUSE Admin for reactivation assistance.
+                          paused. Please contact Bailen Food Hub Admin for reactivation assistance.
                         </p>
                       </div>
                     </div>
@@ -636,7 +636,7 @@ export function StoreRegistrationModal({
                       <Lock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
                       <div className="space-y-1">
                         <h4 className="text-sm font-semibold text-white">
-                          Waiting for BUHKARI HOUSE Admin Approval
+                          Waiting for Bailen Food Hub Admin Approval
                         </h4>
                         <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed">
                           Your Seller Dashboard stays locked while your application is{' '}
@@ -686,7 +686,7 @@ export function StoreRegistrationModal({
                 <strong>
                   {BAILEN_MUNICIPALITY}, {BAILEN_PROVINCE}
                 </strong>
-                . All applications are verified by BUHKARI HOUSE Admin before going live.
+                . All applications are verified by Bailen Food Hub Admin before going live.
               </div>
 
               {error && (

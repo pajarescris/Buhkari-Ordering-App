@@ -1779,7 +1779,7 @@ export async function customerCancelPendingOrder(params: {
           409,
           existing.status === 'cancelled'
             ? 'This order has already been cancelled.'
-            : 'This order has already been confirmed by BUHKARI HOUSE and can no longer be cancelled.'
+            : 'This order has already been confirmed by Bailen Food Hub and can no longer be cancelled.'
         );
       }
 
@@ -1802,7 +1802,7 @@ export async function customerCancelPendingOrder(params: {
       if (!row) {
         throw new ApiBusinessError(
           409,
-          'This order has already been confirmed by BUHKARI HOUSE and can no longer be cancelled.'
+          'This order has already been confirmed by Bailen Food Hub and can no longer be cancelled.'
         );
       }
 
@@ -2340,7 +2340,7 @@ export async function dispatchPushNotification(params: {
 
 function isSafeSlideMediaUrl(url: string): boolean {
   const trimmed = url.trim();
-  if (!trimmed || trimmed.length > 500) return false;
+  if (!trimmed || trimmed.length > 1000) return false;
   if (/^fsmedia:\/\/[a-zA-Z0-9_-]{1,128}$/.test(trimmed)) {
     return true;
   }
@@ -2399,7 +2399,7 @@ export async function upsertAdSlide(input: {
 }) {
   try {
     const mediaType = input.mediaType === 'video' ? 'video' : 'image';
-    const mediaUrl = clampStr(input.mediaUrl, 500);
+    const mediaUrl = clampStr(input.mediaUrl, 1000);
     if (!isSafeSlideMediaUrl(mediaUrl)) {
       throw new ApiBusinessError(
         400,

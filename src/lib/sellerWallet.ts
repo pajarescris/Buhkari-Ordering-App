@@ -11,6 +11,7 @@ import {
   where,
   type Unsubscribe,
 } from 'firebase/firestore';
+import { apiRequest, isNativeBundledApp } from './api';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
   FLAGSHIP_STORE_ID,
@@ -39,10 +40,30 @@ export const DEFAULT_WALLET_SETTINGS: WalletSettings = {
   commissionRatePercent: 10,
   minWithdrawalAmount: 100,
   maxWithdrawalAmount: 50000,
-  requireKycForWithdrawal: false,
+  requireKycForWithdrawal: true,
   updatedByAdminUid: 'system',
   updatedAt: null,
 };
+
+export function getKycWithdrawalMessage(status: KycVerificationStatus | undefined | null): string {
+  switch (status) {
+    case 'pending':
+      return 'Your KYC application is under review. Please wait for admin approval.';
+    case 'rejected':
+      return "Your KYC application was rejected. Please review the admin's remarks and resubmit your documents.";
+    case 'verified':
+      return 'Your account is verified. You can now withdraw your available earnings.';
+    case 'not_submitted':
+    default:
+      return 'Complete your KYC verification to withdraw your earnings.';
+  }
+}
+
+export function generateWithdrawalIdempotencyKey(sellerUid: string): string {
+  const uidPart = sanitizeStr(sellerUid, 12).replace(/[^a-zA-Z0-9]/g, '') || 'seller';
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${uidPart}_${Date.now().toString(36)}_${rand}`;
+}
 
 function sanitizeStr(value: unknown, maxLen: number): string {
   return String(value ?? '')
@@ -437,7 +458,7 @@ function normalizeWalletSettings(raw: Record<string, unknown> | undefined): Wall
     ),
     minWithdrawalAmount,
     maxWithdrawalAmount,
-    requireKycForWithdrawal: Boolean(raw.requireKycForWithdrawal),
+    requireKycForWithdrawal: true,
     updatedByAdminUid: sanitizeStr(raw.updatedByAdminUid, 128) || 'system',
     updatedAt: (raw.updatedAt as WalletSettings['updatedAt']) ?? null,
   };
@@ -1354,7 +1375,7 @@ export async function creditCodOrderToSellerWallets(params: {
             status: 'completed',
             authorizedSource: source,
             authorizedByUid: sanitizeStr(actorUid, 128),
-            description: `BUHKARI HOUSE ${alloc.commissionRatePercent}% commission on Order #${orderNumber}.`,
+            description: `Bailen Food Hub ${alloc.commissionRatePercent}% commission on Order #${orderNumber}.`,
             payoutReference: '',
             createdAt: serverTimestamp(),
             createdAtMs: nowMs,
@@ -1670,9 +1691,16 @@ export async function submitSellerWithdrawalRequest(params: {
   requestedAmount: number;
   withdrawalMethod: WithdrawalMethod;
   existingPendingRequests: WithdrawalRequest[];
+  idempotencyKey?: string;
 }): Promise<string> {
   const { sellerUid, store, wallet, payoutAccount, settings, withdrawalMethod } = params;
   const amount = roundPeso(params.requestedAmount);
+
+  // Mandatory KYC Verification Gate (cannot be bypassed)
+  const kycStatus: KycVerificationStatus = payoutAccount?.kycStatus || 'not_submitted';
+  if (kycStatus !== 'verified') {
+    throw new Error(getKycWithdrawalMessage(kycStatus));
+  }
 
   if (store.approvalStatus !== 'APPROVED' || !store.isActive) {
     throw new Error('Only approved and active stores can request withdrawals.');
@@ -1696,7 +1724,7 @@ export async function submitSellerWithdrawalRequest(params: {
     );
   }
 
-  // Prevent submitting multiple pending requests whose sum exceeds available balance
+  // Prevent submitting multiple pending requests whose sum exceeds available Earning Balance
   const unreservedPendingSum = roundPeso(
     params.existingPendingRequests
       .filter((r) => r.status === 'pending')
@@ -1708,16 +1736,13 @@ export async function submitSellerWithdrawalRequest(params: {
   if (amount > withdrawableAfterPending) {
     throw new Error(
       unreservedPendingSum > 0
-        ? `Insufficient available balance after existing pending requests (${formatPesoAmount(withdrawableAfterPending)} available).`
-        : `Requested amount exceeds your available wallet balance (${formatPesoAmount(wallet.availableBalance)}).`
+        ? `Insufficient Earning Balance after existing pending requests (${formatPesoAmount(withdrawableAfterPending)} available).`
+        : `Requested amount exceeds your available Earning Balance (${formatPesoAmount(wallet.availableBalance)}).`
     );
   }
 
   if (!payoutAccount) {
     throw new Error('Please register your GCash or Bank payout account first.');
-  }
-  if (settings.requireKycForWithdrawal && payoutAccount.kycStatus !== 'verified') {
-    throw new Error('Admin KYC verification is required before requesting a withdrawal.');
   }
 
   const accountNumber =
@@ -1731,52 +1756,110 @@ export async function submitSellerWithdrawalRequest(params: {
   const bankName =
     withdrawalMethod === 'gcash' ? 'GCash' : sanitizeStr(payoutAccount.bankName, 80);
 
-  if (accountNumber.length < 4 || accountHolderName.length < 2) {
+  if (
+    (withdrawalMethod === 'gcash' && (accountNumber.length < 7 || accountHolderName.length < 2)) ||
+    (withdrawalMethod === 'bank_transfer' &&
+      (bankName.length < 2 || accountNumber.length < 4 || accountHolderName.length < 2))
+  ) {
     throw new Error(
       `Please complete your ${withdrawalMethod === 'gcash' ? 'GCash' : 'Bank'} payout account details first.`
     );
   }
 
-  const requestId = generateWalletRecordId('wdr');
-  const nowMs = Date.now();
+  const cleanKey = sanitizeStr(params.idempotencyKey || '', 80).replace(/[^a-zA-Z0-9_-]/g, '');
+  const idempotencyKey = cleanKey || generateWithdrawalIdempotencyKey(sellerUid);
+  let requestId = makeSafeWalletId('wdr', idempotencyKey);
 
-  try {
-    await setDoc(doc(db, 'withdrawalRequests', requestId), {
-      requestId,
-      sellerUid,
-      sellerName: sanitizeStr(store.ownerName || wallet.sellerName, 100) || 'Partner Seller',
-      sellerEmail: sanitizeStr(store.ownerEmail || wallet.sellerEmail, 160),
-      storeId: store.storeId,
-      storeName: sanitizeStr(store.name, 100),
-      requestedAmount: amount,
-      withdrawalMethod,
-      accountNumber,
-      accountHolderName,
-      bankName,
-      kycStatusSnapshot: payoutAccount.kycStatus,
-      status: 'pending',
-      payoutReference: '',
-      rejectionReason: '',
-      adminNote: '',
-      processedByAdminUid: '',
-      paidByAdminUid: '',
-      requestedAtMs: nowMs,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+  if (!isNativeBundledApp()) {
+    // Primary path: Trusted server-side validation endpoint (verifies Firebase Auth token,
+    // live Firestore KYC status, Earning Balance, limits, and duplicate-request prevention)
+    const response = await apiRequest<{ ok: true; requestId: string }>('/api/seller/withdrawals', {
+      method: 'POST',
+      requireAuth: true,
+      body: {
+        requestedAmount: amount,
+        withdrawalMethod,
+        idempotencyKey,
+      },
     });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `withdrawalRequests/${requestId}`);
+    requestId = response.requestId || requestId;
+  } else {
+    // Native standalone APK path: atomic Firestore transaction protected by hardened firestore.rules
+    const nowMs = Date.now();
+    const reqRef = doc(db, 'withdrawalRequests', requestId);
+    const walletRef = doc(db, 'sellerWallets', sellerUid);
+    const payoutRef = doc(db, 'sellerPayoutAccounts', sellerUid);
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const [existingReqSnap, liveWalletSnap, livePayoutSnap] = await Promise.all([
+          tx.get(reqRef),
+          tx.get(walletRef),
+          tx.get(payoutRef),
+        ]);
+
+        if (existingReqSnap.exists()) {
+          throw new Error(
+            'This withdrawal request was already submitted. Please check your withdrawal history.'
+          );
+        }
+        if (!livePayoutSnap.exists()) {
+          throw new Error(getKycWithdrawalMessage('not_submitted'));
+        }
+        const liveKyc = (livePayoutSnap.data().kycStatus || 'not_submitted') as KycVerificationStatus;
+        if (liveKyc !== 'verified') {
+          throw new Error(getKycWithdrawalMessage(liveKyc));
+        }
+        if (!liveWalletSnap.exists() || liveWalletSnap.data().walletStatus !== 'active') {
+          throw new Error('Your seller wallet must be active to submit a withdrawal.');
+        }
+        const liveAvail = roundPeso(Number(liveWalletSnap.data().availableBalance || 0));
+        if (amount > roundPeso(Math.max(0, liveAvail - unreservedPendingSum))) {
+          throw new Error('Requested amount exceeds your available Earning Balance.');
+        }
+
+        tx.set(reqRef, {
+          requestId,
+          sellerUid,
+          sellerName: sanitizeStr(store.ownerName || wallet.sellerName, 100) || 'Partner Seller',
+          sellerEmail: sanitizeStr(store.ownerEmail || wallet.sellerEmail, 160),
+          storeId: store.storeId,
+          storeName: sanitizeStr(store.name, 100),
+          requestedAmount: amount,
+          withdrawalMethod,
+          accountNumber,
+          accountHolderName,
+          bankName,
+          kycStatusSnapshot: 'verified',
+          status: 'pending',
+          payoutReference: '',
+          rejectionReason: '',
+          adminNote: '',
+          processedByAdminUid: '',
+          paidByAdminUid: '',
+          requestedAtMs: nowMs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `withdrawalRequests/${requestId}`);
+    }
   }
 
-  await emitWalletSellerNotification({
-    notificationId: `sub_${requestId}`,
-    sellerUid,
-    storeId: store.storeId,
-    storeName: store.name,
-    type: 'withdrawal_submitted',
-    title: `Withdrawal Submitted: ${formatPesoAmount(amount)}`,
-    message: `Request ${requestId} for ${formatPesoAmount(amount)} to ${bankName} (${accountNumber}) has been submitted for Admin approval.`,
-  });
+  try {
+    await emitWalletSellerNotification({
+      notificationId: `sub_${requestId}`,
+      sellerUid,
+      storeId: store.storeId,
+      storeName: store.name,
+      type: 'withdrawal_submitted',
+      title: `Withdrawal Submitted: ${formatPesoAmount(amount)}`,
+      message: `Request ${requestId} for ${formatPesoAmount(amount)} to ${bankName} (${accountNumber}) has been submitted for Admin approval.`,
+    });
+  } catch (notifErr) {
+    console.warn('Non-fatal withdrawal notification note:', notifErr);
+  }
 
   return requestId;
 }
@@ -1792,19 +1875,29 @@ export async function adminApproveWithdrawalRequest(params: {
   const noteClean = sanitizeStr(params.adminNote || '', 300);
   const reqRef = doc(db, 'withdrawalRequests', req.requestId);
   const walletRef = doc(db, 'sellerWallets', req.sellerUid);
+  const payoutRef = doc(db, 'sellerPayoutAccounts', req.sellerUid);
   const txId = makeSafeWalletId('wres', req.requestId);
   const logId = makeSafeWalletId('log_wapp', req.requestId);
   const nowMs = Date.now();
 
   try {
     await runTransaction(db, async (tx) => {
-      const [reqSnap, walletSnap] = await Promise.all([tx.get(reqRef), tx.get(walletRef)]);
+      const [reqSnap, walletSnap, payoutSnap] = await Promise.all([
+        tx.get(reqRef),
+        tx.get(walletRef),
+        tx.get(payoutRef),
+      ]);
       if (!reqSnap.exists()) throw new Error('Withdrawal request not found.');
       if (!walletSnap.exists()) throw new Error('Seller wallet not found.');
 
       const reqData = reqSnap.data();
       if (reqData.status !== 'pending') {
         throw new Error('Only pending withdrawal requests can be approved.');
+      }
+      if (!payoutSnap.exists() || payoutSnap.data().kycStatus !== 'verified') {
+        throw new Error(
+          'Cannot approve withdrawal: seller KYC verification status is not verified.'
+        );
       }
       const walletData = walletSnap.data();
       if (walletData.walletStatus !== 'active') {
@@ -2211,7 +2304,7 @@ export async function adminManualWalletAdjustment(params: {
       storeName: params.wallet.storeName,
       type: 'wallet_earnings',
       title: `Wallet Credited: ${formatPesoAmount(absAmount)}`,
-      message: `BUHKARI HOUSE Admin applied a manual credit of ${formatPesoAmount(absAmount)}. Reason: ${reasonClean}`,
+      message: `Bailen Food Hub Admin applied a manual credit of ${formatPesoAmount(absAmount)}. Reason: ${reasonClean}`,
     });
   }
 }
@@ -2359,7 +2452,7 @@ export async function adminSaveWalletSettings(params: {
       commissionRatePercent: commission,
       minWithdrawalAmount: minW,
       maxWithdrawalAmount: maxW,
-      requireKycForWithdrawal: Boolean(params.requireKycForWithdrawal),
+      requireKycForWithdrawal: true,
       updatedByAdminUid: sanitizeStr(params.adminUid, 128),
       updatedAt: serverTimestamp(),
     });
@@ -2721,7 +2814,7 @@ export async function adminReverseOrderCommission(params: {
       storeName: cleanStoreName,
       type: 'wallet_earnings',
       title: `Commission Refunded: ${formatPesoAmount(refundedAmount)}`,
-      message: `BUHKARI HOUSE refunded ${formatPesoAmount(refundedAmount)} platform commission to your wallet for cancelled/refunded Order #${orderNumber}. Reason: ${cleanReason}`,
+      message: `Bailen Food Hub refunded ${formatPesoAmount(refundedAmount)} platform commission to your wallet for cancelled/refunded Order #${orderNumber}. Reason: ${cleanReason}`,
       relatedOrderId: orderId,
       orderNumber,
     });

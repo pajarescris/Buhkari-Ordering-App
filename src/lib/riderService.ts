@@ -96,7 +96,7 @@ export function normalizeRiderDoc(raw: Record<string, unknown>, docId: string): 
   return {
     id: String(raw.id || docId),
     riderId,
-    fullName: String(raw.fullName || 'BUHKARI Rider').trim(),
+    fullName: String(raw.fullName || 'Bailen Food Hub Rider').trim(),
     email,
     phone,
     mobileNumber: phone,

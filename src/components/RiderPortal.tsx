@@ -15,6 +15,7 @@ import {
   History,
   KeyRound,
   LayoutDashboard,
+  Loader2,
   Lock,
   LogOut,
   MapPin,
@@ -48,6 +49,7 @@ import {
 import { groupSelectedOptionsForDisplay } from '../lib/customization';
 import { formatUserFriendlyError } from '../lib/firebase';
 import { apiRequest, isNativeBundledApp } from '../lib/api';
+import { handleCardKeyDown } from '../lib/clickFeedback';
 import {
   mergeOrdersWithFirestorePriority,
   riderUpdateOrderInFirestore,
@@ -197,6 +199,9 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
   const [savingProfile, setSavingProfile] = useState(false);
   const [sendingReset, setSendingReset] = useState(false);
   const [enablingPush, setEnablingPush] = useState(false);
+  const [syncingOrders, setSyncingOrders] = useState(false);
+  const [markingAllNotifsRead, setMarkingAllNotifsRead] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
 
   const notify = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
     setFeedback({ text, tone });
@@ -238,15 +243,27 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
   }, [user, isRider, isInactiveRider, riderProfileLoading, route, onNavigate]);
 
   // Real-time Firestore subscriptions for this active rider ONLY
-  const refreshSqlFallback = useCallback(async () => {
-    if (!isRider || isNativeBundledApp()) return;
-    try {
-      const data = await apiRequest<Order[]>('/api/rider/orders', { requireAuth: true });
-      setSqlOrders(data);
-    } catch {
-      // Firestore is authoritative; SQL is optional fallback
-    }
-  }, [isRider]);
+  const refreshSqlFallback = useCallback(
+    async (manual = false) => {
+      if (!isRider || isNativeBundledApp()) return;
+      if (manual) setSyncingOrders(true);
+      try {
+        const data = await apiRequest<Order[]>('/api/rider/orders', { requireAuth: true });
+        setSqlOrders(data);
+        if (manual) {
+          setFeedback({ text: 'Assigned deliveries synced.', tone: 'success' });
+        }
+      } catch (err) {
+        if (manual) {
+          setFeedback({ text: formatUserFriendlyError(err), tone: 'error' });
+        }
+        // Firestore is authoritative; SQL is optional fallback
+      } finally {
+        if (manual) setSyncingOrders(false);
+      }
+    },
+    [isRider]
+  );
 
   useEffect(() => {
     if (!user || !isRider || !riderProfile?.id) {
@@ -644,7 +661,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       const reasonLabel =
         ISSUE_OPTIONS.find((opt) => opt.value === issueReason)?.label || issueReason;
 
-      // Alert BUHKARI HOUSE Administration via push notification
+      // Alert Bailen Food Hub Administration via push notification
       void apiRequest('/api/push/send', {
         method: 'POST',
         requireAuth: true,
@@ -659,7 +676,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       }).catch(() => {});
 
       notify(
-        `Delivery issue reported to BUHKARI HOUSE Admin for ${issueModalOrder.orderNumber}. Order was NOT marked delivered.`
+        `Delivery issue reported to Bailen Food Hub Admin for ${issueModalOrder.orderNumber}. Order was NOT marked delivered.`
       );
       setIssueModalOrder(null);
       setIssueNote('');
@@ -816,7 +833,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
             </div>
             <div className="min-w-0">
               <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-amber-400 leading-none">
-                BUHKARI HOUSE
+                Bailen Food Hub
               </p>
               <p className="text-sm font-bold text-white truncate">
                 Rider Portal · {riderProfile.riderId || 'RDR'}
@@ -906,10 +923,12 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
             </div>
             <button
               type="button"
-              onClick={() => void refreshSqlFallback()}
-              className="px-3 py-1.5 rounded-lg bg-red-900/60 hover:bg-red-800 text-white font-semibold"
+              disabled={syncingOrders}
+              onClick={() => void refreshSqlFallback(true)}
+              className="px-3 py-1.5 rounded-lg bg-red-900/60 hover:bg-red-800 disabled:opacity-60 text-white font-semibold inline-flex items-center gap-1.5"
             >
-              Retry
+              {syncingOrders && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>{syncingOrders ? 'Retrying...' : 'Retry'}</span>
             </button>
           </div>
         )}
@@ -974,7 +993,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                 <div className="mt-4 pt-3 border-t border-zinc-800 text-xs text-amber-200/90 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                   <span>
-                    You are currently OFFLINE. BUHKARI HOUSE dispatch will not assign new orders to
+                    You are currently OFFLINE. Bailen Food Hub dispatch will not assign new orders to
                     you, while your existing assigned orders remain accessible below.
                   </span>
                 </div>
@@ -1075,7 +1094,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                   <p className="text-sm font-bold text-zinc-200">No active deliveries right now</p>
                   <p className="text-xs text-zinc-400">
                     {isOnline
-                      ? 'Stay ONLINE — new orders assigned by BUHKARI HOUSE dispatch will appear here automatically.'
+                      ? 'Stay ONLINE — new orders assigned by Bailen Food Hub dispatch will appear here automatically.'
                       : 'Switch ONLINE above when you are ready to receive new delivery assignments.'}
                   </p>
                 </div>
@@ -1170,16 +1189,17 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                   <div>
                     <h1 className="text-lg font-extrabold text-white">Assigned Delivery Orders</h1>
                     <p className="text-xs text-zinc-400">
-                      Live updates from BUHKARI HOUSE Dispatch · Tap any order for full details
+                      Live updates from Bailen Food Hub Dispatch · Tap any order for full details
                     </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => void refreshSqlFallback()}
-                    className="min-h-[40px] px-3.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-200 flex items-center gap-1.5 self-start sm:self-auto"
+                    disabled={syncingOrders}
+                    onClick={() => void refreshSqlFallback(true)}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-60 text-xs font-semibold text-zinc-200 flex items-center gap-1.5 self-start sm:self-auto"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Sync</span>
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingOrders ? 'animate-spin' : ''}`} />
+                    <span>{syncingOrders ? 'Syncing...' : 'Sync'}</span>
                   </button>
                 </div>
 
@@ -1328,7 +1348,12 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                   return (
                     <article
                       key={order.id}
+                      role="button"
+                      tabIndex={0}
+                      data-feedback-card="true"
+                      aria-label={`View delivery record ${order.orderNumber}`}
                       onClick={() => openOrderDetail(order)}
+                      onKeyDown={(e) => handleCardKeyDown(e, () => openOrderDetail(order))}
                       className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 hover:border-amber-500/40 p-4 cursor-pointer transition-colors"
                     >
                       <div className="flex items-start justify-between gap-3">
@@ -1418,11 +1443,27 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
               {unreadNotifCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => void markAllRiderNotificationsRead(notifications)}
-                  className="min-h-[38px] px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-amber-300 flex items-center gap-1.5"
+                  disabled={markingAllNotifsRead}
+                  onClick={async () => {
+                    if (markingAllNotifsRead) return;
+                    setMarkingAllNotifsRead(true);
+                    try {
+                      await markAllRiderNotificationsRead(notifications);
+                      notify('All rider notifications marked as read.');
+                    } catch (err) {
+                      notify(formatUserFriendlyError(err), 'error');
+                    } finally {
+                      setMarkingAllNotifsRead(false);
+                    }
+                  }}
+                  className="min-h-[38px] px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 disabled:opacity-60 text-xs font-semibold text-amber-300 flex items-center gap-1.5"
                 >
-                  <CheckCheck className="w-3.5 h-3.5" />
-                  <span>Mark All Read</span>
+                  {markingAllNotifsRead ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCheck className="w-3.5 h-3.5" />
+                  )}
+                  <span>{markingAllNotifsRead ? 'Marking Read...' : 'Mark All Read'}</span>
                 </button>
               )}
             </div>
@@ -1449,7 +1490,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                 <Bell className="w-8 h-8 text-zinc-600 mx-auto" />
                 <p className="text-sm font-bold text-zinc-200">No notifications yet</p>
                 <p className="text-xs text-zinc-400">
-                  When BUHKARI HOUSE assigns an order or sends an instruction, it will appear here.
+                  When Bailen Food Hub assigns an order or sends an instruction, it will appear here.
                 </p>
               </div>
             ) : (
@@ -1593,9 +1634,6 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
               </button>
             </form>
 
-            {/* Install Standalone Rider App */}
-            <PWAInstallButton variant="card" appTarget="rider" />
-
             {/* Security & Sign Out */}
             <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-5 space-y-3">
               <h2 className="text-sm font-bold text-white">Account Security</h2>
@@ -1611,14 +1649,27 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                 </button>
                 <button
                   type="button"
+                  disabled={signingOut}
                   onClick={async () => {
-                    await signOut();
-                    onNavigate('/rider/login', { replace: true });
+                    if (signingOut) return;
+                    setSigningOut(true);
+                    try {
+                      await signOut();
+                      onNavigate('/rider/login', { replace: true });
+                    } catch (err) {
+                      notify(formatUserFriendlyError(err), 'error');
+                    } finally {
+                      setSigningOut(false);
+                    }
                   }}
-                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs font-bold flex items-center justify-center gap-2"
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-2"
                 >
-                  <LogOut className="w-4 h-4" />
-                  <span>Sign Out of Rider Portal</span>
+                  {signingOut ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <LogOut className="w-4 h-4" />
+                  )}
+                  <span>{signingOut ? 'Signing Out...' : 'Sign Out of Rider Portal'}</span>
                 </button>
               </div>
             </div>
@@ -1685,7 +1736,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
             </div>
 
             <p className="text-xs text-zinc-400">
-              Reporting an issue alerts BUHKARI HOUSE Administration immediately and keeps the order
+              Reporting an issue alerts Bailen Food Hub Administration immediately and keeps the order
               open (it will NOT be marked delivered).
             </p>
 
@@ -1797,7 +1848,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
               />
               {Number(codAmountInput) !== Number(codModalOrder.totalAmount) && (
                 <p className="text-[11px] text-amber-300 mt-1.5">
-                  Amount differs from expected order total — BUHKARI HOUSE Admin will review this
+                  Amount differs from expected order total — Bailen Food Hub Admin will review this
                   during COD reconciliation.
                 </p>
               )}

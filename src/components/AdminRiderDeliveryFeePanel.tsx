@@ -223,7 +223,7 @@ export function AdminRiderDeliveryFeePanel({
     const stamp = formatDateInputToday();
     triggerFileDownload(
       csv,
-      `buhkari-rider-delivery-fees-${datePreset}-${stamp}.csv`,
+      `bailen-food-hub-rider-delivery-fees-${datePreset}-${stamp}.csv`,
       'text/csv;charset=utf-8;'
     );
     onNotify('Rider delivery fee report exported to CSV.');
@@ -238,7 +238,7 @@ export function AdminRiderDeliveryFeePanel({
     const stamp = formatDateInputToday();
     triggerFileDownload(
       xml,
-      `buhkari-rider-delivery-fees-${datePreset}-${stamp}.xls`,
+      `bailen-food-hub-rider-delivery-fees-${datePreset}-${stamp}.xls`,
       'application/vnd.ms-excel;charset=utf-8;'
     );
     onNotify('Rider delivery fee report exported to Excel (.xls).');

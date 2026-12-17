@@ -104,12 +104,12 @@ export function buildOrderNotificationCopy(
       return {
         title: 'Order Received!',
         message:
-          'Your BUHKARI HOUSE order has been successfully placed. Please wait for confirmation.',
+          'Your Bailen Food Hub order has been successfully placed. Please wait for confirmation.',
       };
     case 'confirmed':
       return {
         title: 'Order Confirmed!',
-        message: 'Good news! BUHKARI HOUSE has confirmed your order.',
+        message: 'Good news! Bailen Food Hub has confirmed your order.',
       };
     case 'preparing':
       return {
@@ -125,12 +125,12 @@ export function buildOrderNotificationCopy(
       return {
         title: 'Your Order Is On Its Way!',
         message:
-          'Your BUHKARI HOUSE order is now out for delivery. Please get ready to receive it.',
+          'Your Bailen Food Hub order is now out for delivery. Please get ready to receive it.',
       };
     case 'delivered':
       return {
         title: 'Order Successfully Delivered!',
-        message: 'Your order has been delivered. Thank you for choosing BUHKARI HOUSE!',
+        message: 'Your order has been delivered. Thank you for choosing Bailen Food Hub!',
       };
     case 'cancelled':
       return {
@@ -141,13 +141,13 @@ export function buildOrderNotificationCopy(
     default:
       return {
         title: 'Order Update',
-        message: 'Your BUHKARI HOUSE order status has been updated.',
+        message: 'Your Bailen Food Hub order status has been updated.',
       };
   }
 }
 
 /**
- * Customer sends a private message to BUHKARI HOUSE Admin.
+ * Customer sends a private message to Bailen Food Hub Admin.
  * Atomically writes CUSTOMER_MESSAGES + CONVERSATIONS (required by existsAfter rule),
  * then triggers a real FCM alert to Admin devices.
  */
@@ -327,8 +327,8 @@ export async function sendAdminReplyOrAnnouncement(params: {
     if (params.customerAllowsMessageNotifications !== false) {
       const notifTitle =
         category === 'announcement'
-          ? 'Announcement from BUHKARI HOUSE'
-          : 'New Reply from BUHKARI HOUSE';
+          ? 'Announcement from Bailen Food Hub'
+          : 'New Reply from Bailen Food Hub';
       batch.set(notifRef, {
         notificationId: notifId,
         customerId: conversationId,
@@ -362,8 +362,8 @@ export async function sendAdminReplyOrAnnouncement(params: {
       targetUserIds: [conversationId],
       title:
         category === 'announcement'
-          ? 'Announcement from BUHKARI HOUSE'
-          : 'New Message from BUHKARI HOUSE',
+          ? 'Announcement from Bailen Food Hub'
+          : 'New Message from Bailen Food Hub',
       body: safePreview,
     },
   }).catch(() => {});

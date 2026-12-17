@@ -1,5 +1,5 @@
 /* eslint-disable no-undef */
-// BUHKARI HOUSE Firebase Cloud Messaging Background Service Worker
+// Bailen Food Hub Firebase Cloud Messaging Background Service Worker
 // Handles background push notifications when the customer app or browser tab is backgrounded.
 
 self.addEventListener('install', () => {
@@ -17,14 +17,14 @@ self.addEventListener('push', (event) => {
   try {
     payload = event.data.json();
   } catch {
-    payload = { notification: { title: 'BUHKARI HOUSE', body: event.data.text() } };
+    payload = { notification: { title: 'Bailen Food Hub', body: event.data.text() } };
   }
 
   const notification = payload.notification || {};
   const data = payload.data || {};
-  const title = notification.title || data.title || 'BUHKARI HOUSE';
-  const body = notification.body || data.body || 'You have a new update from BUHKARI HOUSE.';
-  const tag = data.dedupeKey || notification.tag || `buhkari_${Date.now()}`;
+  const title = notification.title || data.title || 'Bailen Food Hub';
+  const body = notification.body || data.body || 'You have a new update from Bailen Food Hub.';
+  const tag = data.dedupeKey || notification.tag || `bfh_${Date.now()}`;
 
   event.waitUntil(
     self.registration.showNotification(title, {

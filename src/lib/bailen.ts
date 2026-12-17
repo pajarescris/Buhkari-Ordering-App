@@ -2,7 +2,7 @@ export const BAILEN_PROVINCE = 'Cavite' as const;
 export const BAILEN_MUNICIPALITY = 'General Emilio Aguinaldo (Bailen)' as const;
 
 export const OUTSIDE_SERVICE_AREA_MESSAGE =
-  'Sorry! BUHKARI HOUSE currently delivers only within General Emilio Aguinaldo (Bailen), Cavite. Please select one of our available barangays.';
+  'Sorry! Bailen Food Hub currently delivers only within General Emilio Aguinaldo (Bailen), Cavite. Please select one of our available barangays.';
 
 export const BAILEN_BARANGAYS = [
   'A. Dalusag',

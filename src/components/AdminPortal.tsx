@@ -258,6 +258,7 @@ export function AdminPortal({
     null
   );
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
   const [detailOrderId, setDetailOrderId] = useState<string | null>(null);
   const [mapLocationOrder, setMapLocationOrder] = useState<Order | null>(null);
 
@@ -1149,7 +1150,7 @@ export function AdminPortal({
           rider: previousRider,
           type: 'reassignment',
           title: `Order Reassigned: ${order.orderNumber}`,
-          message: `Order ${order.orderNumber} has been reassigned to ${rider.fullName} by BUHKARI HOUSE dispatch.`,
+          message: `Order ${order.orderNumber} has been reassigned to ${rider.fullName} by Bailen Food Hub dispatch.`,
           relatedOrderId: order.id,
           orderNumber: order.orderNumber,
         });
@@ -1166,7 +1167,7 @@ export function AdminPortal({
           relatedOrderId: order.id,
           orderNumber: order.orderNumber,
           senderUid: user?.uid || '',
-          senderName: 'BUHKARI HOUSE Dispatch',
+          senderName: 'Bailen Food Hub Dispatch',
           senderRole: 'admin',
           actionTarget: 'orders',
         }).catch(() => {});
@@ -1726,7 +1727,7 @@ export function AdminPortal({
         }
       }
       await onRefreshCatalog();
-      notify(`Published ${SIGNATURE_MENU_SEEDS.length} signature BUHKARI HOUSE dishes live to customers.`);
+      notify(`Published ${SIGNATURE_MENU_SEEDS.length} signature Bailen Food Hub dishes live to customers.`);
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
@@ -2059,7 +2060,7 @@ export function AdminPortal({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `buhkari-house-cod-report-${reportPeriod}.csv`;
+    link.download = `bailen-food-hub-cod-report-${reportPeriod}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -2074,11 +2075,11 @@ export function AdminPortal({
           <div className="flex items-center gap-3 whitespace-nowrap shrink-0">
             <img
               src={BRAND_LOGO_URL}
-              alt="BUHKARI HOUSE crest"
+              alt="Bailen Food Hub logo"
               className="w-9 h-9 rounded-full object-cover border border-amber-500/40"
             />
             <span className="font-display text-lg font-bold tracking-tight whitespace-nowrap shrink-0">
-              BUHKARI HOUSE Admin
+              Bailen Food Hub Admin
             </span>
           </div>
 
@@ -2169,11 +2170,24 @@ export function AdminPortal({
             {adminOnlyApp ? (
               <button
                 type="button"
-                onClick={() => void signOut()}
-                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-zinc-800 text-zinc-100 text-xs font-semibold hover:bg-zinc-700 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                disabled={signingOut}
+                onClick={async () => {
+                  if (signingOut) return;
+                  setSigningOut(true);
+                  try {
+                    await signOut();
+                  } finally {
+                    setSigningOut(false);
+                  }
+                }}
+                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-zinc-800 text-zinc-100 text-xs font-semibold hover:bg-zinc-700 disabled:opacity-60 flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Sign Out</span>
+                {signingOut ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <LogOut className="w-3.5 h-3.5" />
+                )}
+                <span>{signingOut ? 'Signing Out...' : 'Sign Out'}</span>
               </button>
             ) : (
               <>
@@ -2346,7 +2360,7 @@ export function AdminPortal({
                       <p className="text-zinc-500 mt-0.5">
                         {menuItems.length > 0
                           ? `${menuItems.length} dishes live`
-                          : 'Publish BUHKARI HOUSE dishes'}
+                          : 'Publish Bailen Food Hub dishes'}
                       </p>
                     </div>
                     <UtensilsCrossed className="w-4 h-4 text-zinc-400" />
@@ -2621,7 +2635,7 @@ export function AdminPortal({
                                   updateOrderStatus(
                                     order,
                                     'confirmed',
-                                    'Order confirmed by BUHKARI HOUSE kitchen'
+                                    'Order confirmed by Bailen Food Hub kitchen'
                                   )
                                 }
                                 className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D] disabled:opacity-50"
@@ -2692,7 +2706,7 @@ export function AdminPortal({
                                   updateOrderStatus(
                                     order,
                                     'delivered',
-                                    'Order marked as delivered by BUHKARI HOUSE admin'
+                                    'Order marked as delivered by Bailen Food Hub admin'
                                   )
                                 }
                                 className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 disabled:opacity-50 flex items-center gap-1.5"
@@ -2919,7 +2933,7 @@ export function AdminPortal({
                   Configure Barangay Delivery Fee
                 </h1>
                 <p className="text-xs text-zinc-500 mt-1">
-                  BUHKARI HOUSE delivers exclusively within General Emilio Aguinaldo (Bailen),
+                  Bailen Food Hub delivers exclusively within General Emilio Aguinaldo (Bailen),
                   Cavite. Set each barangay&apos;s real delivery fee and availability below —
                   changes sync immediately with Customer Checkout.
                 </p>
@@ -3196,7 +3210,7 @@ export function AdminPortal({
                   Official Menu &amp; Featured Dishes
                 </h1>
                 <p className="text-sm text-zinc-500 mt-0.5">
-                  Manage official BUHKARI HOUSE dishes, control publishing &amp; availability, and curate admin Featured Dishes independently of seller slots.
+                  Manage official Bailen Food Hub dishes, control publishing &amp; availability, and curate admin Featured Dishes independently of seller slots.
                 </p>
               </div>
               {editingMenu && (
@@ -3259,7 +3273,7 @@ export function AdminPortal({
                       {editingMenu ? 'Edit Official Dish' : 'Add Official Dish'}
                     </h2>
                     <p className="text-xs text-zinc-500 mt-1">
-                      Official dishes belong exclusively to BUHKARI HOUSE and sync in real time to customers.
+                      Official dishes belong exclusively to Bailen Food Hub and sync in real time to customers.
                     </p>
                   </div>
                   {editingMenu && (
@@ -3272,7 +3286,7 @@ export function AdminPortal({
                 {menuItems.length === 0 && (
                   <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-2.5">
                     <p className="text-xs font-semibold text-amber-950">
-                      Quick Start: Publish BUHKARI HOUSE Signature Menu
+                      Quick Start: Publish Bailen Food Hub Signature Menu
                     </p>
                     <p className="text-xs text-amber-800">
                       Loads 8 authentic Bukhari, Biryani, Kabsa, Mandi, and Sides dishes with photography into the official menu. You can edit prices, visibility, or featured placement anytime.

@@ -26,11 +26,11 @@ import type {
 
 export const DEFAULT_GCASH_PAYMENT_SETTINGS: GcashPaymentSettings = {
   settingId: 'default',
-  gcashAccountName: 'Buhkari House Official',
+  gcashAccountName: 'Bailen Food Hub Official',
   gcashNumber: '0917 000 0000',
   gcashQrImageUrl: '',
   paymentInstructions:
-    'Send the exact cash-in amount via GCash to the official Buhkari House account above, take a screenshot of your receipt, and submit it below with your GCash Reference Number for Admin verification.',
+    'Send the exact cash-in amount via GCash to the official Bailen Food Hub account above, take a screenshot of your receipt, and submit it below with your GCash Reference Number for Admin verification.',
   minCashInAmount: 50,
   maxCashInAmount: 50000,
   enabled: true,
@@ -95,10 +95,43 @@ function shouldFallbackFromCallableError(err: unknown): boolean {
     code.includes('unimplemented') ||
     code.includes('unavailable') ||
     code.includes('internal') ||
+    code.includes('unknown') ||
+    code.includes('deadline-exceeded') ||
+    code.includes('aborted') ||
+    code.includes('cancelled') ||
+    code.includes('resource-exhausted') ||
     msg.includes('failed to fetch') ||
+    msg.includes('load failed') ||
+    msg.includes('networkerror') ||
+    msg.includes('timeout') ||
     msg.includes('cors') ||
     msg.includes('network')
   );
+}
+
+async function callCallableWithTimeout<TData, TResult>(
+  fnName: string,
+  payload: TData,
+  timeoutMs = 9000
+): Promise<TResult> {
+  const fns = getFunctions(app);
+  const callable = httpsCallable<TData, TResult>(fns, fnName);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const res = await Promise.race([
+      callable(payload),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const timeoutErr = new Error('Cloud Function request timeout');
+          (timeoutErr as { code?: string }).code = 'deadline-exceeded';
+          reject(timeoutErr);
+        }, timeoutMs);
+      }),
+    ]);
+    return res.data;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 function normalizeGcashSettings(raw?: Record<string, unknown> | null): GcashPaymentSettings {
@@ -210,26 +243,38 @@ function normalizeSecurityLog(id: string, raw: Record<string, unknown>): WalletS
 // SAFE IMAGE UPLOAD VALIDATION (GCASH RECEIPT PROOF & ADMIN QR CODE)
 // ============================================================================
 
-const ALLOWED_PROOF_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
-const MAX_PROOF_BYTES = 5 * 1024 * 1024; // 5MB
+const MAX_PROOF_BYTES = 10 * 1024 * 1024; // 10MB (auto-compressed before saving)
 
-export async function uploadCashInProofImage(file: File): Promise<string> {
-  if (!ALLOWED_PROOF_MIME.has((file.type || '').toLowerCase())) {
-    throw new Error('Only JPG, PNG, or WEBP receipt screenshots are allowed.');
+function validateCashInImageFile(file: File, label: string): void {
+  const mime = (file.type || '').toLowerCase();
+  const extMatch = (file.name || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+  const ext = extMatch ? extMatch[1] : '';
+  const isImageExt = ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'heic', 'heif'].includes(ext);
+  const isBlockedNonImage =
+    mime === 'image/svg+xml' ||
+    mime === 'application/pdf' ||
+    mime.startsWith('video/') ||
+    mime.startsWith('audio/') ||
+    mime.startsWith('text/');
+
+  if (
+    isBlockedNonImage ||
+    (mime && !mime.startsWith('image/') && mime !== 'application/octet-stream' && !isImageExt)
+  ) {
+    throw new Error(`Only JPG, PNG, or WEBP ${label} are allowed.`);
   }
   if (file.size <= 0 || file.size > MAX_PROOF_BYTES) {
-    throw new Error('Payment proof screenshot must be smaller than 5 MB.');
+    throw new Error(`${label.charAt(0).toUpperCase() + label.slice(1)} must be 10 MB or smaller.`);
   }
+}
+
+export async function uploadCashInProofImage(file: File): Promise<string> {
+  validateCashInImageFile(file, 'receipt screenshots');
   return uploadMarketplaceImage(file, 'cashin');
 }
 
 export async function uploadAdminGcashQrImage(file: File): Promise<string> {
-  if (!ALLOWED_PROOF_MIME.has((file.type || '').toLowerCase())) {
-    throw new Error('Only JPG, PNG, or WEBP QR code images are allowed.');
-  }
-  if (file.size <= 0 || file.size > MAX_PROOF_BYTES) {
-    throw new Error('QR code image must be smaller than 5 MB.');
-  }
+  validateCashInImageFile(file, 'QR code images');
   return uploadMarketplaceImage(file, 'gcash_qr');
 }
 
@@ -455,14 +500,12 @@ export async function submitManualCashInRequest(
     throw new Error('Please upload a clear screenshot of your GCash payment receipt.');
   }
 
-  // 1. Try server-side Cloud Function first
+  // 1. Try server-side Cloud Function first (with timeout fallback)
   try {
-    const fns = getFunctions(app);
-    const callable = httpsCallable<Record<string, unknown>, { requestId: string; referenceNumber: string }>(
-      fns,
-      'submitSellerCashInRequest'
-    );
-    const res = await callable({
+    const resData = await callCallableWithTimeout<
+      Record<string, unknown>,
+      { requestId: string; referenceNumber: string }
+    >('submitSellerCashInRequest', {
       storeId: input.store.storeId,
       requestedAmount: amount,
       referenceNumber: refNum,
@@ -470,8 +513,8 @@ export async function submitManualCashInRequest(
       paymentDate: payDate,
       proofImageUrl: proofUrl,
     });
-    if (res.data?.requestId) {
-      return { requestId: res.data.requestId, referenceNumber: res.data.referenceNumber || refNum };
+    if (resData?.requestId) {
+      return { requestId: resData.requestId, referenceNumber: resData.referenceNumber || refNum };
     }
   } catch (fnErr) {
     if (!shouldFallbackFromCallableError(fnErr)) {
@@ -577,21 +620,20 @@ export async function transferSellerEarningToTopUp(params: {
   }
 
   const idempotencyKey = sanitizeId(
-    params.idempotencyKey || generateWalletTransferIdempotencyKey(uid)
-  );
+    params.idempotencyKey || generateWalletTransferIdempotencyKey(uid),
+    'xfer'
+  ).slice(0, 80);
 
   inFlightTransfers.add(lockKey);
   try {
-    // 1. Try server-side Cloud Function first
+    // 1. Try server-side Cloud Function first (with timeout fallback)
     try {
-      const fns = getFunctions(app);
-      const callable = httpsCallable<
+      const resData = await callCallableWithTimeout<
         { amount: number; idempotencyKey: string },
         EarningToTopUpTransferResult
-      >(fns, 'transferEarningToTopUp');
-      const res = await callable({ amount, idempotencyKey });
-      if (res.data?.transferId) {
-        return res.data;
+      >('transferEarningToTopUp', { amount, idempotencyKey });
+      if (resData?.transferId) {
+        return resData;
       }
     } catch (fnErr) {
       if (!shouldFallbackFromCallableError(fnErr)) {
@@ -601,8 +643,8 @@ export async function transferSellerEarningToTopUp(params: {
     }
 
     // 2. Hardened Atomic Firestore Transaction fallback (enforced by firestore.rules)
-    const outTxId = sanitizeId(`xout_${idempotencyKey}`);
-    const inTxId = sanitizeId(`xin_${idempotencyKey}`);
+    const outTxId = `xout_${idempotencyKey}`;
+    const inTxId = `xin_${idempotencyKey}`;
     const walletRef = doc(db, 'sellerWallets', uid);
     const outTxRef = doc(db, 'walletTransactions', outTxId);
     const inTxRef = doc(db, 'walletTransactions', inTxId);
@@ -627,7 +669,7 @@ export async function transferSellerEarningToTopUp(params: {
         throw new Error('Seller Wallet not found.');
       }
       const wallet = walletSnap.data() as Record<string, unknown>;
-      if (wallet.walletStatus !== 'active') {
+      if (String(wallet.walletStatus || 'active') !== 'active') {
         throw new Error('Your Seller Wallet is currently suspended or inactive.');
       }
 
@@ -761,7 +803,7 @@ export async function adminApproveCashInRequest(params: {
   if (!adminUid) {
     throw new Error('Admin authentication required.');
   }
-  const requestId = sanitizeId(params.requestId);
+  const requestId = sanitizeId(params.requestId, 'req').slice(0, 110);
   if (inFlightCashInReviews.has(requestId)) {
     throw new Error('This Cash-In request is already being verified.');
   }
@@ -769,16 +811,14 @@ export async function adminApproveCashInRequest(params: {
   const adminNote = sanitizeStr(params.adminNote, 300);
   inFlightCashInReviews.add(requestId);
   try {
-    // 1. Try server-side Cloud Function first
+    // 1. Try server-side Cloud Function first (with timeout fallback)
     try {
-      const fns = getFunctions(app);
-      const callable = httpsCallable<
+      const resData = await callCallableWithTimeout<
         { requestId: string; adminNote: string },
         { amount: number; nextTopUp: number; referenceNumber: string }
-      >(fns, 'adminApproveCashInRequest');
-      const res = await callable({ requestId, adminNote });
-      if (res.data && typeof res.data.nextTopUp === 'number') {
-        return res.data;
+      >('adminApproveCashInRequest', { requestId, adminNote });
+      if (resData && typeof resData.nextTopUp === 'number') {
+        return resData;
       }
     } catch (fnErr) {
       if (!shouldFallbackFromCallableError(fnErr)) {
@@ -789,7 +829,7 @@ export async function adminApproveCashInRequest(params: {
 
     // 2. Hardened Atomic Firestore Transaction fallback
     const reqRef = doc(db, 'cashInRequests', requestId);
-    const txId = sanitizeId(`cin_${requestId}`);
+    const txId = `cin_${requestId}`;
     const walletTxRef = doc(db, 'walletTransactions', txId);
     const nowMs = Date.now();
 
@@ -964,15 +1004,13 @@ export async function adminRejectCashInRequest(params: {
 
   inFlightCashInReviews.add(requestId);
   try {
-    // 1. Try server-side Cloud Function first
+    // 1. Try server-side Cloud Function first (with timeout fallback)
     try {
-      const fns = getFunctions(app);
-      const callable = httpsCallable<
+      const resData = await callCallableWithTimeout<
         { requestId: string; rejectionReason: string; adminNote: string },
         { status: string }
-      >(fns, 'adminRejectCashInRequest');
-      const res = await callable({ requestId, rejectionReason, adminNote });
-      if (res.data?.status === 'rejected') {
+      >('adminRejectCashInRequest', { requestId, rejectionReason, adminNote });
+      if (resData?.status === 'rejected') {
         return;
       }
     } catch (fnErr) {
@@ -1090,23 +1128,21 @@ export async function adminSaveGcashPaymentSettings(input: {
     throw new Error('Maximum Cash-In amount must be greater than or equal to Minimum Cash-In amount.');
   }
 
-  // 1. Try server-side Cloud Function first
+  // 1. Try server-side Cloud Function first (with timeout fallback)
   try {
-    const fns = getFunctions(app);
-    const callable = httpsCallable<Record<string, unknown>, { ok: boolean }>(
-      fns,
-      'adminUpdateGcashPaymentSettings'
+    const resData = await callCallableWithTimeout<Record<string, unknown>, { ok: boolean }>(
+      'adminUpdateGcashPaymentSettings',
+      {
+        gcashAccountName,
+        gcashNumber,
+        gcashQrImageUrl,
+        paymentInstructions,
+        minCashInAmount,
+        maxCashInAmount,
+        enabled,
+      }
     );
-    const res = await callable({
-      gcashAccountName,
-      gcashNumber,
-      gcashQrImageUrl,
-      paymentInstructions,
-      minCashInAmount,
-      maxCashInAmount,
-      enabled,
-    });
-    if (res.data?.ok) return;
+    if (resData?.ok) return;
   } catch (fnErr) {
     if (!shouldFallbackFromCallableError(fnErr)) {
       const msg = fnErr instanceof Error ? fnErr.message.replace(/^FirebaseError:\s*/i, '') : String(fnErr);
@@ -1160,16 +1196,15 @@ export async function adminRunWalletReconciliation(): Promise<WalletReconciliati
     throw new Error('Admin authentication required.');
   }
 
-  // 1. Try server-side Cloud Function first
+  // 1. Try server-side Cloud Function first (with timeout fallback)
   try {
-    const fns = getFunctions(app);
-    const callable = httpsCallable<Record<string, never>, Record<string, unknown>>(
-      fns,
-      'runWalletBalanceReconciliation'
+    const resData = await callCallableWithTimeout<Record<string, never>, Record<string, unknown>>(
+      'runWalletBalanceReconciliation',
+      {},
+      15000
     );
-    const res = await callable({});
-    if (res.data && res.data.reportId) {
-      return normalizeReconciliationReport(String(res.data.reportId), res.data);
+    if (resData && resData.reportId) {
+      return normalizeReconciliationReport(String(resData.reportId), resData);
     }
   } catch (fnErr) {
     if (!shouldFallbackFromCallableError(fnErr)) {

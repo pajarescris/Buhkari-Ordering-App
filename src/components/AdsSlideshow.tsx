@@ -12,8 +12,9 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { FOOD_IMAGES } from '../lib/catalog';
+import { FSMEDIA_PREFIX, resolveMediaAssetUrl } from '../lib/catalogSync';
 import type { AdSlide, AdSlideCtaTarget } from '../types';
-import { FoodImage } from './FoodImage';
+import { AdMediaFrame } from './AdMediaFrame';
 
 interface AdsSlideshowProps {
   slides: AdSlide[];
@@ -133,6 +134,22 @@ export function AdsSlideshow({
     }
   }, [activeSlides.length, currentIndex]);
 
+  // Preload next slide image so transitions on Android & mobile web have zero loading flicker
+  useEffect(() => {
+    if (!hasMultipleSlides) return;
+    const nextSlide = activeSlides[(safeIndex + 1) % activeSlides.length];
+    if (!nextSlide || nextSlide.mediaType !== 'image' || !nextSlide.mediaUrl) return;
+
+    if (nextSlide.mediaUrl.startsWith(FSMEDIA_PREFIX)) {
+      void resolveMediaAssetUrl(nextSlide.mediaUrl);
+      return;
+    }
+
+    const preloadImg = new Image();
+    preloadImg.referrerPolicy = 'no-referrer';
+    preloadImg.src = nextSlide.mediaUrl;
+  }, [activeSlides, safeIndex, hasMultipleSlides]);
+
   const goNext = useCallback(() => {
     setCurrentIndex((prev) => (prev + 1) % activeSlides.length);
   }, [activeSlides.length]);
@@ -189,6 +206,11 @@ export function AdsSlideshow({
     touchStartYRef.current = e.touches[0].clientY;
   };
 
+  const handleTouchCancel = () => {
+    touchStartXRef.current = null;
+    touchStartYRef.current = null;
+  };
+
   const handleTouchEnd = (e: React.TouchEvent) => {
     if (
       !hasMultipleSlides ||
@@ -203,7 +225,7 @@ export function AdsSlideshow({
     touchStartXRef.current = null;
     touchStartYRef.current = null;
 
-    if (Math.abs(deltaX) > 45 && Math.abs(deltaX) > Math.abs(deltaY) * 1.2) {
+    if (Math.abs(deltaX) > 48 && Math.abs(deltaX) > Math.abs(deltaY) * 1.35) {
       if (deltaX < 0) {
         goNext();
       } else {
@@ -223,42 +245,55 @@ export function AdsSlideshow({
       <div
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
-        className="relative w-full aspect-[16/10] sm:aspect-[16/7] md:aspect-[21/9] max-h-[420px] rounded-2xl sm:rounded-3xl overflow-hidden bg-[#141416] select-none shadow-sm border border-zinc-200/80"
+        onTouchCancel={handleTouchCancel}
+        className="relative w-full aspect-[16/10] sm:aspect-[16/7] md:aspect-[21/9] min-h-[210px] max-h-[420px] rounded-2xl sm:rounded-3xl overflow-hidden bg-[#141416] select-none touch-manipulation shadow-sm border border-zinc-200/80"
       >
         {/* Active Slide Media Layer */}
-        {mediaFailed ? (
-          <div className="w-full h-full bg-gradient-to-br from-[#1C1917] via-[#2A1810] to-[#141416] flex flex-col items-center justify-center p-6 text-center text-zinc-200">
-            <span className="font-display text-lg sm:text-2xl font-bold text-amber-300">
-              BUHKARI HOUSE
-            </span>
-            <span className="text-xs text-zinc-400 mt-1">
-              {currentSlide.title || 'Featured culinary showcase'}
-            </span>
-          </div>
-        ) : isVideoSlide ? (
-          <video
+        {isVideoSlide ? (
+          mediaFailed ? (
+            <div className="w-full h-full bg-gradient-to-br from-[#1C1917] via-[#2A1810] to-[#141416] flex flex-col items-center justify-center p-6 text-center text-zinc-200">
+              <span className="font-display text-lg sm:text-2xl font-bold text-amber-300">
+                Bailen Food Hub
+              </span>
+              <span className="text-xs text-zinc-400 mt-1">
+                {currentSlide.title || 'Featured culinary showcase'}
+              </span>
+            </div>
+          ) : (
+            <video
+              key={currentSlide.id}
+              ref={videoRef}
+              src={currentSlide.mediaUrl}
+              autoPlay
+              muted={isMuted}
+              playsInline
+              loop={!hasMultipleSlides}
+              preload="metadata"
+              onEnded={() => {
+                if (hasMultipleSlides) goNext();
+              }}
+              onError={() =>
+                setFailedMediaIds((prev) => ({ ...prev, [currentSlide.id]: true }))
+              }
+              className="w-full h-full object-cover"
+            />
+          )
+        ) : (
+          <AdMediaFrame
             key={currentSlide.id}
-            ref={videoRef}
             src={currentSlide.mediaUrl}
-            autoPlay
-            muted={isMuted}
-            playsInline
-            loop={!hasMultipleSlides}
-            preload="metadata"
-            onEnded={() => {
-              if (hasMultipleSlides) goNext();
-            }}
-            onError={() =>
+            alt={currentSlide.title || 'Bailen Food Hub featured advertisement'}
+            fitMode={currentSlide.imageFitMode}
+            focalPointX={currentSlide.focalPointX}
+            focalPointY={currentSlide.focalPointY}
+            mediaWidth={currentSlide.mediaWidth}
+            mediaHeight={currentSlide.mediaHeight}
+            hasArrows={hasMultipleSlides}
+            hasBottomCaption={hasCaptionContent}
+            priority
+            onImageError={() =>
               setFailedMediaIds((prev) => ({ ...prev, [currentSlide.id]: true }))
             }
-            className="w-full h-full object-cover"
-          />
-        ) : (
-          <FoodImage
-            key={currentSlide.id}
-            src={currentSlide.mediaUrl}
-            alt={currentSlide.title || 'BUHKARI HOUSE featured advertisement'}
-            aspectClass="w-full h-full"
           />
         )}
 
@@ -266,15 +301,15 @@ export function AdsSlideshow({
         {hasCaptionContent && (
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 bottom-0 h-3/4 bg-gradient-to-t from-black/85 via-black/35 to-transparent"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-3/4 bg-gradient-to-t from-black/85 via-black/35 to-transparent z-[5]"
           />
         )}
 
         {/* Top Bar: Slide Progress Indicators + Media Controls */}
-        <div className="absolute top-3 inset-x-3 sm:top-4 sm:inset-x-4 flex items-center justify-between gap-3 z-10">
+        <div className="pointer-events-none absolute top-2.5 inset-x-3 sm:top-4 sm:inset-x-4 flex items-center justify-between gap-3 z-10">
           {/* Progress segments */}
           {hasMultipleSlides ? (
-            <div className="flex-1 flex items-center gap-1.5 max-w-xs sm:max-w-sm">
+            <div className="pointer-events-auto flex-1 flex items-center gap-1.5 max-w-xs sm:max-w-sm">
               {activeSlides.map((slide, idx) => {
                 const isCurrent = idx === safeIndex;
                 return (
@@ -283,7 +318,7 @@ export function AdsSlideshow({
                     type="button"
                     onClick={() => setCurrentIndex(idx)}
                     aria-label={`View slide ${idx + 1}${slide.title ? `: ${slide.title}` : ''}`}
-                    className="h-6 flex-1 flex items-center group"
+                    className="h-7 flex-1 flex items-center group"
                   >
                     <span
                       className={`block w-full h-1 rounded-full transition-all ${
@@ -303,7 +338,7 @@ export function AdsSlideshow({
           )}
 
           {/* Media Controls (Video badge, Mute/Unmute, Play/Pause) */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
             {isVideoSlide && !mediaFailed && (
               <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-black/55 backdrop-blur-sm text-[11px] font-semibold text-amber-300 tracking-wide">
                 <Film className="w-3 h-3" />
@@ -315,7 +350,7 @@ export function AdsSlideshow({
                 type="button"
                 onClick={() => setIsMuted((prev) => !prev)}
                 aria-label={isMuted ? 'Unmute video' : 'Mute video'}
-                className="w-9 h-9 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-sm text-white flex items-center justify-center transition-colors"
+                className="w-11 h-11 sm:w-9 sm:h-9 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-sm text-white flex items-center justify-center transition-colors"
               >
                 {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
@@ -325,7 +360,7 @@ export function AdsSlideshow({
                 type="button"
                 onClick={() => setIsPlaying((prev) => !prev)}
                 aria-label={isPlaying ? 'Pause slideshow' : 'Play slideshow'}
-                className="w-9 h-9 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-sm text-white flex items-center justify-center transition-colors"
+                className="w-11 h-11 sm:w-9 sm:h-9 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-sm text-white flex items-center justify-center transition-colors"
               >
                 {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
               </button>
@@ -340,7 +375,7 @@ export function AdsSlideshow({
               type="button"
               onClick={goPrev}
               aria-label="Previous slide"
-              className="absolute left-2.5 sm:left-4 top-1/2 -translate-y-1/2 z-10 w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-black/45 hover:bg-black/70 backdrop-blur-sm text-white flex items-center justify-center transition-colors"
+              className="absolute left-2 sm:left-4 top-1/2 -translate-y-1/2 z-10 w-11 h-11 rounded-full bg-black/45 hover:bg-black/70 backdrop-blur-sm text-white flex items-center justify-center transition-colors"
             >
               <ChevronLeft className="w-5 h-5" />
             </button>
@@ -348,7 +383,7 @@ export function AdsSlideshow({
               type="button"
               onClick={goNext}
               aria-label="Next slide"
-              className="absolute right-2.5 sm:right-4 top-1/2 -translate-y-1/2 z-10 w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-black/45 hover:bg-black/70 backdrop-blur-sm text-white flex items-center justify-center transition-colors"
+              className="absolute right-2 sm:right-4 top-1/2 -translate-y-1/2 z-10 w-11 h-11 rounded-full bg-black/45 hover:bg-black/70 backdrop-blur-sm text-white flex items-center justify-center transition-colors"
             >
               <ChevronRight className="w-5 h-5" />
             </button>
@@ -357,10 +392,10 @@ export function AdsSlideshow({
 
         {/* Bottom Caption & Optional CTA */}
         {hasCaptionContent && (
-          <div className="absolute inset-x-0 bottom-0 z-10 p-4 sm:p-6 md:p-7 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-            <div className="space-y-1 max-w-xl">
+          <div className="absolute inset-x-0 bottom-0 z-10 p-4 sm:p-6 md:p-7 flex flex-col sm:flex-row sm:items-end justify-between gap-2.5 sm:gap-3">
+            <div className="space-y-1 max-w-xl min-w-0">
               {currentSlide.title.trim() && (
-                <h1 className="font-display text-xl sm:text-2xl md:text-3xl font-bold text-white leading-tight drop-shadow-sm">
+                <h1 className="font-display text-lg sm:text-2xl md:text-3xl font-bold text-white leading-tight drop-shadow-sm line-clamp-2">
                   {currentSlide.title}
                 </h1>
               )}
@@ -375,7 +410,7 @@ export function AdsSlideshow({
               <button
                 type="button"
                 onClick={() => onNavigateCta(currentSlide.ctaTarget)}
-                className="self-start sm:self-auto min-h-[42px] px-4 sm:px-5 py-2 rounded-xl bg-[#991B1B] hover:bg-[#B91C1C] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors shadow-sm"
+                className="self-start sm:self-auto min-h-[44px] px-4 sm:px-5 py-2 rounded-xl bg-[#991B1B] hover:bg-[#B91C1C] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors shadow-sm"
               >
                 <span>{currentSlide.ctaLabel}</span>
                 <ChevronRight className="w-4 h-4" />

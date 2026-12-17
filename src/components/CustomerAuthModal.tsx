@@ -20,7 +20,7 @@ import { FIELD_LIMITS } from '../types';
 
 export type CustomerAuthMode = 'login' | 'signup' | 'forgot';
 
-interface CustomerAuthModalProps {
+export interface CustomerAuthModalProps {
   open: boolean;
   initialMode?: CustomerAuthMode;
   onClose: () => void;
@@ -46,9 +46,9 @@ export function CustomerAuthModal({
   } = useAuth();
 
   const [mode, setMode] = useState<CustomerAuthMode>(initialMode);
-  const [lastSubmittedMethod, setLastSubmittedMethod] = useState<'login' | 'signup' | 'google'>(
-    'login'
-  );
+  const [lastSubmittedMethod, setLastSubmittedMethod] = useState<
+    'login' | 'signup' | 'google'
+  >('login');
 
   // Login fields
   const [loginEmail, setLoginEmail] = useState('');
@@ -263,7 +263,7 @@ export function CustomerAuthModal({
           <div className="flex items-center gap-2.5 min-w-0">
             <img
               src={BRAND_LOGO_URL}
-              alt="BUHKARI HOUSE crest"
+              alt="Bailen Food Hub logo"
               className="w-9 h-9 rounded-full object-cover border border-amber-500/40 shrink-0"
             />
             <div className="min-w-0">
@@ -274,7 +274,7 @@ export function CustomerAuthModal({
                 {titleText}
               </h2>
               <p className="text-[11px] text-zinc-500 truncate">
-                BUHKARI HOUSE · General Emilio Aguinaldo (Bailen)
+                Bailen Food Hub · General Emilio Aguinaldo (Bailen)
               </p>
             </div>
           </div>
@@ -621,7 +621,7 @@ export function CustomerAuthModal({
                     className="mt-0.5 w-4 h-4 rounded border-zinc-300 accent-[#991B1B] shrink-0"
                   />
                   <span className="leading-relaxed">
-                    I agree to the BUHKARI HOUSE{' '}
+                    I agree to the Bailen Food Hub{' '}
                     <button
                       type="button"
                       onClick={(e) => {
@@ -640,7 +640,7 @@ export function CustomerAuthModal({
                   <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-3 text-[11px] text-zinc-600 space-y-1.5 leading-relaxed">
                     <p className="font-semibold text-zinc-800 flex items-center gap-1.5">
                       <ShieldCheck className="w-3.5 h-3.5 text-[#991B1B]" />
-                      <span>BUHKARI HOUSE Terms &amp; Privacy Summary</span>
+                      <span>Bailen Food Hub Terms &amp; Privacy Summary</span>
                     </p>
                     <p>
                       • Orders are Cash on Delivery (COD) only within the 14 barangays of General
@@ -759,7 +759,7 @@ export function CustomerAuthModal({
             </div>
           )}
 
-          {/* Google Sign-In Option (Customers, Riders & Admin) */}
+          {/* Social Sign-In Options (Google) */}
           {mode !== 'forgot' && (
             <>
               <div className="relative py-1">
@@ -771,7 +771,7 @@ export function CustomerAuthModal({
                 </div>
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <button
                   type="button"
                   disabled={signingInGoogle || submitting}
@@ -788,7 +788,8 @@ export function CustomerAuthModal({
                   )}
                 </button>
                 <p className="text-[11px] text-center text-zinc-500">
-                  Admin &amp; registered delivery riders should continue with Google.
+                  Customers can sign in with Google or Email &amp; Password. Admin &amp; registered
+                  delivery riders should continue with Google.
                 </p>
               </div>
             </>

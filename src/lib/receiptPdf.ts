@@ -539,7 +539,7 @@ export async function downloadReceiptPdf(
   options: { paperSize: ReceiptPaperSize; blackAndWhite: boolean }
 ): Promise<'downloaded' | 'shared'> {
   const blob = generateReceiptPdfBlob(order, receipt, options);
-  const fileName = `BUHKARI-Receipt-${receipt.receiptNumber}.pdf`;
+  const fileName = `Bailen-Food-Hub-Receipt-${receipt.receiptNumber}.pdf`;
 
   // On Android APK / mobile browsers that support native file sharing, offer direct PDF share/save
   const isAndroidUa =
@@ -552,7 +552,7 @@ export async function downloadReceiptPdf(
       };
       if (navWithShare.canShare?.({ files: [pdfFile] }) && typeof navigator.share === 'function') {
         await navigator.share({
-          title: `BUHKARI HOUSE Receipt ${receipt.receiptNumber}`,
+          title: `Bailen Food Hub Receipt ${receipt.receiptNumber}`,
           text: `Receipt ${receipt.receiptNumber} for Order ${order.orderNumber}`,
           files: [pdfFile],
         });

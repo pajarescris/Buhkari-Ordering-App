@@ -51,6 +51,7 @@ import {
   upsertUserAddress,
 } from './src/db/repository.ts';
 import { syncCustomerOrderToSharedFirestore } from './src/db/firestoreShared.ts';
+import { processVerifiedSellerWithdrawalRequest } from './src/db/sellerWithdrawalBackend.ts';
 import { calculateRiderDeliveryFeeCommission } from './src/lib/riderCommissionMath.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -91,7 +92,7 @@ async function ensureActiveRider(req: AuthRequest, res: Response) {
   }
   const rider = await getRiderByEmailAndLinkUid(req.user.email!, req.user.uid);
   if (!rider || !rider.isActive) {
-    res.status(403).json({ error: 'Your rider account is currently inactive. Please contact BUHKARI HOUSE administration.' });
+    res.status(403).json({ error: 'Your rider account is currently inactive. Please contact Bailen Food Hub administration.' });
     return null;
   }
   return rider;
@@ -100,11 +101,11 @@ async function ensureActiveRider(req: AuthRequest, res: Response) {
 const ORDER_PUSH_COPY: Record<string, { title: string; body: string }> = {
   placed: {
     title: 'Order Received!',
-    body: 'Your BUHKARI HOUSE order has been successfully placed. Please wait for confirmation.',
+    body: 'Your Bailen Food Hub order has been successfully placed. Please wait for confirmation.',
   },
   confirmed: {
     title: 'Order Confirmed!',
-    body: 'Good news! BUHKARI HOUSE has confirmed your order.',
+    body: 'Good news! Bailen Food Hub has confirmed your order.',
   },
   preparing: {
     title: 'Your Food Is Being Prepared!',
@@ -120,11 +121,11 @@ const ORDER_PUSH_COPY: Record<string, { title: string; body: string }> = {
   },
   out_for_delivery: {
     title: 'Your Order Is On Its Way!',
-    body: 'Your BUHKARI HOUSE order is now out for delivery. Please get ready to receive it.',
+    body: 'Your Bailen Food Hub order is now out for delivery. Please get ready to receive it.',
   },
   delivered: {
     title: 'Order Successfully Delivered!',
-    body: 'Your order has been delivered. Thank you for choosing BUHKARI HOUSE!',
+    body: 'Your order has been delivered. Thank you for choosing Bailen Food Hub!',
   },
   cancelled: {
     title: 'Order Cancelled',
@@ -674,6 +675,33 @@ async function startServer() {
       return res.json(calculated);
     } catch (error) {
       handleRouteError(res, error, 'Failed to calculate delivery fee commission.');
+    }
+  });
+
+  // === Seller Wallet — Mandatory KYC & Secure Withdrawal Endpoint ===
+  app.post('/api/seller/withdrawals', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        return res.status(401).json({ error: 'Authentication is required.' });
+      }
+      const authHeader = String(req.headers.authorization || '');
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        return res.status(401).json({ error: 'Missing authentication token.' });
+      }
+
+      const result = await processVerifiedSellerWithdrawalRequest({
+        sellerUid: uid,
+        idToken,
+        requestedAmount: req.body?.requestedAmount,
+        withdrawalMethod: req.body?.withdrawalMethod,
+        idempotencyKey: req.body?.idempotencyKey,
+      });
+
+      return res.status(201).json(result);
+    } catch (error) {
+      handleRouteError(res, error, 'Failed to submit withdrawal request.');
     }
   });
 
@@ -1336,15 +1364,15 @@ async function startServer() {
     let out = html
       .replace(
         /<title>[\s\S]*?<\/title>/i,
-        '<title>BUHKARI Rider Portal</title>'
+        '<title>Bailen Food Hub Rider Portal</title>'
       )
       .replace(
         /<meta\s+name="apple-mobile-web-app-title"\s+content="[^"]*"\s*\/?>/i,
-        '<meta name="apple-mobile-web-app-title" content="BH Rider" />'
+        '<meta name="apple-mobile-web-app-title" content="BFH Rider" />'
       )
       .replace(
         /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
-        '<meta property="og:title" content="BUHKARI Rider Portal" />'
+        '<meta property="og:title" content="Bailen Food Hub Rider Portal" />'
       );
 
     if (/<link\s+[^>]*rel="manifest"[^>]*>/i.test(out)) {
@@ -1453,7 +1481,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`BUHKARI HOUSE server running on http://0.0.0.0:${PORT}`);
+    console.log(`Bailen Food Hub server running on http://0.0.0.0:${PORT}`);
   });
 }
 

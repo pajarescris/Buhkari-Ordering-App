@@ -7,7 +7,8 @@ service firebase.storage {
 
     function isAdmin() {
       return isSignedIn() && (
-        request.auth.token.email == 'pajareschristopher@gmail.com' ||
+        (request.auth.token.email_verified == true &&
+          request.auth.token.email == 'pajareschristopher@gmail.com') ||
         request.auth.token.admin == true
       );
     }
@@ -16,6 +17,13 @@ service firebase.storage {
       return request.resource != null &&
         request.resource.size > 0 &&
         request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('^image/(jpeg|jpg|png|webp)$');
+    }
+
+    function isValidAdOriginalImage() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 15 * 1024 * 1024 &&
         request.resource.contentType.matches('^image/(jpeg|jpg|png|webp)$');
     }
 
@@ -41,6 +49,24 @@ service firebase.storage {
       allow read: if isSignedIn();
       allow write: if isAdmin() &&
         fileName.matches('^[a-zA-Z0-9._-]{4,120}$') &&
+        isValidProofImage();
+    }
+
+    // Admin promotional advertisement original images (preserved untouched in Firebase Storage):
+    // - Publicly readable for admin re-cropping or asset delivery
+    // - Only verified Admin can upload up to 15MB JPG/PNG/WebP
+    match /ads_originals/{fileName} {
+      allow read: if true;
+      allow write: if isAdmin() &&
+        fileName.matches('^[a-zA-Z0-9._-]{4,160}$') &&
+        isValidAdOriginalImage();
+    }
+
+    // Admin promotional advertisement display images:
+    match /ads_optimized/{fileName} {
+      allow read: if true;
+      allow write: if isAdmin() &&
+        fileName.matches('^[a-zA-Z0-9._-]{4,160}$') &&
         isValidProofImage();
     }
 

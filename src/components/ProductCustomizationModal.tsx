@@ -239,7 +239,7 @@ export const ProductCustomizationModal: React.FC<ProductCustomizationModalProps>
         <div className="bg-[#141416] text-white px-5 py-3.5 flex items-center justify-between gap-3 shrink-0 border-b border-amber-500/20">
           <div className="min-w-0">
             <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-amber-400">
-              {editingCartItem ? 'Edit Dish Options' : 'BUHKARI HOUSE Kitchen'}
+              {editingCartItem ? 'Edit Dish Options' : 'Bailen Food Hub Kitchen'}
             </p>
             <h2 className="font-display text-lg font-bold text-white truncate">
               {menuItem.name}

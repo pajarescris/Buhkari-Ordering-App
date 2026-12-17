@@ -17,7 +17,7 @@
         },
         "email": {
           "type": "string",
-          "description": "Email address for manual Email/Password and Google customer accounts (or empty string for legacy unlinked phone accounts).",
+          "description": "Email address for manual Email/Password, Google, and Facebook customer accounts (or empty string if Facebook email permission was declined or legacy phone account).",
           "maxLength": 160
         },
         "mobileNumber": {
@@ -1089,7 +1089,13 @@
         "title": { "type": "string", "maxLength": 120 },
         "subtitle": { "type": "string", "maxLength": 240 },
         "mediaType": { "type": "string", "enum": ["image", "video"] },
-        "mediaUrl": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "mediaUrl": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "originalMediaUrl": { "type": "string", "maxLength": 1000 },
+        "imageFitMode": { "type": "string", "enum": ["auto", "cover", "contain"] },
+        "focalPointX": { "type": "number" },
+        "focalPointY": { "type": "number" },
+        "mediaWidth": { "type": "number" },
+        "mediaHeight": { "type": "number" },
         "ctaLabel": { "type": "string", "maxLength": 40 },
         "ctaTarget": { "type": "string", "enum": ["menu", "messages", "orders", "none"] },
         "durationSeconds": { "type": "number" },

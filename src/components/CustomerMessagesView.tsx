@@ -72,7 +72,7 @@ const QUICK_TOPICS: Array<{
   {
     label: 'Menu & Prices',
     category: 'product',
-    starter: 'Hi BUHKARI HOUSE! I would like to ask about menu availability and prices.',
+    starter: 'Hi Bailen Food Hub! I would like to ask about menu availability and prices.',
     icon: 'product',
   },
   {
@@ -253,7 +253,7 @@ function BuhkariSupportThread({
     if (topic.category === 'order' && recentOrders.length > 0) {
       const latest = recentOrders[0];
       setSelectedOrderId(latest.id);
-      setDraft(`Hi BUHKARI HOUSE! I have a question about my order ${latest.orderNumber}.`);
+      setDraft(`Hi Bailen Food Hub! I have a question about my order ${latest.orderNumber}.`);
     } else {
       setSelectedOrderId('');
       setDraft(topic.starter);
@@ -278,15 +278,15 @@ function BuhkariSupportThread({
           )}
           <img
             src={BRAND_LOGO_URL}
-            alt="BUHKARI HOUSE Support"
+            alt="Bailen Food Hub Support"
             className="w-10 h-10 rounded-full object-cover border border-amber-500/60 shrink-0"
           />
           <div className="min-w-0">
             <h2 className="font-display text-sm sm:text-base font-bold tracking-tight truncate">
-              BUHKARI HOUSE Support
+              Bailen Food Hub Support
             </h2>
             <p className="text-[11px] text-zinc-300 truncate">
-              Royal Kitchen &amp; Bailen Marketplace Helpdesk
+              Bailen Food Hub &amp; Marketplace Helpdesk
             </p>
           </div>
         </div>
@@ -338,7 +338,7 @@ function BuhkariSupportThread({
             </div>
             <div className="space-y-1 max-w-sm">
               <h3 className="font-display text-lg font-bold text-zinc-900">
-                Start a conversation with BUHKARI HOUSE
+                Start a conversation with Bailen Food Hub
               </h3>
               <p className="text-xs sm:text-sm text-zinc-500 leading-relaxed">
                 Ask about our Biryani, Bukhari, or Kabsa platters, delivery availability, special
@@ -361,7 +361,7 @@ function BuhkariSupportThread({
                 {!isCustomer && (
                   <img
                     src={BRAND_LOGO_URL}
-                    alt="BUHKARI HOUSE"
+                    alt="Bailen Food Hub"
                     className="w-7 h-7 rounded-full object-cover border border-amber-500/40 shrink-0 mb-1"
                   />
                 )}
@@ -407,7 +407,7 @@ function BuhkariSupportThread({
                     {isCustomer && (
                       <span
                         className="inline-flex items-center gap-0.5"
-                        title={msg.readStatus === 'read' ? 'Read by BUHKARI HOUSE' : 'Sent'}
+                        title={msg.readStatus === 'read' ? 'Read by Bailen Food Hub' : 'Sent'}
                       >
                         {msg.readStatus === 'read' ? (
                           <>
@@ -461,7 +461,7 @@ function BuhkariSupportThread({
           maxLength={FIELD_LIMITS.messageText}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          placeholder="Message BUHKARI HOUSE..."
+          placeholder="Message Bailen Food Hub..."
           className="flex-1 min-h-[46px] px-3.5 py-2.5 rounded-xl bg-zinc-50 border border-zinc-200 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:bg-white focus:border-[#991B1B]"
         />
         <button
@@ -681,7 +681,7 @@ export function CustomerMessagesView({
                 )}
               </div>
               <p className="text-[11px] text-zinc-400 truncate">
-                Bailen partner stores &amp; Buhkari support
+                Bailen partner stores &amp; customer support
               </p>
             </div>
             <button
@@ -710,9 +710,9 @@ export function CustomerMessagesView({
 
           {/* Conversations Scroll Area */}
           <div className="flex-1 overflow-y-auto divide-y divide-zinc-100">
-            {/* Pinned BUHKARI HOUSE Support */}
+            {/* Pinned Bailen Food Hub Support */}
             {(!searchQuery.trim() ||
-              'buhkari house support'.includes(searchQuery.trim().toLowerCase())) && (
+              'bailen food hub support'.includes(searchQuery.trim().toLowerCase())) && (
               <button
                 type="button"
                 onClick={handleOpenSupport}
@@ -724,13 +724,13 @@ export function CustomerMessagesView({
               >
                 <img
                   src={BRAND_LOGO_URL}
-                  alt="BUHKARI HOUSE Support"
+                  alt="Bailen Food Hub Support"
                   className="w-11 h-11 rounded-xl object-cover border border-amber-500/60 shrink-0"
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-bold text-zinc-900 truncate">
-                      BUHKARI HOUSE Support
+                      Bailen Food Hub Support
                     </span>
                     <span className="text-[10px] text-zinc-400 shrink-0">
                       {formatCompactTime(conversation?.lastMessageTimestamp)}
@@ -738,7 +738,7 @@ export function CustomerMessagesView({
                   </div>
                   <div className="flex items-center justify-between gap-2 mt-0.5">
                     <p className="text-xs text-zinc-500 truncate">
-                      {conversation?.lastMessage || 'Ask Royal Kitchen & delivery support'}
+                      {conversation?.lastMessage || 'Ask Bailen Food Hub & delivery support'}
                     </p>
                     {supportUnread > 0 && (
                       <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-red-600 text-white text-[10px] font-bold font-mono-num leading-none flex items-center justify-center shrink-0">

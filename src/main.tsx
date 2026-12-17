@@ -3,6 +3,7 @@ import { Capacitor } from '@capacitor/core';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
+import { initGlobalClickFeedback } from './lib/clickFeedback';
 
 // Detect Google Maps Platform quota exhaustion for graceful banner recovery
 (window as unknown as { gm_authFailure?: () => void }).gm_authFailure = () => {
@@ -40,7 +41,7 @@ if (Capacitor.isNativePlatform()) {
       .keys()
       .then((keys) => {
         for (const key of keys) {
-          if (key.includes('workbox') || key.includes('buhkari')) {
+          if (key.includes('workbox') || key.includes('buhkari') || key.includes('bfh-')) {
             void window.caches.delete(key);
           }
         }
@@ -84,5 +85,7 @@ if (Capacitor.isNativePlatform()) {
     console.warn('PWA registration skipped:', err);
   }
 }
+
+initGlobalClickFeedback();
 
 createRoot(document.getElementById('root')!).render(<App />);

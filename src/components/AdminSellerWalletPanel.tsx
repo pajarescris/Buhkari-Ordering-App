@@ -360,6 +360,7 @@ export function AdminSellerWalletPanel({
   const [rejectCashInModal, setRejectCashInModal] = useState<CashInRequest | null>(null);
   const [rejectCashInReason, setRejectCashInReason] = useState('');
   const [rejectCashInNote, setRejectCashInNote] = useState('');
+  const [cashInReviewError, setCashInReviewError] = useState<string | null>(null);
   const [proofLightboxReq, setProofLightboxReq] = useState<CashInRequest | null>(null);
 
   const [discrepancyCol, setDiscrepancyCol] = useState<RiderCodCollection | null>(null);
@@ -825,7 +826,7 @@ export function AdminSellerWalletPanel({
         );
       } else {
         onNotify(
-          `Order #${col.orderNumber} remittance verified (Flagship BUHKARI HOUSE order — no partner wallet credit required).`,
+          `Order #${col.orderNumber} remittance verified (Flagship Bailen Food Hub order — no partner wallet credit required).`,
           'success'
         );
       }
@@ -1011,6 +1012,7 @@ export function AdminSellerWalletPanel({
 
   async function handleConfirmApproveCashIn() {
     if (!approveCashInModal) return;
+    setCashInReviewError(null);
     setBusyId(approveCashInModal.requestId);
     try {
       const res = await adminApproveCashInRequest({
@@ -1023,8 +1025,11 @@ export function AdminSellerWalletPanel({
       );
       setApproveCashInModal(null);
       setApproveCashInNote('');
+      setCashInReviewError(null);
     } catch (err) {
-      onNotify(formatUserFriendlyError(err), 'error');
+      const msg = formatUserFriendlyError(err);
+      setCashInReviewError(msg);
+      onNotify(msg, 'error');
     } finally {
       setBusyId(null);
     }
@@ -1032,8 +1037,11 @@ export function AdminSellerWalletPanel({
 
   async function handleConfirmRejectCashIn() {
     if (!rejectCashInModal) return;
+    setCashInReviewError(null);
     if (rejectCashInReason.trim().length < 4) {
-      onNotify('Please enter a clear rejection reason (at least 4 characters).', 'error');
+      const msg = 'Please enter a clear rejection reason (at least 4 characters).';
+      setCashInReviewError(msg);
+      onNotify(msg, 'error');
       return;
     }
     setBusyId(rejectCashInModal.requestId);
@@ -1050,8 +1058,11 @@ export function AdminSellerWalletPanel({
       setRejectCashInModal(null);
       setRejectCashInReason('');
       setRejectCashInNote('');
+      setCashInReviewError(null);
     } catch (err) {
-      onNotify(formatUserFriendlyError(err), 'error');
+      const msg = formatUserFriendlyError(err);
+      setCashInReviewError(msg);
+      onNotify(msg, 'error');
     } finally {
       setBusyId(null);
     }
@@ -1162,7 +1173,7 @@ export function AdminSellerWalletPanel({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `buhkari-seller-wallet-ledger-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `bailen-food-hub-seller-wallet-ledger-${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -1515,19 +1526,28 @@ export function AdminSellerWalletPanel({
                           <>
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={isBusy || liveKyc !== 'verified'}
+                              title={
+                                liveKyc !== 'verified'
+                                  ? 'Seller KYC must be verified before approving a withdrawal.'
+                                  : 'Approve and reserve withdrawal funds'
+                              }
                               onClick={() => {
                                 setApproveModalReq(req);
                                 setApproveNote('');
                               }}
-                              className="min-h-[40px] px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                              className="min-h-[40px] px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5"
                             >
                               {isBusy ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                               ) : (
                                 <CheckCircle2 className="w-3.5 h-3.5" />
                               )}
-                              <span>Approve Withdrawal</span>
+                              <span>
+                                {liveKyc !== 'verified'
+                                  ? 'KYC Required to Approve'
+                                  : 'Approve Withdrawal'}
+                              </span>
                             </button>
                             <button
                               type="button"
@@ -1786,7 +1806,7 @@ export function AdminSellerWalletPanel({
                       </div>
                     ) : (
                       <p className="text-xs text-zinc-500">
-                        Flagship BUHKARI HOUSE order — verifying remittance marks reconciliation complete without crediting external partner wallets.
+                        Flagship Bailen Food Hub order — verifying remittance marks reconciliation complete without crediting external partner wallets.
                       </p>
                     )}
 
@@ -2216,7 +2236,7 @@ export function AdminSellerWalletPanel({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
                 <label className="block text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
-                  BUHKARI HOUSE Commission (%)
+                  Bailen Food Hub Commission (%)
                 </label>
                 <input
                   type="number"
@@ -2259,14 +2279,17 @@ export function AdminSellerWalletPanel({
             </div>
 
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-zinc-800">
-              <label className="inline-flex items-center gap-2.5 text-xs text-zinc-300 cursor-pointer">
+              <label className="inline-flex items-center gap-2.5 text-xs text-emerald-300">
                 <input
                   type="checkbox"
-                  checked={requireKycInput}
-                  onChange={(e) => setRequireKycInput(e.target.checked)}
-                  className="w-4 h-4 rounded accent-[#991B1B]"
+                  checked={true}
+                  disabled={true}
+                  onChange={() => setRequireKycInput(true)}
+                  className="w-4 h-4 rounded accent-emerald-500"
                 />
-                <span>Require Admin-verified KYC ID before sellers can submit withdrawals</span>
+                <span>
+                  Mandatory Admin-verified KYC ID is permanently enforced for all seller withdrawals
+                </span>
               </label>
 
               <button
@@ -2768,6 +2791,7 @@ export function AdminSellerWalletPanel({
                                 type="button"
                                 disabled={busyId === req.requestId}
                                 onClick={() => {
+                                  setCashInReviewError(null);
                                   setRejectCashInModal(req);
                                   setRejectCashInReason('');
                                   setRejectCashInNote('');
@@ -2781,6 +2805,7 @@ export function AdminSellerWalletPanel({
                                 type="button"
                                 disabled={busyId === req.requestId}
                                 onClick={() => {
+                                  setCashInReviewError(null);
                                   setApproveCashInModal(req);
                                   setApproveCashInNote('');
                                 }}
@@ -2815,7 +2840,7 @@ export function AdminSellerWalletPanel({
               <div>
                 <h3 className="text-base font-bold text-white flex items-center gap-2">
                   <Smartphone className="w-4 h-4 text-sky-400" />
-                  <span>Official Buhkari House GCash Cash-In Settings</span>
+                  <span>Official Bailen Food Hub GCash Cash-In Settings</span>
                 </h3>
                 <p className="text-xs text-zinc-400 mt-1">
                   Changes here immediately update the official GCash recipient details, QR code, and cash-in limits displayed in every Seller&apos;s Cash-In modal.
@@ -2845,7 +2870,7 @@ export function AdminSellerWalletPanel({
                   maxLength={120}
                   value={gcashNameInput}
                   onChange={(e) => setGcashNameInput(e.target.value)}
-                  placeholder="e.g., Buhkari House Official"
+                  placeholder="e.g., Bailen Food Hub Official"
                   className="w-full min-h-[42px] px-3 rounded-xl bg-zinc-950 border border-zinc-700 text-xs text-white focus:outline-none focus:border-amber-500"
                 />
               </div>
@@ -2912,7 +2937,7 @@ export function AdminSellerWalletPanel({
 
             <div>
               <label className="block text-xs font-semibold text-zinc-300 mb-1.5">
-                Optional Official GCash QR Code Image (JPG, PNG, WEBP · Max 5MB)
+                Optional Official GCash QR Code Image (JPG, PNG, WEBP · Max 10MB)
               </label>
               <div className="flex flex-wrap items-center gap-3">
                 <label className="min-h-[40px] px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-100 cursor-pointer inline-flex items-center gap-2">
@@ -2924,7 +2949,7 @@ export function AdminSellerWalletPanel({
                   <span>{gcashQrInput ? 'Replace QR Image' : 'Upload GCash QR Code'}</span>
                   <input
                     type="file"
-                    accept="image/jpeg,image/jpg,image/png,image/webp"
+                    accept="image/*"
                     onChange={handleUploadGcashQr}
                     disabled={uploadingGcashQr}
                     className="hidden"
@@ -2993,7 +3018,7 @@ export function AdminSellerWalletPanel({
                 <div className="rounded-xl border border-zinc-200 p-2 bg-zinc-50">
                   <FoodImage
                     src={gcashQrInput}
-                    alt="Official Buhkari House GCash QR Code"
+                    alt="Official Bailen Food Hub GCash QR Code"
                     className="w-full max-h-52 object-contain mx-auto"
                   />
                 </div>
@@ -4022,8 +4047,22 @@ export function AdminSellerWalletPanel({
 
             <div className="rounded-xl bg-zinc-950 border border-zinc-800 p-3.5 text-xs space-y-1.5">
               <p>
+                <span className="text-zinc-500">Seller UID:</span>{' '}
+                <strong className="font-mono text-zinc-300">{kycModalAccount.sellerUid}</strong>
+              </p>
+              <p>
                 <span className="text-zinc-500">Current KYC Status:</span>{' '}
-                <strong className="uppercase text-amber-300">{kycModalAccount.kycStatus}</strong>
+                <strong
+                  className={`uppercase ${
+                    kycModalAccount.kycStatus === 'verified'
+                      ? 'text-emerald-300'
+                      : kycModalAccount.kycStatus === 'rejected'
+                      ? 'text-red-300'
+                      : 'text-amber-300'
+                  }`}
+                >
+                  {kycModalAccount.kycStatus}
+                </strong>
               </p>
               <p>
                 <span className="text-zinc-500">Document Type:</span>{' '}
@@ -4031,6 +4070,38 @@ export function AdminSellerWalletPanel({
                   {kycModalAccount.kycDocumentType || 'Not specified'}
                 </strong>
               </p>
+              <p>
+                <span className="text-zinc-500">Submitted At:</span>{' '}
+                <strong className="text-zinc-200">
+                  {kycModalAccount.kycSubmittedAt
+                    ? formatWalletDate(kycModalAccount.kycSubmittedAt)
+                    : 'Not submitted yet'}
+                </strong>
+              </p>
+              {kycModalAccount.kycReviewedAt && (
+                <p>
+                  <span className="text-zinc-500">
+                    {kycModalAccount.kycStatus === 'verified' ? 'Verified At:' : 'Reviewed At:'}
+                  </span>{' '}
+                  <strong className="text-zinc-200">
+                    {formatWalletDate(kycModalAccount.kycReviewedAt)}
+                  </strong>
+                </p>
+              )}
+              {kycModalAccount.kycReviewedByAdminUid && (
+                <p>
+                  <span className="text-zinc-500">Reviewed By Admin UID:</span>{' '}
+                  <strong className="font-mono text-zinc-300">
+                    {kycModalAccount.kycReviewedByAdminUid}
+                  </strong>
+                </p>
+              )}
+              {kycModalAccount.kycRejectionReason && (
+                <p className="text-red-300">
+                  <span className="text-red-400 font-semibold">Previous Remarks:</span>{' '}
+                  {kycModalAccount.kycRejectionReason}
+                </p>
+              )}
               {kycModalAccount.gcashNumber && (
                 <p>
                   <span className="text-zinc-500">GCash:</span>{' '}
@@ -4244,10 +4315,20 @@ export function AdminSellerWalletPanel({
               />
             </div>
 
+            {cashInReviewError && (
+              <div className="rounded-xl border border-red-500/45 bg-red-950/45 px-3.5 py-2.5 text-xs text-red-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{cashInReviewError}</span>
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setApproveCashInModal(null)}
+                onClick={() => {
+                  setApproveCashInModal(null);
+                  setCashInReviewError(null);
+                }}
                 className="min-h-[40px] px-4 py-2 rounded-xl bg-zinc-800 text-zinc-300 text-xs font-semibold"
               >
                 Cancel
@@ -4282,7 +4363,10 @@ export function AdminSellerWalletPanel({
               </div>
               <button
                 type="button"
-                onClick={() => setRejectCashInModal(null)}
+                onClick={() => {
+                  setRejectCashInModal(null);
+                  setCashInReviewError(null);
+                }}
                 className="p-1.5 rounded-lg text-zinc-400 hover:text-white"
               >
                 <X className="w-4 h-4" />
@@ -4301,7 +4385,10 @@ export function AdminSellerWalletPanel({
                 rows={3}
                 maxLength={280}
                 value={rejectCashInReason}
-                onChange={(e) => setRejectCashInReason(e.target.value)}
+                onChange={(e) => {
+                  setRejectCashInReason(e.target.value);
+                  setCashInReviewError(null);
+                }}
                 placeholder="e.g., GCash reference number was not found in our account statement or receipt amount does not match."
                 className="w-full p-3 rounded-xl bg-zinc-950 border border-zinc-700 text-xs text-white focus:outline-none focus:border-red-500"
               />
@@ -4321,10 +4408,20 @@ export function AdminSellerWalletPanel({
               />
             </div>
 
+            {cashInReviewError && (
+              <div className="rounded-xl border border-red-500/45 bg-red-950/45 px-3.5 py-2.5 text-xs text-red-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{cashInReviewError}</span>
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setRejectCashInModal(null)}
+                onClick={() => {
+                  setRejectCashInModal(null);
+                  setCashInReviewError(null);
+                }}
                 className="min-h-[40px] px-4 py-2 rounded-xl bg-zinc-800 text-zinc-300 text-xs font-semibold"
               >
                 Cancel
@@ -4395,6 +4492,7 @@ export function AdminSellerWalletPanel({
                   onClick={() => {
                     const target = proofLightboxReq;
                     setProofLightboxReq(null);
+                    setCashInReviewError(null);
                     setRejectCashInModal(target);
                     setRejectCashInReason('');
                     setRejectCashInNote('');
@@ -4408,6 +4506,7 @@ export function AdminSellerWalletPanel({
                   onClick={() => {
                     const target = proofLightboxReq;
                     setProofLightboxReq(null);
+                    setCashInReviewError(null);
                     setApproveCashInModal(target);
                     setApproveCashInNote('');
                   }}

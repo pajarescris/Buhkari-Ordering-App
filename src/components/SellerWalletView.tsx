@@ -29,6 +29,8 @@ import {
   DEFAULT_WALLET_SETTINGS,
   computePendingCodSummaryForSeller,
   formatPesoAmount,
+  generateWithdrawalIdempotencyKey,
+  getKycWithdrawalMessage,
   getWalletTimestampMs,
   resolveSellerEffectiveCommissionRate,
   roundPeso,
@@ -54,6 +56,7 @@ import {
 import type {
   CashInRequest,
   GcashPaymentSettings,
+  KycVerificationStatus,
   MarketplaceStore,
   Order,
   SellerCommissionConfig,
@@ -204,6 +207,8 @@ export function SellerWalletView({
   const [proofImageUrl, setProofImageUrl] = useState('');
   const [uploadingProof, setUploadingProof] = useState(false);
   const [submittingCashIn, setSubmittingCashIn] = useState(false);
+  const [cashInModalError, setCashInModalError] = useState<string | null>(null);
+  const [cashInProofUploadedNote, setCashInProofUploadedNote] = useState<string | null>(null);
 
   // Earning -> Top-Up Transfer state
   const [transferAmount, setTransferAmount] = useState('');
@@ -218,6 +223,7 @@ export function SellerWalletView({
   const [withdrawModalOpen, setWithdrawModalOpen] = useState(false);
   const [withdrawAmount, setWithdrawAmount] = useState('');
   const [withdrawMethod, setWithdrawMethod] = useState<WithdrawalMethod>('gcash');
+  const [withdrawIdempotencyKey, setWithdrawIdempotencyKey] = useState('');
   const [submittingWithdraw, setSubmittingWithdraw] = useState(false);
 
   // Payout account & KYC form state
@@ -281,12 +287,30 @@ export function SellerWalletView({
   // Deep-link from Featured Menu "Cash In Now" button
   useEffect(() => {
     if (!initialOpenCashIn) return;
-    setCashInMode('gcash');
-    setCashInRefNumber(generateCashInReferenceNumber());
-    setTransferConfirmStep(false);
-    setCashInModalOpen(true);
+    if (store.approvalStatus === 'APPROVED' && store.isActive && (!wallet || wallet.walletStatus === 'active')) {
+      setCashInMode('gcash');
+      setCashInRefNumber(generateCashInReferenceNumber());
+      setCashInAmount('');
+      setGcashPaymentRef('');
+      setGcashPaymentDate(new Date().toISOString().slice(0, 10));
+      setProofImageUrl('');
+      setCashInProofUploadedNote(null);
+      setCashInModalError(null);
+      setTransferAmount('');
+      setTransferConfirmStep(false);
+      setTransferIdempotencyKey(generateWalletTransferIdempotencyKey(sellerUid));
+      setCashInModalOpen(true);
+    } else {
+      onNotify(
+        wallet?.walletStatus === 'suspended'
+          ? `Your wallet is currently suspended.${wallet.suspensionReason ? ` ${wallet.suspensionReason}` : ''}`
+          : 'Your store must be approved and active to Cash In.',
+        'err'
+      );
+    }
     onConsumeOpenCashIn?.();
-  }, [initialOpenCashIn, onConsumeOpenCashIn]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialOpenCashIn]);
 
   const activePendingCount = useMemo(
     () => withdrawals.filter((w) => w.status === 'pending' || w.status === 'processing').length,
@@ -396,6 +420,8 @@ export function SellerWalletView({
     setGcashPaymentRef('');
     setGcashPaymentDate(new Date().toISOString().slice(0, 10));
     setProofImageUrl('');
+    setCashInProofUploadedNote(null);
+    setCashInModalError(null);
     setTransferAmount('');
     setTransferConfirmStep(false);
     setTransferIdempotencyKey(generateWalletTransferIdempotencyKey(sellerUid));
@@ -406,13 +432,18 @@ export function SellerWalletView({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    setCashInModalError(null);
+    setCashInProofUploadedNote(null);
     setUploadingProof(true);
     try {
       const url = await uploadCashInProofImage(file);
       setProofImageUrl(url);
+      setCashInProofUploadedNote('Receipt uploaded. Enter your details and tap Submit Payment Proof.');
       onNotify('GCash payment receipt uploaded. Enter your reference number and submit.', 'ok');
     } catch (err) {
-      onNotify(formatUserFriendlyError(err), 'err');
+      const msg = formatUserFriendlyError(err);
+      setCashInModalError(msg);
+      onNotify(msg, 'err');
     } finally {
       setUploadingProof(false);
     }
@@ -420,13 +451,39 @@ export function SellerWalletView({
 
   const handleSubmitManualCashIn = async (e: FormEvent) => {
     e.preventDefault();
+    setCashInModalError(null);
     const numericAmount = roundPeso(Number(cashInAmount));
     if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      onNotify('Please enter a valid cash-in amount.', 'err');
+      const msg = 'Please enter a valid cash-in amount.';
+      setCashInModalError(msg);
+      onNotify(msg, 'err');
+      return;
+    }
+    if (
+      numericAmount < gcashSettings.minCashInAmount ||
+      numericAmount > gcashSettings.maxCashInAmount
+    ) {
+      const msg = `Cash-In amount must be between ${formatPesoAmount(gcashSettings.minCashInAmount)} and ${formatPesoAmount(gcashSettings.maxCashInAmount)}.`;
+      setCashInModalError(msg);
+      onNotify(msg, 'err');
+      return;
+    }
+    if (gcashPaymentRef.trim().length < 4) {
+      const msg = 'Please enter your valid GCash payment reference number (at least 4 characters).';
+      setCashInModalError(msg);
+      onNotify(msg, 'err');
+      return;
+    }
+    if (gcashPaymentDate.trim().length < 4) {
+      const msg = 'Please select the date of your GCash payment.';
+      setCashInModalError(msg);
+      onNotify(msg, 'err');
       return;
     }
     if (!proofImageUrl) {
-      onNotify('Please upload a clear screenshot of your GCash payment receipt first.', 'err');
+      const msg = 'Please upload a clear screenshot of your GCash payment receipt first.';
+      setCashInModalError(msg);
+      onNotify(msg, 'err');
       return;
     }
     setSubmittingCashIn(true);
@@ -443,13 +500,17 @@ export function SellerWalletView({
         gcashSettings,
       });
       setCashInModalOpen(false);
+      setCashInModalError(null);
+      setCashInProofUploadedNote(null);
       setSubTab('cash_in_history');
       onNotify(
         `Cash-In request ${res.referenceNumber} for ${formatPesoAmount(numericAmount)} submitted! Pending Admin verification before crediting Top-Up Balance.`,
         'ok'
       );
     } catch (err) {
-      onNotify(formatUserFriendlyError(err), 'err');
+      const msg = formatUserFriendlyError(err);
+      setCashInModalError(msg);
+      onNotify(msg, 'err');
     } finally {
       setSubmittingCashIn(false);
     }
@@ -461,8 +522,31 @@ export function SellerWalletView({
     numericTransferAmount > 0 &&
     numericTransferAmount <= withdrawableNow;
 
+  const handleReviewEarningTransfer = () => {
+    setCashInModalError(null);
+    if (!Number.isFinite(numericTransferAmount) || numericTransferAmount <= 0) {
+      setCashInModalError('Please enter a transfer amount greater than ₱0.00.');
+      return;
+    }
+    if (numericTransferAmount > withdrawableNow) {
+      setCashInModalError(
+        `Amount exceeds your transferable Earning Balance (${formatPesoAmount(withdrawableNow)}).`
+      );
+      return;
+    }
+    setTransferIdempotencyKey(generateWalletTransferIdempotencyKey(sellerUid));
+    setTransferConfirmStep(true);
+  };
+
   const handleConfirmEarningTransfer = async () => {
-    if (!transferValid || submittingTransfer) return;
+    if (submittingTransfer) return;
+    if (!transferValid) {
+      setCashInModalError(
+        `Enter a valid amount up to ${formatPesoAmount(withdrawableNow)} to transfer.`
+      );
+      return;
+    }
+    setCashInModalError(null);
     setSubmittingTransfer(true);
     try {
       const res = await transferSellerEarningToTopUp({
@@ -474,6 +558,7 @@ export function SellerWalletView({
       setCashInModalOpen(false);
       setTransferConfirmStep(false);
       setTransferAmount('');
+      setCashInModalError(null);
       setSubTab('transactions');
       setTxFilter('transfers');
       onNotify(
@@ -481,7 +566,9 @@ export function SellerWalletView({
         'ok'
       );
     } catch (err) {
-      onNotify(formatUserFriendlyError(err), 'err');
+      const msg = formatUserFriendlyError(err);
+      setCashInModalError(msg);
+      onNotify(msg, 'err');
     } finally {
       setSubmittingTransfer(false);
     }
@@ -496,7 +583,28 @@ export function SellerWalletView({
     }
   };
 
+  const kycStatus: KycVerificationStatus = payoutAccount?.kycStatus || 'not_submitted';
+  const isKycVerified = kycStatus === 'verified';
+  const kycMeta = KYC_STATUS_META[kycStatus];
+  const kycStatusMessage = getKycWithdrawalMessage(kycStatus);
+
+  // Immediately close Withdraw modal if Admin rejects or revokes KYC in real time
+  useEffect(() => {
+    if (withdrawModalOpen && !isKycVerified) {
+      setWithdrawModalOpen(false);
+      onNotify(getKycWithdrawalMessage(kycStatus), 'err');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [withdrawModalOpen, isKycVerified, kycStatus]);
+
   const handleOpenWithdrawModal = () => {
+    if (!isKycVerified) {
+      onNotify(kycStatusMessage, 'err');
+      if (kycStatus === 'not_submitted' || kycStatus === 'rejected') {
+        setSubTab('payout_settings');
+      }
+      return;
+    }
     if (!wallet || !walletIsActive) {
       onNotify(
         wallet?.walletStatus === 'suspended'
@@ -519,11 +627,16 @@ export function SellerWalletView({
         : 'bank_transfer';
     setWithdrawMethod(preferred);
     setWithdrawAmount(withdrawableNow > 0 ? String(Math.min(withdrawableNow, settings.maxWithdrawalAmount)) : '');
+    setWithdrawIdempotencyKey(generateWithdrawalIdempotencyKey(sellerUid));
     setWithdrawModalOpen(true);
   };
 
   const handleSubmitWithdrawal = async (e: FormEvent) => {
     e.preventDefault();
+    if (!isKycVerified) {
+      onNotify(kycStatusMessage, 'err');
+      return;
+    }
     if (!wallet) return;
     const numericAmount = roundPeso(Number(withdrawAmount));
     if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
@@ -542,9 +655,11 @@ export function SellerWalletView({
         requestedAmount: numericAmount,
         withdrawalMethod: withdrawMethod,
         existingPendingRequests: withdrawals,
+        idempotencyKey: withdrawIdempotencyKey || generateWithdrawalIdempotencyKey(sellerUid),
       });
       setWithdrawModalOpen(false);
       setWithdrawAmount('');
+      setWithdrawIdempotencyKey('');
       setSubTab('withdrawals');
       onNotify(
         `Withdrawal request ${requestId} for ${formatPesoAmount(numericAmount)} submitted for Admin approval.`,
@@ -603,9 +718,6 @@ export function SellerWalletView({
     }
   };
 
-  const isKycVerified = payoutAccount?.kycStatus === 'verified';
-  const kycMeta = KYC_STATUS_META[payoutAccount?.kycStatus || 'not_submitted'];
-
   return (
     <div className="space-y-6">
       {/* Header Row */}
@@ -651,15 +763,6 @@ export function SellerWalletView({
             <PlusCircle className="w-4 h-4" />
             <span>Cash In</span>
           </button>
-          <button
-            type="button"
-            disabled={!walletIsActive || withdrawableNow < settings.minWithdrawalAmount}
-            onClick={handleOpenWithdrawModal}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#991B1B] hover:bg-[#B91C1C] disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold text-white flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <ArrowUpRight className="w-4 h-4" />
-            <span>Withdraw Funds</span>
-          </button>
         </div>
       </div>
 
@@ -673,7 +776,7 @@ export function SellerWalletView({
             </p>
             <p className="text-red-200/90">
               Withdrawals and transfers are currently paused.{' '}
-              {wallet.suspensionReason || 'Please contact BUHKARI HOUSE Admin for review.'}
+              {wallet.suspensionReason || 'Please contact Bailen Food Hub Admin for review.'}
             </p>
           </div>
         </div>
@@ -715,16 +818,82 @@ export function SellerWalletView({
                 : `Withdrawable · Limits ${formatPesoAmount(settings.minWithdrawalAmount)}–${formatPesoAmount(settings.maxWithdrawalAmount)}`}
             </p>
           </div>
-          {withdrawableNow > 0 && canCashIn && (
+          <div className="mt-3 space-y-2">
             <button
               type="button"
-              onClick={() => handleOpenCashInModal('earning_transfer')}
-              className="mt-3 w-full py-1.5 px-2.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center justify-center gap-1.5 transition-colors"
+              disabled={!isKycVerified || !walletIsActive || withdrawableNow < settings.minWithdrawalAmount}
+              onClick={handleOpenWithdrawModal}
+              title={
+                !isKycVerified
+                  ? kycStatusMessage
+                  : !walletIsActive
+                  ? 'Wallet must be active to withdraw'
+                  : withdrawableNow < settings.minWithdrawalAmount
+                  ? `Minimum withdrawable balance is ${formatPesoAmount(settings.minWithdrawalAmount)}`
+                  : 'Withdraw from your available Earning Balance'
+              }
+              className="w-full min-h-[38px] py-2 px-3 rounded-xl bg-[#991B1B] hover:bg-[#B91C1C] disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold text-white flex items-center justify-center gap-1.5 transition-colors"
             >
-              <ArrowRightLeft className="w-3.5 h-3.5" />
-              <span>Transfer to Top-Up Balance</span>
+              {isKycVerified ? (
+                <ArrowUpRight className="w-4 h-4" />
+              ) : (
+                <Lock className="w-3.5 h-3.5" />
+              )}
+              <span>Withdraw Funds</span>
             </button>
-          )}
+
+            <div
+              className={`rounded-lg border px-2.5 py-2 text-[11px] leading-snug space-y-1.5 ${
+                kycStatus === 'verified'
+                  ? 'border-emerald-500/30 bg-emerald-950/25 text-emerald-200'
+                  : kycStatus === 'pending'
+                  ? 'border-amber-500/35 bg-amber-950/25 text-amber-200'
+                  : kycStatus === 'rejected'
+                  ? 'border-red-500/40 bg-red-950/30 text-red-200'
+                  : 'border-zinc-700/80 bg-zinc-900/70 text-zinc-300'
+              }`}
+            >
+              <div className="flex items-start gap-1.5">
+                {kycStatus === 'verified' ? (
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                ) : kycStatus === 'pending' ? (
+                  <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                ) : (
+                  <ShieldAlert
+                    className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                      kycStatus === 'rejected' ? 'text-red-400' : 'text-amber-400'
+                    }`}
+                  />
+                )}
+                <span>{kycStatusMessage}</span>
+              </div>
+              {kycStatus === 'rejected' && payoutAccount?.kycRejectionReason && (
+                <p className="text-[10px] text-red-300/90 pl-5">
+                  Admin remarks: {payoutAccount.kycRejectionReason}
+                </p>
+              )}
+              {(kycStatus === 'not_submitted' || kycStatus === 'rejected') && (
+                <button
+                  type="button"
+                  onClick={() => setSubTab('payout_settings')}
+                  className="ml-5 text-[11px] font-bold text-amber-300 hover:text-amber-200 underline underline-offset-2"
+                >
+                  {kycStatus === 'rejected' ? 'Resubmit KYC Documents' : 'Complete KYC Verification'}
+                </button>
+              )}
+            </div>
+
+            {withdrawableNow > 0 && canCashIn && (
+              <button
+                type="button"
+                onClick={() => handleOpenCashInModal('earning_transfer')}
+                className="w-full py-1.5 px-2.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5" />
+                <span>Transfer to Top-Up Balance</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {/* 2. TOP-UP BALANCE (Non-withdrawable · Featured Menu Promotions Only) */}
@@ -1358,7 +1527,7 @@ export function SellerWalletView({
               <div>
                 <h3 className="text-base font-bold text-white">Registered Payout Accounts</h3>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Protected payout details visible only to you and verified BUHKARI HOUSE Admins.
+                  Protected payout details visible only to you and verified Bailen Food Hub Admins.
                 </p>
               </div>
               {isKycVerified && (
@@ -1593,7 +1762,7 @@ export function SellerWalletView({
               <div>
                 <h3 className="font-serif text-lg font-bold text-white">Withdraw Funds</h3>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Submitted requests are verified and released by BUHKARI HOUSE Admin.
+                  Submitted requests are verified and released by Bailen Food Hub Admin.
                 </p>
               </div>
               <button
@@ -1632,13 +1801,15 @@ export function SellerWalletView({
               </p>
             </div>
 
-            {settings.requireKycForWithdrawal && payoutAccount?.kycStatus !== 'verified' && (
+            {isKycVerified ? (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/25 p-3 text-xs text-emerald-200 flex items-start gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>{kycStatusMessage}</span>
+              </div>
+            ) : (
               <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3 text-xs text-amber-200 flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>
-                  Admin KYC verification is required before withdrawing. Upload your ID under Payout
-                  Accounts &amp; KYC.
-                </span>
+                <span>{kycStatusMessage}</span>
               </div>
             )}
 
@@ -1728,10 +1899,7 @@ export function SellerWalletView({
                 </button>
                 <button
                   type="submit"
-                  disabled={
-                    submittingWithdraw ||
-                    (settings.requireKycForWithdrawal && payoutAccount?.kycStatus !== 'verified')
-                  }
+                  disabled={submittingWithdraw || !isKycVerified}
                   className="min-h-[44px] px-5 py-2 rounded-xl bg-[#991B1B] hover:bg-[#B91C1C] disabled:opacity-50 text-xs font-bold text-white flex items-center gap-1.5"
                 >
                   {submittingWithdraw && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -1773,6 +1941,7 @@ export function SellerWalletView({
                 onClick={() => {
                   setCashInMode('gcash');
                   setTransferConfirmStep(false);
+                  setCashInModalError(null);
                 }}
                 className={`py-2.5 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
                   cashInMode === 'gcash'
@@ -1788,6 +1957,7 @@ export function SellerWalletView({
                 onClick={() => {
                   setCashInMode('earning_transfer');
                   setTransferConfirmStep(false);
+                  setCashInModalError(null);
                 }}
                 className={`py-2.5 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
                   cashInMode === 'earning_transfer'
@@ -1816,11 +1986,11 @@ export function SellerWalletView({
                   </div>
                 ) : (
                   <form onSubmit={handleSubmitManualCashIn} className="space-y-4">
-                    {/* Official Buhkari House GCash Receiving Details */}
+                    {/* Official Bailen Food Hub GCash Receiving Details */}
                     <div className="rounded-xl border border-sky-500/35 bg-sky-950/20 p-4 space-y-3">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-bold uppercase tracking-wider text-sky-300">
-                          Official Buhkari House GCash Account
+                          Official Bailen Food Hub GCash Account
                         </span>
                         <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-amber-300">
                           {cashInRefNumber}
@@ -1889,7 +2059,10 @@ export function SellerWalletView({
                         max={gcashSettings.maxCashInAmount}
                         required
                         value={cashInAmount}
-                        onChange={(e) => setCashInAmount(e.target.value)}
+                        onChange={(e) => {
+                          setCashInAmount(e.target.value);
+                          setCashInModalError(null);
+                        }}
                         placeholder={`Enter amount (min ₱${gcashSettings.minCashInAmount})`}
                         className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-sm font-mono font-bold text-white focus:outline-none focus:border-amber-500 tabular-nums"
                       />
@@ -1904,7 +2077,10 @@ export function SellerWalletView({
                             <button
                               key={preset}
                               type="button"
-                              onClick={() => setCashInAmount(String(preset))}
+                              onClick={() => {
+                                setCashInAmount(String(preset));
+                                setCashInModalError(null);
+                              }}
                               className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-mono font-semibold text-amber-300"
                             >
                               +₱{preset.toLocaleString()}
@@ -1925,7 +2101,10 @@ export function SellerWalletView({
                           minLength={4}
                           maxLength={80}
                           value={gcashPaymentRef}
-                          onChange={(e) => setGcashPaymentRef(e.target.value)}
+                          onChange={(e) => {
+                            setGcashPaymentRef(e.target.value);
+                            setCashInModalError(null);
+                          }}
                           placeholder="e.g., 9012 3456 7890"
                           className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-xs font-mono text-white focus:outline-none focus:border-amber-500"
                         />
@@ -1938,7 +2117,10 @@ export function SellerWalletView({
                           type="date"
                           required
                           value={gcashPaymentDate}
-                          onChange={(e) => setGcashPaymentDate(e.target.value)}
+                          onChange={(e) => {
+                            setGcashPaymentDate(e.target.value);
+                            setCashInModalError(null);
+                          }}
                           className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-xs text-white focus:outline-none focus:border-amber-500"
                         />
                       </div>
@@ -1958,6 +2140,12 @@ export function SellerWalletView({
                           />
                         </div>
                       )}
+                      {cashInProofUploadedNote && proofImageUrl && (
+                        <p className="text-[11px] text-emerald-300 flex items-center gap-1.5">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>{cashInProofUploadedNote}</span>
+                        </p>
+                      )}
                       <label className="min-h-[44px] w-full px-4 py-2.5 rounded-xl border border-dashed border-zinc-700 hover:border-amber-400/70 bg-zinc-950 text-xs font-semibold text-zinc-200 flex items-center justify-center gap-2 cursor-pointer">
                         {uploadingProof ? (
                           <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
@@ -1973,7 +2161,7 @@ export function SellerWalletView({
                         </span>
                         <input
                           type="file"
-                          accept="image/jpeg,image/png,image/webp"
+                          accept="image/*"
                           className="hidden"
                           onChange={(e) => void handleUploadCashInProof(e)}
                           disabled={uploadingProof}
@@ -1981,10 +2169,17 @@ export function SellerWalletView({
                       </label>
                     </div>
 
+                    {cashInModalError && (
+                      <div className="rounded-xl border border-red-500/45 bg-red-950/45 px-3.5 py-2.5 text-xs text-red-200 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                        <span>{cashInModalError}</span>
+                      </div>
+                    )}
+
                     <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-[11px] text-zinc-400 flex items-start gap-2">
                       <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                       <span>
-                        Your Top-Up Balance is credited only after a verified Buhkari House Admin
+                        Your Top-Up Balance is credited only after a verified Bailen Food Hub Admin
                         reviews your GCash receipt and approves the request.
                       </span>
                     </div>
@@ -1999,7 +2194,7 @@ export function SellerWalletView({
                       </button>
                       <button
                         type="submit"
-                        disabled={submittingCashIn || uploadingProof || !proofImageUrl}
+                        disabled={submittingCashIn || uploadingProof}
                         className="min-h-[44px] px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-bold text-zinc-950 flex items-center gap-1.5"
                       >
                         {submittingCashIn && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -2055,7 +2250,10 @@ export function SellerWalletView({
                         </label>
                         <button
                           type="button"
-                          onClick={() => setTransferAmount(String(withdrawableNow))}
+                          onClick={() => {
+                            setTransferAmount(String(withdrawableNow));
+                            setCashInModalError(null);
+                          }}
                           className="text-[11px] font-bold text-emerald-400 hover:underline"
                         >
                           Use Full ({formatPesoAmount(withdrawableNow)})
@@ -2067,7 +2265,10 @@ export function SellerWalletView({
                         min={1}
                         max={withdrawableNow}
                         value={transferAmount}
-                        onChange={(e) => setTransferAmount(e.target.value)}
+                        onChange={(e) => {
+                          setTransferAmount(e.target.value);
+                          setCashInModalError(null);
+                        }}
                         placeholder="Enter amount to transfer"
                         className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-sm font-mono font-bold text-white focus:outline-none focus:border-emerald-500 tabular-nums"
                       />
@@ -2078,7 +2279,10 @@ export function SellerWalletView({
                             <button
                               key={preset}
                               type="button"
-                              onClick={() => setTransferAmount(String(preset))}
+                              onClick={() => {
+                                setTransferAmount(String(preset));
+                                setCashInModalError(null);
+                              }}
                               className="px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] font-mono font-semibold text-emerald-300"
                             >
                               ₱{preset.toLocaleString()}
@@ -2092,6 +2296,13 @@ export function SellerWalletView({
                         Amount exceeds your transferable Earning Balance (
                         {formatPesoAmount(withdrawableNow)}).
                       </p>
+                    )}
+
+                    {cashInModalError && (
+                      <div className="rounded-xl border border-red-500/45 bg-red-950/45 px-3.5 py-2.5 text-xs text-red-200 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                        <span>{cashInModalError}</span>
+                      </div>
                     )}
 
                     <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-3 text-[11px] text-amber-200">
@@ -2110,12 +2321,8 @@ export function SellerWalletView({
                       </button>
                       <button
                         type="button"
-                        disabled={!transferValid}
-                        onClick={() => {
-                          setTransferIdempotencyKey(generateWalletTransferIdempotencyKey(sellerUid));
-                          setTransferConfirmStep(true);
-                        }}
-                        className="min-h-[44px] px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-xs font-bold text-zinc-950 flex items-center gap-1.5"
+                        onClick={handleReviewEarningTransfer}
+                        className="min-h-[44px] px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-xs font-bold text-zinc-950 flex items-center gap-1.5"
                       >
                         <ArrowRightLeft className="w-3.5 h-3.5" />
                         <span>Review Transfer</span>
@@ -2159,11 +2366,21 @@ export function SellerWalletView({
                       </p>
                     </div>
 
+                    {cashInModalError && (
+                      <div className="rounded-xl border border-red-500/45 bg-red-950/45 px-3.5 py-2.5 text-xs text-red-200 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                        <span>{cashInModalError}</span>
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-end gap-2">
                       <button
                         type="button"
                         disabled={submittingTransfer}
-                        onClick={() => setTransferConfirmStep(false)}
+                        onClick={() => {
+                          setTransferConfirmStep(false);
+                          setCashInModalError(null);
+                        }}
                         className="min-h-[44px] px-4 py-2 rounded-xl border border-zinc-700 text-xs font-semibold text-zinc-300 hover:text-white"
                       >
                         Back

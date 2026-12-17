@@ -104,6 +104,15 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function hasValidAuthenticatedCustomerOrStaffSession(
+  firebaseUser: User | null
+): firebaseUser is User {
+  if (!firebaseUser || firebaseUser.isAnonymous) return false;
+  return Boolean(
+    firebaseUser.email || firebaseUser.phoneNumber || firebaseUser.providerData.length > 0
+  );
+}
+
 function isRecentlyCreatedFirebaseUser(firebaseUser: User | null): boolean {
   const creationTime = firebaseUser?.metadata?.creationTime;
   if (!creationTime) return false;
@@ -111,6 +120,8 @@ function isRecentlyCreatedFirebaseUser(firebaseUser: User | null): boolean {
   if (!Number.isFinite(createdMs)) return false;
   return Math.abs(Date.now() - createdMs) <= 2 * 60 * 1000;
 }
+
+const inflightProfileSyncByUid = new Map<string, Promise<{ welcome_message_shown: boolean }>>();
 
 async function syncCustomerProfileToFirestore(params: {
   uid: string;
@@ -120,56 +131,75 @@ async function syncCustomerProfileToFirestore(params: {
   photoURL?: string;
   isNewRegistration?: boolean;
 }): Promise<{ welcome_message_shown: boolean }> {
-  try {
-    const userRef = doc(db, 'users', params.uid);
-    const snap = await getDoc(userRef);
-    const cleanName = params.displayName.trim().slice(0, FIELD_LIMITS.displayName) || 'Customer';
-    const cleanEmail = params.email.trim().toLowerCase().slice(0, FIELD_LIMITS.email);
-    const cleanMobile = params.mobileNumber.trim().slice(0, FIELD_LIMITS.mobileNumber);
-    const cleanPhoto = (params.photoURL || '').trim().slice(0, 500);
-
-    if (!snap.exists()) {
-      // Newly registered accounts default to welcome_message_shown = false so the welcome
-      // message appears once; legacy accounts backfilled on login default to true.
-      const welcomeShown = params.isNewRegistration ? false : true;
-      await setDoc(userRef, {
-        uid: params.uid,
-        displayName: cleanName,
-        email: cleanEmail,
-        mobileNumber: cleanMobile,
-        role: 'customer',
-        accountStatus: 'active',
-        welcome_message_shown: welcomeShown,
-        ...(cleanPhoto ? { photoURL: cleanPhoto } : {}),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      return { welcome_message_shown: welcomeShown };
-    } else {
-      const existingData = snap.data() as Record<string, unknown>;
-      const existingWelcomeShown =
-        typeof existingData.welcome_message_shown === 'boolean'
-          ? existingData.welcome_message_shown
-          : true;
-      const patch: Record<string, unknown> = {
-        displayName: cleanName,
-        mobileNumber: cleanMobile,
-        updatedAt: serverTimestamp(),
-      };
-      if (cleanEmail && existingData.email !== cleanEmail) {
-        patch.email = cleanEmail;
-      }
-      if (cleanPhoto && existingData.photoURL !== cleanPhoto) {
-        patch.photoURL = cleanPhoto;
-      }
-      await updateDoc(userRef, patch);
-      return { welcome_message_shown: existingWelcomeShown };
-    }
-  } catch (err) {
-    // Firestore sync is secondary to Firebase Auth & Cloud SQL — log clearly without breaking login
-    console.warn('Firestore customer profile sync note:', err);
-    return { welcome_message_shown: params.isNewRegistration ? false : true };
+  const existingInflight = inflightProfileSyncByUid.get(params.uid);
+  if (existingInflight) {
+    return existingInflight;
   }
+
+  const runSync = (async () => {
+    try {
+      const userRef = doc(db, 'users', params.uid);
+      const snap = await getDoc(userRef);
+      const cleanName = params.displayName.trim().slice(0, FIELD_LIMITS.displayName) || 'Customer';
+      const cleanEmail = params.email.trim().toLowerCase().slice(0, FIELD_LIMITS.email);
+      const cleanMobile = params.mobileNumber.trim().slice(0, FIELD_LIMITS.mobileNumber);
+      const cleanPhoto = (params.photoURL || '').trim().slice(0, 500);
+
+      if (!snap.exists()) {
+        // Newly registered accounts default to welcome_message_shown = false so the welcome
+        // message appears once; legacy accounts backfilled on login default to true.
+        const welcomeShown = params.isNewRegistration ? false : true;
+        await setDoc(userRef, {
+          uid: params.uid,
+          displayName: cleanName,
+          email: cleanEmail,
+          mobileNumber: cleanMobile,
+          role: 'customer',
+          accountStatus: 'active',
+          welcome_message_shown: welcomeShown,
+          ...(cleanPhoto ? { photoURL: cleanPhoto } : {}),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return { welcome_message_shown: welcomeShown };
+      } else {
+        const existingData = snap.data() as Record<string, unknown>;
+        const existingWelcomeShown =
+          typeof existingData.welcome_message_shown === 'boolean'
+            ? existingData.welcome_message_shown
+            : true;
+        const existingName =
+          typeof existingData.displayName === 'string' ? existingData.displayName.trim() : '';
+        const existingMobile =
+          typeof existingData.mobileNumber === 'string' ? existingData.mobileNumber.trim() : '';
+        const resolvedName =
+          existingName && existingName !== 'Customer' ? existingName : cleanName;
+        const resolvedMobile = existingMobile || cleanMobile;
+        const patch: Record<string, unknown> = {
+          displayName: resolvedName,
+          mobileNumber: resolvedMobile,
+          updatedAt: serverTimestamp(),
+        };
+        if (cleanEmail && existingData.email !== cleanEmail) {
+          patch.email = cleanEmail;
+        }
+        if (cleanPhoto && existingData.photoURL !== cleanPhoto) {
+          patch.photoURL = cleanPhoto;
+        }
+        await updateDoc(userRef, patch);
+        return { welcome_message_shown: existingWelcomeShown };
+      }
+    } catch (err) {
+      // Firestore sync is secondary to Firebase Auth & Cloud SQL — log clearly without breaking login
+      console.warn('Firestore customer profile sync note:', err);
+      return { welcome_message_shown: params.isNewRegistration ? false : true };
+    } finally {
+      inflightProfileSyncByUid.delete(params.uid);
+    }
+  })();
+
+  inflightProfileSyncByUid.set(params.uid, runSync);
+  return runSync;
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -187,7 +217,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const registrationInFlightRef = useRef(false);
   const nativeSocialInitRef = useRef<Promise<void> | null>(null);
 
-  const ensureNativeGoogleAuthInitialized = useCallback(async () => {
+  const ensureNativeSocialAuthInitialized = useCallback(async () => {
     if (!Capacitor.isNativePlatform()) return;
     if (!nativeSocialInitRef.current) {
       const webClientId = (firebaseConfig.oAuthClientId || '').trim();
@@ -295,7 +325,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       setUser(firebaseUser);
-      if (!firebaseUser || (!firebaseUser.email && !firebaseUser.phoneNumber)) {
+      if (!hasValidAuthenticatedCustomerOrStaffSession(firebaseUser)) {
         setProfile(null);
         setSqlRiderProfile(null);
         setFirestoreRiderProfile(null);
@@ -307,6 +337,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (firebaseUser.email) {
         setRiderProfileLoading(true);
+      } else {
+        setFirestoreRiderProfile(null);
+        setRiderProfileLoading(false);
       }
 
       try {
@@ -425,9 +458,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signInWithGoogle = async () => {
     setAuthError(null);
     try {
-      await setPersistence(auth, browserLocalPersistence);
       if (Capacitor.isNativePlatform()) {
-        await ensureNativeGoogleAuthInitialized();
+        await setPersistence(auth, browserLocalPersistence);
+        await ensureNativeSocialAuthInitialized();
         const response = await SocialLogin.login({
           provider: 'google',
           options: {},
@@ -812,7 +845,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       if (Capacitor.isNativePlatform()) {
         await SocialLogin.logout({ provider: 'google' }).catch(() => {
-          // Ignore if user signed in with email/password rather than Google
+          // Ignore if user signed in with another provider
         });
       }
       await firebaseSignOut(auth);

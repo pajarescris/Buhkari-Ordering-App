@@ -202,7 +202,11 @@ export function normalizeFirestoreOrder(docId: string, raw: Record<string, unkno
     orderNumber: String(raw.orderNumber || ''),
     idempotencyKey: String(raw.idempotencyKey || docId),
     storeId: String(raw.storeId || FLAGSHIP_STORE_ID),
-    storeName: String(raw.storeName || FLAGSHIP_STORE_NAME),
+    storeName:
+      String(raw.storeId || FLAGSHIP_STORE_ID) === FLAGSHIP_STORE_ID &&
+      (!raw.storeName || /^buhkari/i.test(String(raw.storeName).trim()))
+        ? FLAGSHIP_STORE_NAME
+        : String(raw.storeName || FLAGSHIP_STORE_NAME),
     storeOwnerUid: String(raw.storeOwnerUid || ''),
     customerId: String(raw.customerId || ''),
     customerName: String(raw.customerName || deliveryAddress.fullName || 'Customer'),
@@ -1072,7 +1076,7 @@ export async function customerCancelPendingOrderInFirestore(params: {
         throw new Error(
           current.status === 'cancelled'
             ? 'This order has already been cancelled.'
-            : 'This order has already been confirmed by BUHKARI HOUSE and can no longer be cancelled.'
+            : 'This order has already been confirmed by Bailen Food Hub and can no longer be cancelled.'
         );
       }
 
@@ -1333,7 +1337,7 @@ export async function adminResolveDeliveryIssueInFirestore(order: Order): Promis
       ...(order.statusHistory || []),
       {
         status: order.status,
-        note: 'Delivery issue reviewed and marked resolved by BUHKARI HOUSE admin',
+        note: 'Delivery issue reviewed and marked resolved by Bailen Food Hub admin',
         timestampMs: nowMs,
         actorRole: 'admin',
       },

@@ -147,12 +147,14 @@ export function resolveSellerPickupDetails(
   const storeId = liveStore?.storeId || order.storeId || FLAGSHIP_STORE_ID;
   const isFlagship = storeId === FLAGSHIP_STORE_ID;
 
-  const storeName =
-    (liveStore?.name || order.storeName || (isFlagship ? FLAGSHIP_STORE_NAME : 'Partner Store')).trim();
+  const storeName = (
+    liveStore?.name ||
+    (isFlagship ? FLAGSHIP_STORE_NAME : order.storeName || 'Partner Store')
+  ).trim();
   const storeLogoUrl =
     (liveStore?.logoUrl || (isFlagship ? BRAND_LOGO_URL : '')).trim();
   const sellerName =
-    (liveStore?.ownerName || (isFlagship ? 'BUHKARI HOUSE Kitchen Dispatch' : '')).trim();
+    (liveStore?.ownerName || (isFlagship ? 'Bailen Food Hub Kitchen Dispatch' : '')).trim();
   const sellerPhone = (liveStore?.ownerPhone || '').trim();
 
   const barangay = (liveStore?.barangay || (isFlagship ? 'Poblacion I' : '')).trim();
@@ -538,7 +540,7 @@ export function buildRiderStageNotificationCopy(params: {
         canonicalOrderStatus: 'delivered',
         dedupeSuffix: 'delivered',
         customerTitle: `Order Successfully Delivered!`,
-        customerMessage: `Your order (${orderNum}) from ${storeName} has been successfully delivered by ${rider.fullName}. Thank you for ordering with Buhkari Food Hub!`,
+        customerMessage: `Your order (${orderNum}) from ${storeName} has been successfully delivered by ${rider.fullName}. Thank you for ordering with Bailen Food Hub!`,
         sellerTitle: `Order Successfully Delivered · ${orderNum}`,
         sellerMessage: `Order ${orderNum} was successfully delivered to ${order.customerName || 'the customer'} by rider ${rider.fullName}.`,
       };

@@ -1,4 +1,4 @@
-name: Build Android APK (BUHKARI HOUSE)
+name: Build Android APK (Bailen Food Hub)
 
 on:
   push:
@@ -206,9 +206,9 @@ jobs:
           BUILD_TYPE: ${{ github.event.inputs.build_type || 'debug' }}
         run: |
           mkdir -p apk-output
-          PREFIX="buhkari-house"
+          PREFIX="bailen-food-hub"
           if [ "$TARGET" = "rider" ]; then
-            PREFIX="buhkari-rider"
+            PREFIX="bailen-rider"
           fi
           if [ "$BUILD_TYPE" = "debug" ]; then
             cp android/app/build/outputs/apk/debug/app-debug.apk "apk-output/${PREFIX}-debug-v1.0.${GITHUB_RUN_NUMBER}.apk"
@@ -253,6 +253,6 @@ jobs:
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: buhkari-${{ matrix.target }}-${{ github.event.inputs.build_type || 'debug' }}-apk
+          name: bailen-food-hub-${{ matrix.target }}-${{ github.event.inputs.build_type || 'debug' }}-apk
           path: apk-output/*.apk
           retention-days: 30

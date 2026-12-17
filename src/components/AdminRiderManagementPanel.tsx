@@ -564,7 +564,7 @@ export function AdminRiderManagementPanel({
                 type="email"
                 disabled={Boolean(editingRider)}
                 maxLength={FIELD_LIMITS.email}
-                placeholder="rider@buhkarihouse.com"
+                placeholder="rider@bailenfoodhub.com"
                 value={riderForm.email}
                 onChange={(e) => setRiderForm((f) => ({ ...f, email: e.target.value }))}
                 className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm disabled:bg-zinc-100 focus:outline-none focus:border-[#991B1B]"

@@ -11,9 +11,11 @@
     font-family: var(--font-sans);
     scroll-behavior: smooth;
     -webkit-tap-highlight-color: transparent;
+    overflow-x: clip;
   }
 
   body {
+    overflow-x: clip;
     overscroll-behavior-y: contain;
     touch-action: manipulation;
   }
@@ -47,6 +49,16 @@
 
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* Horizontal carousels & filter strips that preserve main-page vertical scrolling */
+.carousel-scroll-x {
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y pinch-zoom;
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
 }
 
 /* Rider Portal-only Android safe-area & dynamic viewport utilities */
@@ -91,12 +103,168 @@
   padding-right: max(1rem, env(safe-area-inset-right));
 }
 
+/* === Global Click & Touch Feedback System (All 4 Dashboards) === */
+:root {
+  --bfh-focus-ring: #991B1B;
+  --bfh-focus-halo: rgba(255, 255, 255, 0.92);
+}
+
+/* High-contrast focus ring override on dark portal surfaces & dark headers */
+.rider-shell,
+.rider-login-safe,
+.bg-\[\#0D0D0F\],
+.bg-\[\#141416\],
+.bg-\[\#18181B\],
+.bg-\[\#1A1A1E\],
+.bg-\[\#1C1C20\],
+.bg-zinc-900,
+.bg-zinc-950,
+.bg-\[\#991B1B\] {
+  --bfh-focus-ring: #FBBF24;
+  --bfh-focus-halo: rgba(20, 20, 22, 0.9);
+}
+
+:where(
+  button,
+  a[href],
+  select,
+  summary,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"],
+  [data-click-feedback],
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="submit"],
+  input[type="button"],
+  input[type="reset"],
+  input[type="file"],
+  label.cursor-pointer
+):not(:disabled):not([aria-disabled="true"]):not([data-no-click-feedback]) {
+  transition-property: scale, opacity, filter, color, background-color, border-color, box-shadow;
+  transition-duration: 120ms;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Immediate pressed scale + subtle opacity/brightness change (JS data-pressed + native :active fallback) */
+:where(
+  button,
+  a[href],
+  summary,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"],
+  [data-click-feedback],
+  input[type="submit"],
+  input[type="button"],
+  input[type="reset"],
+  label.cursor-pointer
+):not(:disabled):not([aria-disabled="true"]):not([data-no-click-feedback]):active {
+  scale: 0.975;
+  opacity: 0.91;
+}
+
+[data-pressed="true"][data-bfh-press="icon"] {
+  scale: 0.92 !important;
+  opacity: 0.85 !important;
+  filter: brightness(0.94);
+}
+
+[data-pressed="true"][data-bfh-press="control"] {
+  scale: 0.968 !important;
+  opacity: 0.9 !important;
+  filter: brightness(0.95);
+}
+
+[data-pressed="true"][data-bfh-press="card"] {
+  scale: 0.986 !important;
+  opacity: 0.94 !important;
+}
+
+/* Accessible keyboard focus indicators across every interactive control */
+:where(
+  button,
+  a[href],
+  select,
+  summary,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"],
+  [data-click-feedback],
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="submit"],
+  input[type="button"],
+  input[type="reset"],
+  label.cursor-pointer
+):not([class*="focus-visible:ring"]):focus-visible {
+  outline: 2px solid var(--bfh-focus-ring) !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 0 1px var(--bfh-focus-halo);
+}
+
+/* Disabled visual affordance without active scaling */
+:where(button, select, input):disabled,
+[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+/* Fixed non-blocking ripple overlay layer (never clips overhanging notification badges) */
+#bfh-ripple-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9999;
+  overflow: hidden;
+}
+
+.bfh-ripple-host {
+  position: fixed;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.bfh-ripple-circle {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  transform: scale(0);
+  opacity: 0.95;
+  animation: bfh-ripple-expand 320ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes bfh-ripple-expand {
+  0% {
+    transform: scale(0);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  [data-pressed="true"][data-bfh-press],
+  :where(button, a[href], [role="button"], [role="tab"], [data-click-feedback]):active {
+    scale: 1 !important;
+    opacity: 0.86 !important;
+  }
+
+  #bfh-ripple-layer {
+    display: none !important;
   }
 }
 
