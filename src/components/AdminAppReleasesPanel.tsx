@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ExternalLink,
   GitBranch,
@@ -12,6 +13,7 @@ import {
 import {
   fetchLatestGithubReleaseForTarget,
   formatApkBytes,
+  isBlockedPreviewApkUrl,
   publishAppRelease,
   subscribeToAllAppReleases,
   TARGET_METADATA,
@@ -124,9 +126,17 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
     setUploadingApk(true);
     setUploadPercent(0);
     try {
-      const uploaded = await uploadApkToStorage(selectedTarget, file, (pct) => {
-        setUploadPercent(pct);
-      });
+      const uploaded = await uploadApkToStorage(
+        selectedTarget,
+        file,
+        (pct) => {
+          setUploadPercent(pct);
+        },
+        {
+          githubRepo: form.githubRepo,
+          githubToken,
+        }
+      );
 
       const verMatch = file.name.match(/v?(\d+)\.(\d+)\.(\d+)/i);
       const parsedCode = verMatch
@@ -145,10 +155,14 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
         latestVersionCode: String(parsedCode),
         latestVersionName: parsedName,
       }));
+      const hostLabel =
+        uploaded.storageProvider === 'github_release'
+          ? 'GitHub Releases'
+          : uploaded.storageProvider === 'server_uploads'
+          ? 'app hosting storage'
+          : 'Firebase Storage';
       onNotify(
-        `Uploaded ${file.name} (${formatApkBytes(uploaded.sizeBytes)}) to ${
-          uploaded.storageProvider === 'server_uploads' ? 'app hosting storage' : 'Firebase Storage'
-        }. Review version details and click Publish Update.`,
+        `Uploaded ${file.name} (${formatApkBytes(uploaded.sizeBytes)}) to ${hostLabel}. Review version details and click Publish Update.`,
         'success'
       );
     } catch (err) {
@@ -214,7 +228,14 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
       return;
     }
     if (form.autoCheckEnabled && !form.apkUrl.trim().startsWith('https://')) {
-      onNotify('Enter a valid HTTPS APK download URL (or upload an .apk file above).', 'error');
+      onNotify('Enter a valid HTTPS APK download URL (or sync from GitHub Releases below).', 'error');
+      return;
+    }
+    if (isBlockedPreviewApkUrl(form.apkUrl)) {
+      onNotify(
+        'This release still points to an AI Studio preview URL (ais-dev / ais-pre) that phones cannot download. Click "Fetch Latest" under Sync from GitHub Releases first, then publish.',
+        'error'
+      );
       return;
     }
 
@@ -348,6 +369,40 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
             <ExternalLink className="w-3.5 h-3.5" />
             <span>Test APK Link</span>
           </a>
+        </div>
+      )}
+
+      {/* Blocked AI Studio Preview URL Warning */}
+      {(isBlockedPreviewApkUrl(form.apkUrl) ||
+        isBlockedPreviewApkUrl(currentPublished?.apkUrl || '')) && (
+        <div className="rounded-xl bg-red-50 border border-red-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-red-900">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="font-bold">Un-downloadable Preview Link Detected (Causes SHA-256 Error)</p>
+              <p className="text-red-800 leading-relaxed">
+                This release currently points to an <code className="font-mono">ais-dev</code> or{' '}
+                <code className="font-mono">ais-pre</code> preview URL, which requires Google
+                browser cookies so Android phones receive a login page instead of the APK. Click{' '}
+                <strong>Fix via GitHub Releases</strong> and publish to restore automatic updates.
+              </p>
+            </div>
+          </div>
+          {form.githubRepo.trim().includes('/') && (
+            <button
+              type="button"
+              disabled={fetchingGithub}
+              onClick={handleFetchFromGithub}
+              className="min-h-[40px] px-3.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-bold inline-flex items-center justify-center gap-1.5 shrink-0"
+            >
+              {fetchingGithub ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>Fix via GitHub Releases</span>
+            </button>
+          )}
         </div>
       )}
 

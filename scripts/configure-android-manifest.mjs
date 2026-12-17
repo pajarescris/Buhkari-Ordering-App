@@ -448,11 +448,17 @@ public class AppUpdaterPlugin extends Plugin {
                 if (statusCode < 200 || statusCode >= 300) {
                     throw new IllegalStateException("Download server returned HTTP " + statusCode);
                 }
+                String respContentType = conn.getContentType();
+                if (respContentType != null && respContentType.toLowerCase(Locale.ROOT).contains("text/html")) {
+                    throw new IllegalStateException("INVALID_APK_HTML: Update URL returned a web page instead of an APK file.");
+                }
 
                 long totalBytes = conn.getContentLengthLong();
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");
                 long downloaded = 0;
                 long lastEmitMs = 0;
+                byte[] headerBytes = new byte[4];
+                int headerLen = 0;
 
                 try (
                     InputStream in = new BufferedInputStream(conn.getInputStream(), 16384);
@@ -463,6 +469,21 @@ public class AppUpdaterPlugin extends Plugin {
                     while ((read = in.read(buffer)) != -1) {
                         if (cancelRequested.get()) {
                             throw new IllegalStateException("DOWNLOAD_CANCELLED");
+                        }
+                        if (headerLen < 4) {
+                            int copyCount = Math.min(4 - headerLen, read);
+                            System.arraycopy(buffer, 0, headerBytes, headerLen, copyCount);
+                            headerLen += copyCount;
+                            if (headerLen == 4) {
+                                boolean isZipHeader =
+                                    headerBytes[0] == 0x50 &&
+                                    headerBytes[1] == 0x4b &&
+                                    headerBytes[2] == 0x03 &&
+                                    headerBytes[3] == 0x04;
+                                if (!isZipHeader) {
+                                    throw new IllegalStateException("INVALID_APK_FORMAT: Downloaded file is not a valid Android APK package.");
+                                }
+                            }
                         }
                         out.write(buffer, 0, read);
                         digest.update(buffer, 0, read);

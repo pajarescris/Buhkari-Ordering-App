@@ -1189,19 +1189,127 @@ async function startServer() {
     return `${Date.now()}_${withExt.slice(-110)}`;
   }
 
-  async function storeApkBuffer(params: {
-    req: AuthRequest;
+  async function publishApkToGithubRelease(params: {
+    repo: string;
+    token: string;
     target: AndroidTarget;
     originalFileName: string;
     buffer: Buffer;
+    sha256: string;
   }): Promise<{
     downloadUrl: string;
     fileName: string;
     sizeBytes: number;
     sha256: string;
-    storageProvider: 'firebase_storage' | 'server_uploads';
+    storageProvider: 'github_release';
   }> {
-    const { req, target, originalFileName, buffer } = params;
+    const { repo, token, target, originalFileName, buffer, sha256 } = params;
+    const baseName = path
+      .basename(String(originalFileName || '').trim() || `${ANDROID_TARGET_PREFIXES[target]}.apk`)
+      .replace(/[^a-zA-Z0-9._-]/g, '_');
+    const finalName = baseName.toLowerCase().endsWith('.apk') ? baseName : `${baseName}.apk`;
+    const parsedVer = parseApkVersionTuple(finalName, 1);
+    const tag = `${target}-v${parsedVer.versionName}`;
+
+    const ghHeaders = {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${token}`,
+      'User-Agent': 'BailenFoodHub-AppUpdater',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+
+    // Reuse or create release for tag
+    let releaseId: number | null = null;
+    const existingRes = await fetch(
+      `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`,
+      { headers: ghHeaders }
+    );
+    if (existingRes.ok) {
+      const rel = (await existingRes.json()) as {
+        id: number;
+        assets?: Array<{ id: number; name?: string }>;
+      };
+      releaseId = rel.id;
+      const dupAsset = (rel.assets || []).find(
+        (a) => String(a.name || '').toLowerCase() === finalName.toLowerCase()
+      );
+      if (dupAsset?.id) {
+        await fetch(`https://api.github.com/repos/${repo}/releases/assets/${dupAsset.id}`, {
+          method: 'DELETE',
+          headers: ghHeaders,
+        });
+      }
+    } else {
+      const createRes = await fetch(`https://api.github.com/repos/${repo}/releases`, {
+        method: 'POST',
+        headers: { ...ghHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tag_name: tag,
+          name: `Bailen Food Hub (${target}) v${parsedVer.versionName}`,
+          body: `Uploaded via Bailen Food Hub Admin Dashboard (SHA-256: ${sha256}).`,
+          draft: false,
+          prerelease: false,
+        }),
+      });
+      if (!createRes.ok) {
+        throw new ApiBusinessError(
+          createRes.status === 401 || createRes.status === 403 ? 403 : 502,
+          `Unable to create GitHub Release "${tag}" (HTTP ${createRes.status}). Verify your GitHub Token has Contents write access.`
+        );
+      }
+      const created = (await createRes.json()) as { id: number };
+      releaseId = created.id;
+    }
+
+    const uploadRes = await fetch(
+      `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets?name=${encodeURIComponent(
+        finalName
+      )}`,
+      {
+        method: 'POST',
+        headers: {
+          ...ghHeaders,
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Length': String(buffer.byteLength),
+        },
+        body: new Uint8Array(buffer),
+      }
+    );
+    if (!uploadRes.ok) {
+      throw new ApiBusinessError(
+        502,
+        `GitHub Release asset upload failed (HTTP ${uploadRes.status}).`
+      );
+    }
+    const uploadedAsset = (await uploadRes.json()) as { browser_download_url?: string };
+    if (!uploadedAsset.browser_download_url) {
+      throw new ApiBusinessError(502, 'GitHub Release upload did not return a download URL.');
+    }
+
+    return {
+      downloadUrl: uploadedAsset.browser_download_url,
+      fileName: finalName,
+      sizeBytes: buffer.byteLength,
+      sha256,
+      storageProvider: 'github_release',
+    };
+  }
+
+  async function storeApkBuffer(params: {
+    req: AuthRequest;
+    target: AndroidTarget;
+    originalFileName: string;
+    buffer: Buffer;
+    githubRepo?: string;
+    githubToken?: string;
+  }): Promise<{
+    downloadUrl: string;
+    fileName: string;
+    sizeBytes: number;
+    sha256: string;
+    storageProvider: 'firebase_storage' | 'server_uploads' | 'github_release';
+  }> {
+    const { req, target, originalFileName, buffer, githubRepo, githubToken } = params;
     const maxApkBytes = 150 * 1024 * 1024;
     if (!Buffer.isBuffer(buffer) || buffer.byteLength < 1024 || buffer.byteLength > maxApkBytes) {
       throw new ApiBusinessError(400, 'APK file size must be between 1 KB and 150 MB.');
@@ -1257,13 +1365,38 @@ async function startServer() {
         };
       } catch (storageErr) {
         console.warn(
-          'Firebase Admin Storage APK upload fell back to server storage:',
+          'Firebase Admin Storage APK upload unavailable:',
           storageErr instanceof Error ? storageErr.message : storageErr
         );
       }
     }
 
-    // Fallback: Store inside public/uploads/apk/{target}/ with strict path confinement
+    // Secondary: If Firebase Storage isn't provisioned yet and GitHub Repo + Token are supplied,
+    // publish the APK directly as a public GitHub Release asset.
+    const cleanRepo = githubRepo ? sanitizeStrictGithubRepo(githubRepo) : null;
+    const effectiveToken = String(githubToken || process.env.GITHUB_TOKEN || '').trim();
+    if (cleanRepo && effectiveToken) {
+      return await publishApkToGithubRelease({
+        repo: cleanRepo,
+        token: effectiveToken,
+        target,
+        originalFileName,
+        buffer,
+        sha256,
+      });
+    }
+
+    // Tertiary Fallback: Only serve from /uploads/apk/ if the host is publicly accessible without
+    // AI Studio's __cookie_check.html login gate (ais-dev-* / ais-pre-* break Android downloads).
+    const publicOrigin = resolvePublicHttpsOrigin(req);
+    const isAiStudioGatedPreview = /^https?:\/\/ais-(dev|pre)-[^/]+\.run\.app$/i.test(publicOrigin);
+    if (isAiStudioGatedPreview) {
+      throw new ApiBusinessError(
+        422,
+        'Firebase Storage is not enabled on this project yet, and AI Studio preview URLs require Google sign-in cookies (which causes SHA-256 verification failures on phones). Use "Sync from GitHub Releases" instead (recommended), or paste a GitHub Token to upload your APK straight to a GitHub Release.'
+      );
+    }
+
     const targetApkDir = path.resolve(uploadsDir, 'apk', target);
     if (!targetApkDir.startsWith(uploadsDir + path.sep)) {
       throw new ApiBusinessError(400, 'Invalid APK storage directory.');
@@ -1275,7 +1408,6 @@ async function startServer() {
     }
 
     await fs.promises.writeFile(resolvedPath, buffer);
-    const publicOrigin = resolvePublicHttpsOrigin(req);
     return {
       downloadUrl: `${publicOrigin}/uploads/apk/${target}/${encodeURIComponent(finalName)}`,
       fileName: finalName,
@@ -1506,12 +1638,16 @@ async function startServer() {
           return res.status(400).json({ error: 'Invalid Android target. Expected customer, rider, or admin.' });
         }
         const rawFileName = String(req.headers['x-apk-filename'] || '');
+        const rawGithubRepo = String(req.headers['x-github-repo'] || '').trim();
+        const rawGithubToken = String(req.headers['x-github-token'] || '').trim();
         const buffer = req.body as Buffer;
         const stored = await storeApkBuffer({
           req,
           target: targetRaw,
           originalFileName: rawFileName,
           buffer,
+          githubRepo: rawGithubRepo || undefined,
+          githubToken: rawGithubToken || undefined,
         });
         return res.status(201).json(stored);
       } catch (error) {

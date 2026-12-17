@@ -364,6 +364,11 @@ export async function publishAppRelease(input: PublishAppReleaseInput): Promise<
   if (apkUrl && !apkUrl.startsWith('https://')) {
     throw new Error('APK download URL must start with https://');
   }
+  if (isBlockedPreviewApkUrl(apkUrl)) {
+    throw new Error(
+      'AI Studio preview URLs (ais-dev / ais-pre) require Google sign-in cookies and cannot be downloaded directly by Android phones. Use "Fetch Latest" under Sync from GitHub Releases instead.'
+    );
+  }
 
   const docRef = doc(db, 'appReleases', input.target);
   const existingSnap = await getDoc(docRef);
@@ -413,16 +418,23 @@ export async function computeFileSha256Hex(file: File): Promise<string> {
     .join('');
 }
 
+export function isBlockedPreviewApkUrl(url: string): boolean {
+  const trimmed = String(url || '').trim();
+  if (!trimmed) return false;
+  return /^https?:\/\/ais-(dev|pre)-[^/]+\.run\.app(\/|$)/i.test(trimmed);
+}
+
 export async function uploadApkToStorage(
   target: AndroidAppTarget,
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  options?: { githubRepo?: string; githubToken?: string }
 ): Promise<{
   downloadUrl: string;
   fileName: string;
   sizeBytes: number;
   sha256: string;
-  storageProvider?: 'firebase_storage' | 'server_uploads';
+  storageProvider?: 'firebase_storage' | 'server_uploads' | 'github_release';
 }> {
   if (!file.name.toLowerCase().endsWith('.apk')) {
     throw new Error('Please select a valid Android .apk file.');
@@ -432,7 +444,7 @@ export async function uploadApkToStorage(
   }
 
   // On web/preview, upload through the authenticated backend endpoint so Firebase Admin Storage
-  // bypasses browser CORS and un-deployed client storage.rules (with automatic server fallback).
+  // bypasses browser CORS and un-deployed client storage.rules (with automatic GitHub Release fallback if configured).
   if (!isNativeBundledApp()) {
     const currentUser = auth.currentUser;
     if (!currentUser) {
@@ -446,7 +458,7 @@ export async function uploadApkToStorage(
       fileName: string;
       sizeBytes: number;
       sha256: string;
-      storageProvider?: 'firebase_storage' | 'server_uploads';
+      storageProvider?: 'firebase_storage' | 'server_uploads' | 'github_release';
     }>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/admin/android/upload-apk', true);
@@ -454,6 +466,12 @@ export async function uploadApkToStorage(
       xhr.setRequestHeader('Content-Type', 'application/vnd.android.package-archive');
       xhr.setRequestHeader('x-apk-target', target);
       xhr.setRequestHeader('x-apk-filename', file.name.replace(/[^\x20-\x7E]/g, '_'));
+      if (options?.githubRepo?.trim()) {
+        xhr.setRequestHeader('x-github-repo', sanitizeGithubRepo(options.githubRepo.trim()));
+      }
+      if (options?.githubToken?.trim()) {
+        xhr.setRequestHeader('x-github-token', options.githubToken.trim());
+      }
       xhr.timeout = 10 * 60 * 1000;
 
       xhr.upload.onprogress = (ev) => {
@@ -478,7 +496,11 @@ export async function uploadApkToStorage(
             sizeBytes: Number(parsed.sizeBytes || file.size),
             sha256: String(parsed.sha256 || localSha256),
             storageProvider:
-              parsed.storageProvider === 'server_uploads' ? 'server_uploads' : 'firebase_storage',
+              parsed.storageProvider === 'github_release'
+                ? 'github_release'
+                : parsed.storageProvider === 'server_uploads'
+                ? 'server_uploads'
+                : 'firebase_storage',
           });
           return;
         }
@@ -745,6 +767,12 @@ export function formatAndroidUpdaterError(err: unknown): string {
   }
   if (msg.includes('SIGNATURE_MISMATCH')) {
     return 'This APK update was signed with a different certificate key than your installed app. Please ask the administrator to publish an APK signed with the matching release/debug keystore so your data and login stay intact.';
+  }
+  if (msg.includes('INVALID_APK_HTML')) {
+    return 'The update link returned a web/login page instead of an APK file. Please ask the administrator to republish the release from GitHub Releases.';
+  }
+  if (msg.includes('INVALID_APK_FORMAT')) {
+    return 'The downloaded file is not a valid Android APK package. Please ask the administrator to republish the release.';
   }
   if (msg.includes('CHECKSUM_MISMATCH')) {
     return 'The downloaded update file failed SHA-256 verification. Please check your internet connection and tap Try Again.';

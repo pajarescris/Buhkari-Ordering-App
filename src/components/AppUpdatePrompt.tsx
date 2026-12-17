@@ -24,6 +24,7 @@ import {
   getDismissedUpdateVersion,
   getInstalledAndroidAppInfo,
   installDownloadedAndroidApk,
+  isBlockedPreviewApkUrl,
   isNativeAndroidPlatform,
   isUpdateAvailable,
   isUpdateMandatory,
@@ -101,10 +102,12 @@ export function AppUpdatePrompt() {
             firestoreRelease.githubRepo,
             info.target
           );
+          const previewUrlBlocked = isBlockedPreviewApkUrl(candidate?.apkUrl || '');
           if (
             ghMatch &&
-            ghMatch.versionCode > (candidate?.latestVersionCode || 0) &&
-            ghMatch.apkUrl
+            ghMatch.apkUrl &&
+            (ghMatch.versionCode > (candidate?.latestVersionCode || 0) ||
+              (previewUrlBlocked && ghMatch.versionCode >= (candidate?.latestVersionCode || 0)))
           ) {
             candidate = {
               ...firestoreRelease,
