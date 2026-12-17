@@ -99,6 +99,7 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
   const [uploadingApk, setUploadingApk] = useState(false);
   const [uploadPercent, setUploadPercent] = useState(0);
   const [fetchingGithub, setFetchingGithub] = useState(false);
+  const [githubToken, setGithubToken] = useState('');
   const [savingRelease, setSavingRelease] = useState(false);
 
   useEffect(() => {
@@ -127,7 +128,7 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
         setUploadPercent(pct);
       });
 
-      const verMatch = file.name.match(/v(\d+)\.(\d+)\.(\d+)/i);
+      const verMatch = file.name.match(/v?(\d+)\.(\d+)\.(\d+)/i);
       const parsedCode = verMatch
         ? Math.max(1, Number.parseInt(verMatch[3], 10))
         : Math.max(1, (Number.parseInt(form.latestVersionCode, 10) || 1) + 1);
@@ -140,12 +141,14 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
         apkUrl: uploaded.downloadUrl,
         apkFileName: uploaded.fileName,
         apkSizeBytes: uploaded.sizeBytes,
-        apkSha256: uploaded.sha256,
+        apkSha256: uploaded.sha256 || prev.apkSha256,
         latestVersionCode: String(parsedCode),
         latestVersionName: parsedName,
       }));
       onNotify(
-        `Uploaded ${file.name} (${formatApkBytes(uploaded.sizeBytes)}). Review version details and click Publish Update.`,
+        `Uploaded ${file.name} (${formatApkBytes(uploaded.sizeBytes)}) to ${
+          uploaded.storageProvider === 'server_uploads' ? 'app hosting storage' : 'Firebase Storage'
+        }. Review version details and click Publish Update.`,
         'success'
       );
     } catch (err) {
@@ -158,16 +161,19 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
   const handleFetchFromGithub = async () => {
     const repo = form.githubRepo.trim();
     if (!repo || !repo.includes('/')) {
-      onNotify('Enter a GitHub repository in owner/repo format first.', 'error');
+      onNotify(
+        'Enter a GitHub repository in owner/repo format (or paste its GitHub URL) first.',
+        'error'
+      );
       return;
     }
 
     setFetchingGithub(true);
     try {
-      const match = await fetchLatestGithubReleaseForTarget(repo, selectedTarget);
+      const match = await fetchLatestGithubReleaseForTarget(repo, selectedTarget, githubToken);
       if (!match) {
         onNotify(
-          `No .apk release asset matching "${targetMeta.apkFilePrefix}" was found in ${repo} GitHub Releases.`,
+          `No .apk release asset matching "${targetMeta.apkFilePrefix}" was found in ${repo}.`,
           'error'
         );
         return;
@@ -184,8 +190,12 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
         githubReleaseTag: match.tagName,
         releaseNotes: match.releaseNotes || prev.releaseNotes,
       }));
+      const sourceLabel =
+        match.source === 'github_actions_artifact'
+          ? 'GitHub Actions Artifacts'
+          : 'GitHub Releases';
       onNotify(
-        `Loaded ${match.apkFileName} (v${match.versionName} · Build ${match.versionCode}) from GitHub Releases.`,
+        `Loaded ${match.apkFileName} (v${match.versionName} · Build ${match.versionCode}) from ${sourceLabel}.`,
         'success'
       );
     } catch (err) {
@@ -391,9 +401,8 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
             <span>Option 2: Sync from GitHub Releases</span>
           </p>
           <p className="text-xs text-zinc-600 leading-relaxed">
-            Run the GitHub APK workflow with <strong>publish_release = true</strong>, then enter
-            your repository (<code className="font-mono">owner/repo</code>) to auto-pull the
-            latest release.
+            Enter <code className="font-mono">owner/repo</code> (or full GitHub URL) to pull the
+            latest APK release or Actions build automatically.
           </p>
           <div className="flex gap-2">
             <input
@@ -417,6 +426,14 @@ export function AdminAppReleasesPanel({ adminUid, onNotify }: AdminAppReleasesPa
               <span>Fetch Latest</span>
             </button>
           </div>
+          <input
+            type="password"
+            autoComplete="off"
+            value={githubToken}
+            onChange={(e) => setGithubToken(e.target.value)}
+            placeholder="Optional GitHub Token (needed for private repos or Actions artifacts)"
+            className="w-full min-h-[38px] px-3 rounded-xl border border-zinc-300 bg-white text-[11px] font-mono focus:outline-none focus:border-[#991B1B]"
+          />
         </div>
       </div>
 

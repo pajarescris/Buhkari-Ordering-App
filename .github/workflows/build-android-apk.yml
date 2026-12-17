@@ -30,7 +30,7 @@ on:
       publish_release:
         description: 'Publish APK to GitHub Releases for automatic in-app updates'
         required: false
-        default: false
+        default: true
         type: boolean
 
 jobs:
@@ -272,19 +272,19 @@ jobs:
           path: apk-output/*.apk
           retention-days: 30
 
-      - name: Publish APK to GitHub Release (optional)
-        if: ${{ github.event.inputs.publish_release == true }}
+      - name: Publish APK to GitHub Release
+        if: ${{ github.event_name == 'push' || github.event.inputs.publish_release == true }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET: ${{ matrix.target }}
         run: |
-          TAG="v1.0.${GITHUB_RUN_NUMBER}"
+          TAG="${TARGET}-v1.0.${GITHUB_RUN_NUMBER}"
           APK_FILE=$(ls -1 apk-output/*.apk | head -n 1)
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_FILE" --clobber
           else
             gh release create "$TAG" "$APK_FILE" \
-              --title "Bailen Food Hub ${TAG}" \
+              --title "Bailen Food Hub (${TARGET}) v1.0.${GITHUB_RUN_NUMBER}" \
               --notes "Automated Android APK build (${TARGET}, versionCode ${GITHUB_RUN_NUMBER}). Keeps existing data, settings, and login sessions intact."
           fi
 

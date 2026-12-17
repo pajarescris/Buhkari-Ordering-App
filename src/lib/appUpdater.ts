@@ -9,7 +9,8 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
-import { db, storage } from './firebase';
+import { apiRequest, isNativeBundledApp } from './api';
+import { auth, db, storage } from './firebase';
 import type { AndroidAppTarget, AppReleaseInfo } from '../types';
 
 export interface InstalledAndroidAppInfo {
@@ -421,6 +422,7 @@ export async function uploadApkToStorage(
   fileName: string;
   sizeBytes: number;
   sha256: string;
+  storageProvider?: 'firebase_storage' | 'server_uploads';
 }> {
   if (!file.name.toLowerCase().endsWith('.apk')) {
     throw new Error('Please select a valid Android .apk file.');
@@ -429,6 +431,77 @@ export async function uploadApkToStorage(
     throw new Error('APK file size must be between 1 byte and 150 MB.');
   }
 
+  // On web/preview, upload through the authenticated backend endpoint so Firebase Admin Storage
+  // bypasses browser CORS and un-deployed client storage.rules (with automatic server fallback).
+  if (!isNativeBundledApp()) {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error('Please sign in as an administrator to upload an APK.');
+    }
+    const token = await currentUser.getIdToken();
+    const localSha256 = await computeFileSha256Hex(file).catch(() => '');
+
+    const result = await new Promise<{
+      downloadUrl: string;
+      fileName: string;
+      sizeBytes: number;
+      sha256: string;
+      storageProvider?: 'firebase_storage' | 'server_uploads';
+    }>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/admin/android/upload-apk', true);
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.setRequestHeader('Content-Type', 'application/vnd.android.package-archive');
+      xhr.setRequestHeader('x-apk-target', target);
+      xhr.setRequestHeader('x-apk-filename', file.name.replace(/[^\x20-\x7E]/g, '_'));
+      xhr.timeout = 10 * 60 * 1000;
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.min(95, Math.max(1, Math.round((ev.loaded / ev.total) * 95)));
+          onProgress?.(pct);
+        }
+      };
+
+      xhr.onload = () => {
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          parsed = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
+        } catch {
+          parsed = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && parsed && typeof parsed.downloadUrl === 'string') {
+          onProgress?.(100);
+          resolve({
+            downloadUrl: parsed.downloadUrl,
+            fileName: String(parsed.fileName || file.name),
+            sizeBytes: Number(parsed.sizeBytes || file.size),
+            sha256: String(parsed.sha256 || localSha256),
+            storageProvider:
+              parsed.storageProvider === 'server_uploads' ? 'server_uploads' : 'firebase_storage',
+          });
+          return;
+        }
+        const errMessage =
+          (parsed && typeof parsed.error === 'string' && parsed.error) ||
+          `APK upload failed (HTTP ${xhr.status}).`;
+        reject(new Error(errMessage));
+      };
+
+      xhr.onerror = () => {
+        reject(new Error('Network error while uploading the APK file. Please check your connection and try again.'));
+      };
+      xhr.ontimeout = () => {
+        reject(new Error('APK upload timed out. Please try again on a faster connection.'));
+      };
+
+      xhr.send(file);
+    });
+
+    return result;
+  }
+
+  // Standalone bundled APK fallback: direct Firebase client Storage upload
   const sha256 = await computeFileSha256Hex(file);
   const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-120);
   const finalName = `${Date.now()}_${cleanName.endsWith('.apk') ? cleanName : `${cleanName}.apk`}`;
@@ -459,13 +532,17 @@ export async function uploadApkToStorage(
     fileName: finalName,
     sizeBytes: file.size,
     sha256,
+    storageProvider: 'firebase_storage',
   };
 }
 
 export function sanitizeGithubRepo(raw: string): string {
   const cleaned = String(raw || '')
     .trim()
-    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '')
+    .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
+    .replace(/^github\.com\//i, '')
+    .split(/[?#]/)[0]
     .replace(/\.git$/i, '')
     .replace(/^\/+|\/+$/g, '');
   const parts = cleaned.split('/').filter(Boolean);
@@ -485,6 +562,8 @@ export interface GithubReleaseAssetMatch {
   apkSha256: string;
   releaseNotes: string;
   publishedAtMs: number;
+  source?: 'github_release' | 'github_actions_artifact';
+  storageProvider?: 'github_release' | 'firebase_storage' | 'server_uploads';
 }
 
 interface GithubReleaseApiAsset {
@@ -496,6 +575,7 @@ interface GithubReleaseApiAsset {
 
 interface GithubReleaseApiItem {
   tag_name?: string;
+  name?: string;
   draft?: boolean;
   prerelease?: boolean;
   body?: string;
@@ -505,24 +585,46 @@ interface GithubReleaseApiItem {
 
 export async function fetchLatestGithubReleaseForTarget(
   repoInput: string,
-  target: AndroidAppTarget
+  target: AndroidAppTarget,
+  githubToken?: string
 ): Promise<GithubReleaseAssetMatch | null> {
   const repo = sanitizeGithubRepo(repoInput);
-  if (!repo || !repo.includes('/')) return null;
+  if (!repo || !repo.includes('/')) {
+    throw new Error('Enter a GitHub repository in owner/repo format (or paste its GitHub URL).');
+  }
+
+  if (!isNativeBundledApp()) {
+    return await apiRequest<GithubReleaseAssetMatch>('/api/admin/android/github-sync', {
+      method: 'POST',
+      requireAuth: true,
+      body: {
+        repo,
+        target,
+        githubToken: githubToken?.trim() || undefined,
+      },
+    });
+  }
 
   const prefix = TARGET_METADATA[target].apkFilePrefix;
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+  };
+  if (githubToken?.trim()) {
+    headers.Authorization = `Bearer ${githubToken.trim()}`;
+  }
+
   const response = await fetch(
-    `https://api.github.com/repos/${repo}/releases?per_page=10`,
+    `https://api.github.com/repos/${repo}/releases?per_page=25`,
     {
-      headers: {
-        Accept: 'application/vnd.github+json',
-      },
+      headers,
       cache: 'no-store',
     }
   );
   if (!response.ok) {
     if (response.status === 404) {
-      throw new Error(`GitHub repository "${repo}" or its releases could not be found.`);
+      throw new Error(
+        `GitHub repository "${repo}" or its releases could not be found (or repo is private).`
+      );
     }
     throw new Error(`GitHub Releases check returned HTTP ${response.status}.`);
   }
@@ -532,19 +634,24 @@ export async function fetchLatestGithubReleaseForTarget(
 
   for (const rel of releases) {
     if (!rel || rel.draft || !Array.isArray(rel.assets)) continue;
+    const apkAssets = rel.assets.filter((a) => String(a.name || '').toLowerCase().endsWith('.apk'));
+    const relHint = `${rel.tag_name || ''} ${rel.name || ''}`.toLowerCase();
     const matchedAsset =
-      rel.assets.find((a) => {
-        const name = String(a.name || '').toLowerCase();
-        return name.endsWith('.apk') && name.startsWith(prefix);
-      }) ||
-      (target === 'customer'
-        ? rel.assets.find((a) => String(a.name || '').toLowerCase().endsWith('.apk'))
+      apkAssets.find((a) => String(a.name || '').toLowerCase().startsWith(prefix)) ||
+      apkAssets.find((a) => String(a.name || '').toLowerCase().includes(target)) ||
+      (target === 'rider' && relHint.includes('rider') ? apkAssets[0] : undefined) ||
+      (target === 'admin' && relHint.includes('admin') ? apkAssets[0] : undefined) ||
+      (target === 'customer' && !relHint.includes('rider') && !relHint.includes('admin')
+        ? apkAssets.find((a) => {
+            const lower = String(a.name || '').toLowerCase();
+            return !lower.includes('rider') && !lower.includes('admin');
+          })
         : undefined);
 
     if (!matchedAsset || !matchedAsset.browser_download_url) continue;
 
     const assetName = String(matchedAsset.name || '');
-    const versionFromFile = assetName.match(/v(\d+)\.(\d+)\.(\d+)/i);
+    const versionFromFile = assetName.match(/v?(\d+)\.(\d+)\.(\d+)/i);
     const versionFromTag = String(rel.tag_name || '').match(/v?(\d+)\.(\d+)\.(\d+)/i);
     const codeMatch = versionFromFile || versionFromTag;
     const versionCode = codeMatch ? Math.max(1, Number.parseInt(codeMatch[3], 10)) : 1;
@@ -558,7 +665,7 @@ export async function fetchLatestGithubReleaseForTarget(
       : '';
 
     return {
-      tagName: String(rel.tag_name || `v${versionName}`),
+      tagName: String(rel.tag_name || `${target}-v${versionName}`),
       versionCode,
       versionName,
       apkUrl: String(matchedAsset.browser_download_url),
@@ -567,6 +674,8 @@ export async function fetchLatestGithubReleaseForTarget(
       apkSha256,
       releaseNotes: String(rel.body || '').trim().slice(0, 1500),
       publishedAtMs: rel.published_at ? Date.parse(rel.published_at) || Date.now() : Date.now(),
+      source: 'github_release',
+      storageProvider: 'github_release',
     };
   }
 
