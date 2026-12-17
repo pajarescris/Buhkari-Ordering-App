@@ -27,10 +27,17 @@ on:
         options:
           - debug
           - release
+      publish_release:
+        description: 'Publish APK to GitHub Releases for automatic in-app updates'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -123,6 +130,8 @@ jobs:
           VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
           VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
           VITE_ANDROID_FCM_ENABLED: ${{ env.VITE_ANDROID_FCM_ENABLED }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_NAME: 1.0.${{ github.run_number }}
         run: npm run build
 
       - name: Scaffold and configure Android project (${{ matrix.target }})
@@ -130,6 +139,7 @@ jobs:
           CAPACITOR_APP_TARGET: ${{ matrix.target }}
           CAPACITOR_SERVER_URL: ${{ github.event.inputs.site_url || '' }}
           ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_NAME: 1.0.${{ github.run_number }}
         run: |
           rm -rf android
           npx cap add android
@@ -240,14 +250,19 @@ jobs:
             SHA1=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA1:" | sed 's/.*SHA1:\s*//')
             SHA256=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA256:" | sed 's/.*SHA256:\s*//')
           fi
+          APK_SHA256=$(sha256sum "$APK_FILE" | awk '{print $1}')
+          APK_BYTES=$(wc -c < "$APK_FILE" | tr -d ' ')
           {
-            echo "### Android APK Google Sign-In & Push Status (\`${TARGET}\`)"
+            echo "### Android APK Auto-Update & Firebase Status (\`${TARGET}\`)"
             echo "- **Package Name:** \`${PKG}\`"
+            echo "- **Version Code:** \`${GITHUB_RUN_NUMBER}\` (\`1.0.${GITHUB_RUN_NUMBER}\`)"
+            echo "- **APK File:** \`$(basename "$APK_FILE")\` (\`${APK_BYTES}\` bytes)"
+            echo "- **APK File SHA-256:** \`${APK_SHA256}\`"
             echo "- **Closed-App FCM Push Enabled:** \`${VITE_ANDROID_FCM_ENABLED:-false}\`"
-            echo "- **SHA-1:** \`${SHA1:-Unavailable (unsigned APK)}\`"
-            echo "- **SHA-256:** \`${SHA256:-Unavailable (unsigned APK)}\`"
+            echo "- **Signing Cert SHA-1:** \`${SHA1:-Unavailable (unsigned APK)}\`"
+            echo "- **Signing Cert SHA-256:** \`${SHA256:-Unavailable (unsigned APK)}\`"
             echo ""
-            echo "To enable closed-app FCM push notifications and native Google Sign-In inside this APK, register Android app \`${PKG}\` (with the SHA-1 above) in [Firebase Project Settings](https://console.firebase.google.com/project/dogwood-incline-dxjsq/settings/general), save its \`google-services.json\` into the \`GOOGLE_SERVICES_JSON_BASE64\` (or \`CUSTOMER_GOOGLE_SERVICES_JSON_BASE64\`) GitHub secret, and deploy Firebase Cloud Functions (\`firebase deploy --only functions\`)."
+            echo "To push an automatic in-app update to users, open **Admin Panel → Android** and either upload this APK or fetch from GitHub Releases."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Android APK artifact
@@ -256,3 +271,20 @@ jobs:
           name: bailen-food-hub-${{ matrix.target }}-${{ github.event.inputs.build_type || 'debug' }}-apk
           path: apk-output/*.apk
           retention-days: 30
+
+      - name: Publish APK to GitHub Release (optional)
+        if: ${{ github.event.inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          TAG="v1.0.${GITHUB_RUN_NUMBER}"
+          APK_FILE=$(ls -1 apk-output/*.apk | head -n 1)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_FILE" --clobber
+          else
+            gh release create "$TAG" "$APK_FILE" \
+              --title "Bailen Food Hub ${TAG}" \
+              --notes "Automated Android APK build (${TARGET}, versionCode ${GITHUB_RUN_NUMBER}). Keeps existing data, settings, and login sessions intact."
+          fi
+

@@ -33,6 +33,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { RiderLoginPage } from './RiderLoginPage';
 import { PWAInstallButton } from './PWAInstallButton';
+import { AppVersionUpdateCard } from './AppUpdatePrompt';
 import { FoodImage } from './FoodImage';
 import {
   RiderDualLocationMapCard,
@@ -1673,6 +1674,8 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                 </button>
               </div>
             </div>
+
+            <AppVersionUpdateCard dark />
           </div>
         )}
       </main>

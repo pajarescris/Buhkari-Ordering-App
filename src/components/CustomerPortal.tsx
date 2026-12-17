@@ -36,6 +36,7 @@ import {
 } from 'lucide-react';
 import { collection, doc, getDoc, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
+import { AppVersionUpdateCard } from './AppUpdatePrompt';
 import {
   BRAND_LOGO_URL,
   FOOD_IMAGES,
@@ -5285,6 +5286,8 @@ export function CustomerPortal({
                       </p>
                     </div>
                   </div>
+
+                  <AppVersionUpdateCard />
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <label className="block space-y-1.5">

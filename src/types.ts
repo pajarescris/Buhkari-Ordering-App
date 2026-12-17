@@ -1427,3 +1427,30 @@ export interface WalletSecurityLog {
   createdAtMs: number;
 }
 
+// === Android APK Auto-Update System ===
+
+export type AndroidAppTarget = 'customer' | 'rider' | 'admin';
+
+export interface AppReleaseInfo {
+  target: AndroidAppTarget;
+  packageName: string;
+  appName: string;
+  latestVersionCode: number;
+  latestVersionName: string;
+  minSupportedVersionCode: number;
+  forceUpdate: boolean;
+  apkUrl: string;
+  apkFileName: string;
+  apkSizeBytes: number;
+  apkSha256: string;
+  signingCertSha256: string;
+  releaseNotes: string;
+  githubRepo: string;
+  githubReleaseTag: string;
+  autoCheckEnabled: boolean;
+  updatedByAdminUid: string;
+  publishedAtMs: number;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+

@@ -2148,6 +2148,40 @@
         "netDeliveryFeeAfterCommission", "calculationDetails", "collectionStatus", "orderStatus",
         "deliveredAtMs", "collectedAtMs", "collectedAt", "calculatedBy", "createdAt", "updatedAt"
       ]
+    },
+    "AppRelease": {
+      "title": "AppRelease",
+      "description": "Android APK release metadata per app target (customer, rider, admin) for in-app automatic updates.",
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "enum": ["customer", "rider", "admin"] },
+        "packageName": { "type": "string", "minLength": 5, "maxLength": 80 },
+        "appName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "latestVersionCode": { "type": "integer" },
+        "latestVersionName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "minSupportedVersionCode": { "type": "integer" },
+        "forceUpdate": { "type": "boolean" },
+        "apkUrl": { "type": "string", "maxLength": 1500 },
+        "apkFileName": { "type": "string", "maxLength": 160 },
+        "apkSizeBytes": { "type": "integer" },
+        "apkSha256": { "type": "string", "maxLength": 128 },
+        "signingCertSha256": { "type": "string", "maxLength": 128 },
+        "releaseNotes": { "type": "string", "maxLength": 1500 },
+        "githubRepo": { "type": "string", "maxLength": 160 },
+        "githubReleaseTag": { "type": "string", "maxLength": 80 },
+        "autoCheckEnabled": { "type": "boolean" },
+        "updatedByAdminUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "publishedAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "target", "packageName", "appName", "latestVersionCode", "latestVersionName",
+        "minSupportedVersionCode", "forceUpdate", "apkUrl", "apkFileName",
+        "apkSizeBytes", "apkSha256", "signingCertSha256", "releaseNotes",
+        "githubRepo", "githubReleaseTag", "autoCheckEnabled",
+        "updatedByAdminUid", "publishedAtMs", "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -2350,6 +2384,10 @@
     "/rider_delivery_fee_transactions/{transactionId}": {
       "schema": { "$ref": "#/entities/RiderDeliveryFeeTransaction" },
       "description": "Immutable 1-to-1 per-order delivery fee collection and commission split ledger."
+    },
+    "/appReleases/{target}": {
+      "schema": { "$ref": "#/entities/AppRelease" },
+      "description": "Published Android APK release metadata per app target for automatic in-app updates."
     }
   }
 }

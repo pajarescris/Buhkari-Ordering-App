@@ -27,6 +27,18 @@ service firebase.storage {
         request.resource.contentType.matches('^image/(jpeg|jpg|png|webp)$');
     }
 
+    function isValidApkFile() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 150 * 1024 * 1024 &&
+        request.resource.contentType in [
+          'application/vnd.android.package-archive',
+          'application/octet-stream',
+          'application/zip',
+          'application/x-zip-compressed'
+        ];
+    }
+
     // Cash-in payment receipt screenshots:
     // - Only the authenticated seller can upload to their own folder
     // - Strictly image/* <= 5MB
@@ -68,6 +80,17 @@ service firebase.storage {
       allow write: if isAdmin() &&
         fileName.matches('^[a-zA-Z0-9._-]{4,160}$') &&
         isValidProofImage();
+    }
+
+    // Android APK Releases for automatic in-app updates:
+    // - Publicly downloadable by Customer, Rider, and Admin APK clients
+    // - Strictly Admin-writable (.apk files <= 150MB)
+    match /apk_releases/{target}/{fileName} {
+      allow read: if true;
+      allow write: if isAdmin() &&
+        target in ['customer', 'rider', 'admin'] &&
+        fileName.matches('^[a-zA-Z0-9._-]{4,160}\\.apk$') &&
+        isValidApkFile();
     }
 
     // Default deny all other storage paths

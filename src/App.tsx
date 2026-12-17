@@ -9,6 +9,7 @@ import { AdminLoginPage } from './components/AdminLoginPage';
 import { RiderPortal } from './components/RiderPortal';
 import { SellerDashboard } from './components/SellerDashboard';
 import { OfflineStatusBanner } from './components/PWAInstallButton';
+import { AppUpdatePrompt } from './components/AppUpdatePrompt';
 import { BRAND_LOGO_URL } from './lib/catalog';
 import { apiRequest, isNativeBundledApp, isTransientNetworkError } from './lib/api';
 import { GOOGLE_MAPS_API_KEY } from './lib/maps';
@@ -364,6 +365,7 @@ export default function App() {
         </div>
       )}
       <BuhkariHouseShell />
+      <AppUpdatePrompt />
     </AuthProvider>
   );
 

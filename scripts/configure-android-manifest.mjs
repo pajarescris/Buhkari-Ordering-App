@@ -19,7 +19,7 @@ const appTarget = String(process.env.CAPACITOR_APP_TARGET || 'customer')
 const defaultNotificationChannelId =
   appTarget === 'admin' ? 'buhkari_admin_notifications' : 'buhkari_updates';
 
-// 1. Patch AndroidManifest.xml with GPS, Notification, and Google Maps / Phone intent queries
+// 1. Patch AndroidManifest.xml with GPS, Notification, APK Auto-Update Install, and Google Maps / Phone intent queries
 let manifest = fs.readFileSync(manifestPath, 'utf8');
 
 const requiredPermissions = [
@@ -28,6 +28,7 @@ const requiredPermissions = [
   'android.permission.ACCESS_FINE_LOCATION',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.VIBRATE',
+  'android.permission.REQUEST_INSTALL_PACKAGES',
 ];
 
 for (const perm of requiredPermissions) {
@@ -84,7 +85,35 @@ if (!manifest.includes('com.google.firebase.messaging.default_notification_chann
 }
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');
-console.log('Updated AndroidManifest.xml with location, notification, and navigation permissions.');
+console.log('Updated AndroidManifest.xml with location, notification, install-packages, and navigation permissions.');
+
+// 1b. Ensure res/xml/file_paths.xml exposes updates/ in cache and files dirs for FileProvider APK installs
+const xmlDir = path.join(resDir, 'xml');
+const filePathsPath = path.join(xmlDir, 'file_paths.xml');
+fs.mkdirSync(xmlDir, { recursive: true });
+if (fs.existsSync(filePathsPath)) {
+  let filePathsXml = fs.readFileSync(filePathsPath, 'utf8');
+  if (!filePathsXml.includes('apk_updates_cache')) {
+    filePathsXml = filePathsXml.replace(
+      '</paths>',
+      `    <cache-path name="apk_updates_cache" path="updates/" />
+    <files-path name="apk_updates_files" path="updates/" />
+</paths>`
+    );
+    fs.writeFileSync(filePathsPath, filePathsXml, 'utf8');
+    console.log('Updated res/xml/file_paths.xml with APK update paths.');
+  }
+} else {
+  const defaultFilePaths = `<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path name="my_images" path="." />
+    <cache-path name="apk_updates_cache" path="updates/" />
+    <files-path name="apk_updates_files" path="updates/" />
+</paths>
+`;
+  fs.writeFileSync(filePathsPath, defaultFilePaths, 'utf8');
+  console.log('Created res/xml/file_paths.xml with APK update paths.');
+}
 
 // 2. Bump versionCode / versionName from GitHub Actions run number when provided
 const runNumber = Number.parseInt(process.env.ANDROID_VERSION_CODE || process.env.GITHUB_RUN_NUMBER || '', 10);
@@ -176,6 +205,562 @@ if (fs.existsSync(pushPluginPath)) {
     }
   }
 }
+
+// 4b. Inject native AppUpdaterPlugin.java for in-app APK download, SHA-256 & signature verification,
+// and in-place PackageInstaller updates (preserving user data, settings & Firebase Auth sessions).
+const resolvedPkgName =
+  appTarget === 'admin'
+    ? 'com.buhkarihouse.admin'
+    : appTarget === 'rider'
+    ? 'com.buhkarihouse.rider'
+    : 'com.buhkarihouse.delivery';
+const resolvedPkgLeaf =
+  appTarget === 'admin' ? 'admin' : appTarget === 'rider' ? 'rider' : 'delivery';
+const appUpdaterDir = path.join(
+  androidDir,
+  'app',
+  'src',
+  'main',
+  'java',
+  'com',
+  'buhkarihouse',
+  resolvedPkgLeaf
+);
+fs.mkdirSync(appUpdaterDir, { recursive: true });
+const appUpdaterPluginPath = path.join(appUpdaterDir, 'AppUpdaterPlugin.java');
+
+const appUpdaterPluginSrc = `package ${resolvedPkgName};
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
+import android.net.Uri;
+import android.os.Build;
+import android.provider.Settings;
+import androidx.core.content.FileProvider;
+import androidx.core.content.pm.PackageInfoCompat;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+@CapacitorPlugin(name = "AppUpdater")
+public class AppUpdaterPlugin extends Plugin {
+    private static final String UPDATES_SUBDIR = "updates";
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
+
+    @PluginMethod
+    public void getInstalledAppInfo(PluginCall call) {
+        try {
+            Context ctx = getContext();
+            PackageManager pm = ctx.getPackageManager();
+            String pkgName = ctx.getPackageName();
+            PackageInfo pkgInfo = getInstalledPackageInfo(pm, pkgName);
+
+            long versionCode = PackageInfoCompat.getLongVersionCode(pkgInfo);
+            String versionName = pkgInfo.versionName != null ? pkgInfo.versionName : "1.0.0";
+            String signingCertSha256 = extractCertSha256(pkgInfo);
+            boolean canInstall = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || pm.canRequestPackageInstalls();
+
+            JSObject ret = new JSObject();
+            ret.put("packageName", pkgName);
+            ret.put("versionCode", versionCode);
+            ret.put("versionName", versionName);
+            ret.put("signingCertSha256", signingCertSha256);
+            ret.put("canRequestPackageInstalls", canInstall);
+            ret.put("sdkInt", Build.VERSION.SDK_INT);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject("Unable to read installed app version info: " + ex.getMessage(), ex);
+        }
+    }
+
+    @PluginMethod
+    public void canRequestPackageInstalls(PluginCall call) {
+        Context ctx = getContext();
+        boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+            || ctx.getPackageManager().canRequestPackageInstalls();
+        JSObject ret = new JSObject();
+        ret.put("granted", granted);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openUnknownSourcesSettings(PluginCall call) {
+        try {
+            Context ctx = getContext();
+            Intent intent;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                intent = new Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + ctx.getPackageName())
+                );
+            } else {
+                intent = new Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + ctx.getPackageName())
+                );
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            try {
+                Context ctx = getContext();
+                Intent fallback = new Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + ctx.getPackageName())
+                );
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(fallback);
+                JSObject ret = new JSObject();
+                ret.put("opened", true);
+                call.resolve(ret);
+            } catch (Exception fallbackEx) {
+                call.reject("Unable to open app install permission settings: " + fallbackEx.getMessage(), fallbackEx);
+            }
+        }
+    }
+
+    @PluginMethod
+    public void cancelDownload(PluginCall call) {
+        cancelRequested.set(true);
+        JSObject ret = new JSObject();
+        ret.put("cancelled", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void cleanupOldUpdates(PluginCall call) {
+        try {
+            File dir = new File(getContext().getCacheDir(), UPDATES_SUBDIR);
+            int deleted = 0;
+            if (dir.exists() && dir.isDirectory()) {
+                File[] files = dir.listFiles();
+                if (files != null) {
+                    for (File file : files) {
+                        if (file.isFile() && file.delete()) {
+                            deleted++;
+                        }
+                    }
+                }
+            }
+            JSObject ret = new JSObject();
+            ret.put("deletedCount", deleted);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject("Failed to clean up cached update files: " + ex.getMessage(), ex);
+        }
+    }
+
+    @PluginMethod
+    public void downloadUpdate(PluginCall call) {
+        final String urlStr = call.getString("url", "").trim();
+        final String expectedSha256 = normalizeHex(call.getString("expectedSha256", ""));
+        final Integer targetVersionCodeObj = call.getInt("versionCode", 0);
+        final int targetVersionCode = targetVersionCodeObj != null ? targetVersionCodeObj : 0;
+        final String rawFileName = call.getString("fileName", "");
+
+        if (!urlStr.startsWith("https://")) {
+            call.reject("Update download URL must use HTTPS.");
+            return;
+        }
+
+        cancelRequested.set(false);
+        executor.execute(() -> {
+            HttpURLConnection conn = null;
+            File partFile = null;
+            try {
+                Context ctx = getContext();
+                PackageManager pm = ctx.getPackageManager();
+                String installedPkg = ctx.getPackageName();
+                PackageInfo installedInfo = getInstalledPackageInfo(pm, installedPkg);
+                long installedVersionCode = PackageInfoCompat.getLongVersionCode(installedInfo);
+                String installedCert = extractCertSha256(installedInfo);
+
+                File updatesDir = new File(ctx.getCacheDir(), UPDATES_SUBDIR);
+                if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+                    throw new IllegalStateException("Unable to create cache/updates directory.");
+                }
+
+                String safeName = sanitizeApkFileName(
+                    rawFileName,
+                    installedPkg + "-v" + Math.max(targetVersionCode, 1) + ".apk"
+                );
+                File finalFile = new File(updatesDir, safeName);
+                partFile = new File(updatesDir, safeName + ".part");
+
+                // Reuse already-downloaded verified APK if matching version & SHA-256
+                if (finalFile.exists() && finalFile.length() > 100 * 1024) {
+                    String cachedSha = computeFileSha256(finalFile);
+                    if (expectedSha256.isEmpty() || expectedSha256.equals(cachedSha)) {
+                        JSObject verifiedCached = verifyArchiveAndBuildResult(
+                            pm,
+                            installedPkg,
+                            installedVersionCode,
+                            installedCert,
+                            finalFile,
+                            cachedSha
+                        );
+                        emitProgress(100, finalFile.length(), finalFile.length(), "verified");
+                        call.resolve(verifiedCached);
+                        return;
+                    } else {
+                        // Stale or mismatched cached file
+                        //noinspection ResultOfMethodCallIgnored
+                        finalFile.delete();
+                    }
+                }
+
+                // Delete older APK files in cache/updates before downloading
+                File[] existingFiles = updatesDir.listFiles();
+                if (existingFiles != null) {
+                    for (File f : existingFiles) {
+                        if (f.isFile()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            f.delete();
+                        }
+                    }
+                }
+
+                emitProgress(0, 0, -1, "connecting");
+                conn = openUrlFollowingRedirects(urlStr, 6);
+                int statusCode = conn.getResponseCode();
+                if (statusCode < 200 || statusCode >= 300) {
+                    throw new IllegalStateException("Download server returned HTTP " + statusCode);
+                }
+
+                long totalBytes = conn.getContentLengthLong();
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                long downloaded = 0;
+                long lastEmitMs = 0;
+
+                try (
+                    InputStream in = new BufferedInputStream(conn.getInputStream(), 16384);
+                    FileOutputStream out = new FileOutputStream(partFile)
+                ) {
+                    byte[] buffer = new byte[16384];
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        if (cancelRequested.get()) {
+                            throw new IllegalStateException("DOWNLOAD_CANCELLED");
+                        }
+                        out.write(buffer, 0, read);
+                        digest.update(buffer, 0, read);
+                        downloaded += read;
+
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmitMs >= 150) {
+                            lastEmitMs = now;
+                            int pct = totalBytes > 0
+                                ? (int) Math.min(99, Math.max(0, (downloaded * 100L) / totalBytes))
+                                : 0;
+                            emitProgress(pct, downloaded, totalBytes, "downloading");
+                        }
+                    }
+                    out.flush();
+                }
+
+                if (downloaded < 100 * 1024) {
+                    throw new IllegalStateException("Downloaded file is too small to be a valid Android APK.");
+                }
+
+                String actualSha256 = toHex(digest.digest());
+                if (!expectedSha256.isEmpty() && !expectedSha256.equals(actualSha256)) {
+                    throw new IllegalStateException(
+                        "CHECKSUM_MISMATCH: Downloaded APK integrity check failed."
+                    );
+                }
+
+                if (finalFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    finalFile.delete();
+                }
+                if (!partFile.renameTo(finalFile)) {
+                    throw new IllegalStateException("Failed to finalize downloaded APK file.");
+                }
+
+                emitProgress(100, downloaded, Math.max(totalBytes, downloaded), "verifying");
+                JSObject result = verifyArchiveAndBuildResult(
+                    pm,
+                    installedPkg,
+                    installedVersionCode,
+                    installedCert,
+                    finalFile,
+                    actualSha256
+                );
+                emitProgress(100, downloaded, Math.max(totalBytes, downloaded), "verified");
+                call.resolve(result);
+            } catch (Exception ex) {
+                if (partFile != null && partFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                }
+                String msg = ex.getMessage() != null ? ex.getMessage() : "APK download failed";
+                call.reject(msg, ex);
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        });
+    }
+
+    @PluginMethod
+    public void installUpdate(PluginCall call) {
+        String filePath = call.getString("filePath", "").trim();
+        if (filePath.isEmpty()) {
+            call.reject("Missing downloaded APK file path.");
+            return;
+        }
+        File apkFile = new File(filePath);
+        if (!apkFile.exists() || !apkFile.isFile()) {
+            call.reject("Downloaded APK file no longer exists. Please download the update again.");
+            return;
+        }
+
+        Context ctx = getContext();
+        PackageManager pm = ctx.getPackageManager();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !pm.canRequestPackageInstalls()) {
+            JSObject ret = new JSObject();
+            ret.put("started", false);
+            ret.put("needsPermission", true);
+            call.resolve(ret);
+            return;
+        }
+
+        try {
+            Uri apkUri = FileProvider.getUriForFile(
+                ctx,
+                ctx.getPackageName() + ".fileprovider",
+                apkFile
+            );
+            Intent installIntent = new Intent(Intent.ACTION_VIEW);
+            installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(installIntent);
+
+            JSObject ret = new JSObject();
+            ret.put("started", true);
+            ret.put("needsPermission", false);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject("Unable to launch Android package installer: " + ex.getMessage(), ex);
+        }
+    }
+
+    private void emitProgress(int progress, long bytesDownloaded, long totalBytes, String phase) {
+        JSObject data = new JSObject();
+        data.put("progress", progress);
+        data.put("bytesDownloaded", bytesDownloaded);
+        data.put("totalBytes", totalBytes);
+        data.put("phase", phase);
+        notifyListeners("downloadProgress", data);
+    }
+
+    private JSObject verifyArchiveAndBuildResult(
+        PackageManager pm,
+        String installedPkg,
+        long installedVersionCode,
+        String installedCert,
+        File apkFile,
+        String actualSha256
+    ) {
+        PackageInfo archiveInfo = getArchivePackageInfo(pm, apkFile.getAbsolutePath());
+        if (archiveInfo == null || archiveInfo.packageName == null) {
+            //noinspection ResultOfMethodCallIgnored
+            apkFile.delete();
+            throw new IllegalStateException("INVALID_APK: Downloaded file is not a valid Android APK package.");
+        }
+
+        if (!installedPkg.equals(archiveInfo.packageName)) {
+            //noinspection ResultOfMethodCallIgnored
+            apkFile.delete();
+            throw new IllegalStateException(
+                "PACKAGE_MISMATCH: Update APK belongs to " + archiveInfo.packageName + " instead of " + installedPkg + "."
+            );
+        }
+
+        long archiveVersionCode = PackageInfoCompat.getLongVersionCode(archiveInfo);
+        if (archiveVersionCode < installedVersionCode) {
+            //noinspection ResultOfMethodCallIgnored
+            apkFile.delete();
+            throw new IllegalStateException(
+                "DOWNGRADE_BLOCKED: Downloaded APK version (" + archiveVersionCode + ") is older than installed version (" + installedVersionCode + ")."
+            );
+        }
+
+        String archiveCert = extractCertSha256(archiveInfo);
+        boolean signatureMatched = true;
+        if (!installedCert.isEmpty() && !archiveCert.isEmpty() && !installedCert.equals(archiveCert)) {
+            //noinspection ResultOfMethodCallIgnored
+            apkFile.delete();
+            throw new IllegalStateException(
+                "SIGNATURE_MISMATCH: Update APK was signed with a different certificate. Installing it would fail unless signed with the same keystore."
+            );
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("filePath", apkFile.getAbsolutePath());
+        ret.put("fileName", apkFile.getName());
+        ret.put("sha256", actualSha256);
+        ret.put("bytesDownloaded", apkFile.length());
+        ret.put("archiveVersionCode", archiveVersionCode);
+        ret.put("archiveVersionName", archiveInfo.versionName != null ? archiveInfo.versionName : "");
+        ret.put("signatureMatched", signatureMatched);
+        ret.put("signingCertSha256", archiveCert);
+        return ret;
+    }
+
+    private static HttpURLConnection openUrlFollowingRedirects(String initialUrl, int maxRedirects) throws Exception {
+        String currentUrl = initialUrl;
+        for (int i = 0; i <= maxRedirects; i++) {
+            if (!currentUrl.startsWith("https://")) {
+                throw new IllegalStateException("Redirect target must use HTTPS.");
+            }
+            HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(20000);
+            conn.setReadTimeout(45000);
+            conn.setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream, */*");
+            conn.setRequestProperty("User-Agent", "BailenFoodHub-AndroidUpdater/1.0");
+            conn.connect();
+
+            int code = conn.getResponseCode();
+            if (
+                code == HttpURLConnection.HTTP_MOVED_PERM ||
+                code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 ||
+                code == 308
+            ) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location == null || location.trim().isEmpty()) {
+                    throw new IllegalStateException("HTTP redirect missing Location header.");
+                }
+                URL next = new URL(new URL(currentUrl), location.trim());
+                currentUrl = next.toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new IllegalStateException("Too many HTTP redirects while downloading APK.");
+    }
+
+    @SuppressWarnings("deprecation")
+    private static PackageInfo getInstalledPackageInfo(PackageManager pm, String pkgName) throws Exception {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return pm.getPackageInfo(pkgName, PackageManager.GET_SIGNING_CERTIFICATES);
+        }
+        return pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static PackageInfo getArchivePackageInfo(PackageManager pm, String apkPath) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageInfo info = pm.getPackageArchiveInfo(
+                apkPath,
+                PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_ACTIVITIES
+            );
+            if (info != null && info.signingInfo != null) {
+                return info;
+            }
+        }
+        return pm.getPackageArchiveInfo(
+            apkPath,
+            PackageManager.GET_SIGNATURES | PackageManager.GET_ACTIVITIES
+        );
+    }
+
+    @SuppressWarnings("deprecation")
+    private static String extractCertSha256(PackageInfo pkgInfo) {
+        if (pkgInfo == null) {
+            return "";
+        }
+        try {
+            Signature[] sigs = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && pkgInfo.signingInfo != null) {
+                SigningInfo signingInfo = pkgInfo.signingInfo;
+                sigs = signingInfo.hasMultipleSigners()
+                    ? signingInfo.getApkContentsSigners()
+                    : signingInfo.getSigningCertificateHistory();
+            }
+            if ((sigs == null || sigs.length == 0) && pkgInfo.signatures != null) {
+                sigs = pkgInfo.signatures;
+            }
+            if (sigs == null || sigs.length == 0) {
+                return "";
+            }
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return toHex(md.digest(sigs[0].toByteArray()));
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static String computeFileSha256(File file) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new BufferedInputStream(new FileInputStream(file), 16384)) {
+            byte[] buffer = new byte[16384];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                digest.update(buffer, 0, read);
+            }
+        }
+        return toHex(digest.digest());
+    }
+
+    private static String sanitizeApkFileName(String raw, String fallback) {
+        String base = raw != null ? raw.trim().replaceAll("[^a-zA-Z0-9._-]", "_") : "";
+        if (base.isEmpty()) {
+            base = fallback;
+        }
+        if (!base.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+            base = base + ".apk";
+        }
+        return base;
+    }
+
+    private static String normalizeHex(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        return raw.replaceAll("[^0-9a-fA-F]", "").toLowerCase(Locale.ROOT);
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+        }
+        return sb.toString();
+    }
+}
+`;
+
+fs.writeFileSync(appUpdaterPluginPath, appUpdaterPluginSrc, 'utf8');
+console.log(`Generated native AppUpdaterPlugin.java (${resolvedPkgName}) for automatic APK updates.`);
 
 // 5. Dedicated Rider & Admin APKs ONLY: Configure Android WindowInsets and System Bars natively
 // so the WebView starts cleanly below the status bar / display cutout and ends cleanly above
@@ -300,6 +885,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(AppUpdaterPlugin.class);
         super.onCreate(savedInstanceState);${adminChannelCall}
         configureSystemBarsAndInsets();
     }
@@ -372,7 +958,7 @@ public class MainActivity extends BridgeActivity {
 `;
     fs.writeFileSync(targetMainActivityPath, mainActivitySrc, 'utf8');
     console.log(
-      `Configured ${targetLabel} MainActivity.java (${targetPkgName}) with native Android WindowInsets and status/navigation bar handling.`
+      `Configured ${targetLabel} MainActivity.java (${targetPkgName}) with AppUpdaterPlugin, native Android WindowInsets, and status/navigation bar handling.`
     );
   } else {
     console.warn(`${targetLabel} MainActivity.java not found at expected path:`, targetMainActivityPath);
@@ -401,8 +987,7 @@ public class MainActivity extends BridgeActivity {
 }
 
 // 6. Customer APK: Create the high-importance "buhkari_updates" Android notification channel
-// natively on launch so background/closed-app FCM notifications always display with sound,
-// vibration, and heads-up visibility on Android 8-16+ without altering the Customer APK layout.
+// and register AppUpdaterPlugin natively on launch.
 if (appTarget === 'customer') {
   const customerMainActivityPath = path.join(
     androidDir,
@@ -432,6 +1017,7 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(AppUpdaterPlugin.class);
         super.onCreate(savedInstanceState);
         createCustomerNotificationChannel();
     }
@@ -466,12 +1052,9 @@ public class MainActivity extends BridgeActivity {
 `;
     fs.writeFileSync(customerMainActivityPath, customerMainActivitySrc, 'utf8');
     console.log(
-      'Configured Customer MainActivity.java (com.buhkarihouse.delivery) with native buhkari_updates notification channel.'
+      'Configured Customer MainActivity.java (com.buhkarihouse.delivery) with AppUpdaterPlugin and native buhkari_updates notification channel.'
     );
   } else {
     console.warn('Customer MainActivity.java not found at expected path:', customerMainActivityPath);
   }
 }
-
-
-

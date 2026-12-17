@@ -18,10 +18,17 @@ on:
         options:
           - debug
           - release
+      publish_release:
+        description: 'Publish APK to GitHub Releases for automatic in-app updates'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build-rider-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -105,6 +112,8 @@ jobs:
           VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
           VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
           VITE_ANDROID_FCM_ENABLED: ${{ env.VITE_ANDROID_FCM_ENABLED }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_NAME: 1.0.${{ github.run_number }}
         run: npm run build
 
       - name: Scaffold and configure Rider Android project (com.buhkarihouse.rider)
@@ -112,6 +121,7 @@ jobs:
           CAPACITOR_APP_TARGET: rider
           CAPACITOR_SERVER_URL: ${{ github.event.inputs.site_url || '' }}
           ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_NAME: 1.0.${{ github.run_number }}
         run: |
           rm -rf android
           npx cap add android
@@ -212,14 +222,19 @@ jobs:
             SHA1=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA1:" | sed 's/.*SHA1:\s*//')
             SHA256=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA256:" | sed 's/.*SHA256:\s*//')
           fi
+          APK_SHA256=$(sha256sum "$APK_FILE" | awk '{print $1}')
+          APK_BYTES=$(wc -c < "$APK_FILE" | tr -d ' ')
           {
             echo "### Bailen Food Hub Rider Android APK"
             echo "- **App Name:** \`Bailen Food Hub Rider\`"
             echo "- **Package Name:** \`${PKG}\`"
-            echo "- **SHA-1:** \`${SHA1:-Unavailable (unsigned APK)}\`"
-            echo "- **SHA-256:** \`${SHA256:-Unavailable (unsigned APK)}\`"
+            echo "- **Version Code:** \`${GITHUB_RUN_NUMBER}\` (\`1.0.${GITHUB_RUN_NUMBER}\`)"
+            echo "- **APK File:** \`$(basename "$APK_FILE")\` (\`${APK_BYTES}\` bytes)"
+            echo "- **APK File SHA-256:** \`${APK_SHA256}\`"
+            echo "- **Signing Cert SHA-1:** \`${SHA1:-Unavailable (unsigned APK)}\`"
+            echo "- **Signing Cert SHA-256:** \`${SHA256:-Unavailable (unsigned APK)}\`"
             echo ""
-            echo "To enable Firebase FCM background push for the Rider APK, add Android app \`${PKG}\` in [Firebase Project Settings](https://console.firebase.google.com/project/dogwood-incline-dxjsq/settings/general) and update your \`GOOGLE_SERVICES_JSON_BASE64\` (or \`RIDER_GOOGLE_SERVICES_JSON_BASE64\`) GitHub secret."
+            echo "Publish via **Admin Panel → Android** (choose **Rider APK**) to push automatic in-app updates to riders."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Rider Android APK artifact
@@ -228,3 +243,19 @@ jobs:
           name: bailen-rider-${{ github.event.inputs.build_type || 'debug' }}-apk
           path: apk-output/*.apk
           retention-days: 30
+
+      - name: Publish Rider APK to GitHub Release (optional)
+        if: ${{ github.event.inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v1.0.${GITHUB_RUN_NUMBER}"
+          APK_FILE=$(ls -1 apk-output/*.apk | head -n 1)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_FILE" --clobber
+          else
+            gh release create "$TAG" "$APK_FILE" \
+              --title "Bailen Food Hub ${TAG}" \
+              --notes "Automated Rider Android APK build (versionCode ${GITHUB_RUN_NUMBER})."
+          fi
+

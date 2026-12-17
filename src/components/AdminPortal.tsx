@@ -81,6 +81,7 @@ import { formatCoordinates, getOrderCoordinates } from '../lib/maps';
 import { OrderLocationMapCard, OrderLocationMapModal } from './DeliveryMapPicker';
 import { OrderLineItemRow } from './OrderItemCustomizationSummary';
 import { ProductCustomizationEditor } from './ProductCustomizationEditor';
+import { AdminAppReleasesPanel } from './AdminAppReleasesPanel';
 import { getActiveCustomizationGroups, normalizeCustomizationGroups } from '../lib/customization';
 import {
   adminResolveDeliveryIssueInFirestore,
@@ -4271,9 +4272,12 @@ export function AdminPortal({
           </div>
         )}
 
-        {/* ================= ANDROID CAPACITOR PACKAGING GUIDE ================= */}
+        {/* ================= ANDROID AUTO-UPDATES & CAPACITOR PACKAGING ================= */}
         {activeTab === 'android' && (
-          <section className="max-w-3xl bg-white border border-zinc-200 rounded-2xl p-6 space-y-5">
+          <div className="space-y-6">
+            {user && <AdminAppReleasesPanel adminUid={user.uid} onNotify={notify} />}
+
+            <section className="max-w-4xl bg-white border border-zinc-200 rounded-2xl p-6 space-y-5">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-[#141416] text-amber-400 flex items-center justify-center shrink-0">
                 <Smartphone className="w-5 h-5" />
@@ -4315,6 +4319,7 @@ cd android && ./gradlew assembleDebug`}
               </p>
             </div>
           </section>
+          </div>
         )}
 
         {/* ================= CUSTOMER MESSAGES, PROMOTIONS & NOTIFICATIONS ================= */}

@@ -45,15 +45,8 @@ service cloud.firestore {
         request.auth.token.phone_number.size() >= 10;
     }
 
-    function isFacebookCustomerSignedIn() {
-      return isSignedIn() &&
-        'firebase' in request.auth.token &&
-        'sign_in_provider' in request.auth.token.firebase &&
-        request.auth.token.firebase.sign_in_provider == 'facebook.com';
-    }
-
     function isVerifiedSignedIn() {
-      return hasCustomerEmailSignedIn() || isLegacyPhoneSignedIn() || isFacebookCustomerSignedIn();
+      return hasCustomerEmailSignedIn() || isLegacyPhoneSignedIn();
     }
 
     function emailToId(email) {
@@ -2134,6 +2127,31 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidAppRelease(data, target) {
+      return target in ['customer', 'rider', 'admin'] &&
+        data.keys().hasOnly([
+          'target', 'packageName', 'appName', 'latestVersionCode', 'latestVersionName',
+          'minSupportedVersionCode', 'forceUpdate', 'apkUrl', 'apkFileName',
+          'apkSizeBytes', 'apkSha256', 'signingCertSha256', 'releaseNotes',
+          'githubRepo', 'githubReleaseTag', 'autoCheckEnabled',
+          'updatedByAdminUid', 'publishedAtMs', 'createdAt', 'updatedAt'
+        ]) &&
+        data.target == target &&
+        data.packageName in ['com.buhkarihouse.delivery', 'com.buhkarihouse.rider', 'com.buhkarihouse.admin'] &&
+        data.appName is string && data.appName.size() <= 80 &&
+        data.latestVersionCode is int && data.latestVersionCode >= 1 &&
+        data.latestVersionName is string && data.latestVersionName.size() <= 40 &&
+        data.minSupportedVersionCode is int && data.minSupportedVersionCode >= 1 && data.minSupportedVersionCode <= data.latestVersionCode &&
+        data.forceUpdate is bool &&
+        data.apkUrl is string && data.apkUrl.size() <= 1500 && (data.apkUrl == '' || data.apkUrl.matches('^https://.*')) &&
+        data.apkSizeBytes is int && data.apkSizeBytes >= 0 &&
+        data.releaseNotes is string && data.releaseNotes.size() <= 1500 &&
+        data.autoCheckEnabled is bool &&
+        data.updatedByAdminUid == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // === Collection Rules ===
 
     // 1. Admins directory
@@ -2224,22 +2242,12 @@ service cloud.firestore {
     match /menuItems/{itemId} {
       allow get: if isValidId(itemId);
       allow list: if true;
-      allow create: if isAdmin() && isValidId(itemId) &&
+      allow create, update: if isAdmin() && isValidId(itemId) &&
         isValidMenuItem(incoming(), itemId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() && isValidId(itemId) &&
-        isValidMenuItem(incoming(), itemId) &&
-        incoming().id == existing().id &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'createdBy', 'storeId', 'storeName',
-          'name', 'category', 'description', 'price', 'servingSize',
-          'imageUrl', 'isAvailable', 'isPublished',
-          'isFeatured', 'featuredVisible', 'featuredSortOrder', 'sortOrder',
-          'customizationEnabled', 'customizationGroups', 'updatedAt'
-        ]);
+        (resource == null
+          ? incoming().createdAt == request.time
+          : (incoming().id == existing().id && incoming().createdAt == existing().createdAt));
       allow delete: if isAdmin() && isValidId(itemId);
     }
 
@@ -2247,20 +2255,12 @@ service cloud.firestore {
     match /deliveryAreas/{areaId} {
       allow get: if isValidId(areaId);
       allow list: if true;
-      allow create: if isAdmin() && isValidId(areaId) &&
+      allow create, update: if isAdmin() && isValidId(areaId) &&
         isValidDeliveryArea(incoming(), areaId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() && isValidId(areaId) &&
-        isValidDeliveryArea(incoming(), areaId) &&
-        incoming().id == existing().id &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'barangayId', 'barangayName', 'municipality',
-          'province', 'city', 'barangay', 'deliveryFee', 'feeConfigured',
-          'minOrderAmount', 'estimatedTime', 'isActive', 'updatedAt'
-        ]);
+        (resource == null
+          ? incoming().createdAt == request.time
+          : (incoming().id == existing().id && incoming().createdAt == existing().createdAt));
       allow delete: if isAdmin() && isValidId(areaId);
     }
 
@@ -2718,22 +2718,13 @@ service cloud.firestore {
         existing().isActive == true
       );
       allow list: if isBootstrappedAdmin() || resource.data.isActive == true;
-      allow create: if isAdmin() &&
+      allow create, update: if isAdmin() &&
         isValidId(promotionId) &&
         isValidPromotion(incoming(), promotionId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
-        isValidId(promotionId) &&
-        isValidPromotion(incoming(), promotionId) &&
-        incoming().promotionId == existing().promotionId &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'title', 'description', 'imageUrl', 'startDate', 'expirationDate',
-          'scheduledAt', 'targetAudience', 'targetCustomerIds', 'isActive',
-          'sentCount', 'lastSentAtMs', 'updatedAt'
-        ]);
+        (resource == null
+          ? incoming().createdAt == request.time
+          : (incoming().promotionId == existing().promotionId && incoming().createdAt == existing().createdAt));
       allow delete: if isAdmin() && isValidId(promotionId);
     }
 
@@ -2746,21 +2737,13 @@ service cloud.firestore {
       allow list: if isBootstrappedAdmin() || (
         isVerifiedSignedIn() && resource.data.isActive == true
       );
-      allow create: if isAdmin() &&
+      allow create, update: if isAdmin() &&
         isValidId(announcementId) &&
         isValidAnnouncement(incoming(), announcementId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
-        isValidId(announcementId) &&
-        isValidAnnouncement(incoming(), announcementId) &&
-        incoming().announcementId == existing().announcementId &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'title', 'message', 'targetAudience', 'targetCustomerIds',
-          'isActive', 'sentCount', 'updatedAt'
-        ]);
+        (resource == null
+          ? incoming().createdAt == request.time
+          : (incoming().announcementId == existing().announcementId && incoming().createdAt == existing().createdAt));
       allow delete: if isAdmin() && isValidId(announcementId);
     }
 
@@ -2789,18 +2772,12 @@ service cloud.firestore {
     match /menuCategories/{categoryId} {
       allow get: if isValidId(categoryId);
       allow list: if true;
-      allow create: if isAdmin() && isValidId(categoryId) &&
+      allow create, update: if isAdmin() && isValidId(categoryId) &&
         isValidMenuCategory(incoming(), categoryId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() && isValidId(categoryId) &&
-        isValidMenuCategory(incoming(), categoryId) &&
-        incoming().id == existing().id &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'sortOrder', 'isActive', 'updatedAt'
-        ]);
+        (resource == null
+          ? incoming().createdAt == request.time
+          : (incoming().id == existing().id && incoming().createdAt == existing().createdAt));
       allow delete: if isAdmin() && isValidId(categoryId);
     }
 
@@ -2808,20 +2785,12 @@ service cloud.firestore {
     match /adSlides/{slideId} {
       allow get: if isValidId(slideId);
       allow list: if true;
-      allow create: if isAdmin() && isValidId(slideId) &&
+      allow create, update: if isAdmin() && isValidId(slideId) &&
         isValidAdSlide(incoming(), slideId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() && isValidId(slideId) &&
-        isValidAdSlide(incoming(), slideId) &&
-        incoming().id == existing().id &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'title', 'subtitle', 'mediaType', 'mediaUrl', 'originalMediaUrl',
-          'imageFitMode', 'focalPointX', 'focalPointY', 'mediaWidth', 'mediaHeight',
-          'ctaLabel', 'ctaTarget', 'durationSeconds', 'sortOrder', 'isActive', 'updatedAt'
-        ]);
+        (resource == null
+          ? incoming().createdAt == request.time
+          : (incoming().id == existing().id && incoming().createdAt == existing().createdAt));
       allow delete: if isAdmin() && isValidId(slideId);
     }
 
@@ -4164,6 +4133,17 @@ service cloud.firestore {
     match /test/connection {
       allow get: if true;
       allow write: if false;
+    }
+
+    // 51. Android APK Auto-Update Releases (Public single-doc read by APK clients; Admin-only write)
+    match /appReleases/{target} {
+      allow get: if target in ['customer', 'rider', 'admin'];
+      allow list: if isBootstrappedAdmin();
+      allow create, update: if isAdmin() &&
+        isValidAppRelease(incoming(), target) &&
+        incoming().updatedAt == request.time &&
+        (resource == null ? incoming().createdAt == request.time : incoming().createdAt == existing().createdAt);
+      allow delete: if false;
     }
   }
 }
