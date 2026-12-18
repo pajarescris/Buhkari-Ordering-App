@@ -145,8 +145,10 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ADMIN_EXPECTED_SIGNING_CERT_SHA256: ${{ secrets.ADMIN_EXPECTED_SIGNING_CERT_SHA256 }}
+          ANDROID_EXPECTED_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_EXPECTED_SIGNING_CERT_SHA256 }}
         run: |
-          EXPECTED_SHA256=$(echo "${ADMIN_EXPECTED_SIGNING_CERT_SHA256:-8AD0B960CCDF3FD1E433F53AA738443B5C0761F477EE13BAD18219FFE705F882}" | tr '[:lower:]' '[:upper:]' | tr -d ': ')
+          RAW_EXPECTED="${ADMIN_EXPECTED_SIGNING_CERT_SHA256:-${ANDROID_EXPECTED_SIGNING_CERT_SHA256:-8AD0B960CCDF3FD1E433F53AA738443B5C0761F477EE13BAD18219FFE705F882}}"
+          EXPECTED_SHA256=$(echo "$RAW_EXPECTED" | tr '[:lower:]' '[:upper:]' | tr -d ': ')
           echo "EXPECTED_CERT_SHA256=$EXPECTED_SHA256" >> "$GITHUB_ENV"
 
           KEYSTORE_PATH="/tmp/admin-signing.keystore"
@@ -171,8 +173,8 @@ jobs:
             KEY_PASS="$ANDROID_KEY_PASSWORD"
           fi
 
-          KT_OUT=$(keytool -list -v -keystore "$KEYSTORE_PATH" -alias "$KS_ALIAS" -storepass "$KS_PASS" -keypass "$KEY_PASS" 2>&1) || {
-            echo "::error::Failed to read keystore entry '$KS_ALIAS' from GitHub Secret. Check keystore, alias, store password, and key password."
+          KT_OUT=$(keytool -list -v -keystore "$KEYSTORE_PATH" -alias "$KS_ALIAS" -storepass "$KS_PASS" 2>&1) || {
+            echo "::error::Failed to read keystore entry '$KS_ALIAS' from GitHub Secret. Check keystore, alias, and store password."
             exit 1
           }
           ACTUAL_KS_SHA256=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA256:" | sed 's/.*SHA256:\s*//' | tr '[:lower:]' '[:upper:]' | tr -d ': ')
