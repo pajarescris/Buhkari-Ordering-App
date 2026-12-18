@@ -13,6 +13,7 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { assertOfficialLaunchModeClient } from './launchMode';
+import { getTimestampMs } from './catalog';
 import { apiRequest, isNativeBundledApp } from './api';
 import {
   calculateRiderDeliveryFeeCommission,
@@ -384,8 +385,7 @@ export async function recordRiderDeliveryFeeTransaction(input: {
   });
 
   const nowMs = input.collectedAtMs || order.codCollectedAtMs || Date.now();
-  const deliveredAtMs =
-    typeof order.deliveredAt === 'number' && order.deliveredAt > 0 ? order.deliveredAt : nowMs;
+  const deliveredAtMs = getTimestampMs(order.deliveredAt) || nowMs;
   const totalOrderAmount = roundCurrency(Number(order.totalAmount || 0));
   const totalAmountCollected = roundCurrency(
     Number.isFinite(input.collectedAmount) ? Number(input.collectedAmount) : totalOrderAmount
@@ -530,7 +530,8 @@ export async function backfillMissingDeliveryFeeTransactions(params: {
       collectedAtMs:
         cod?.collectedAtMs ||
         order.codCollectedAtMs ||
-        (typeof order.deliveredAt === 'number' ? order.deliveredAt : Date.now()),
+        getTimestampMs(order.deliveredAt) ||
+        Date.now(),
       confirmedCollected: true,
     });
 

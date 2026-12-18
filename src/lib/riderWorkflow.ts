@@ -414,29 +414,29 @@ export function getAvailableRiderActions(order: Order): {
     status === 'rider_assigned';
 
   const canAcknowledge = isPrePickup && !order.riderAcknowledged && stage !== 'arrived_at_store';
+  // Step 1 -> Step 2: Confirm Arrival at Store
   const canArriveAtStore = isPrePickup && stage !== 'arrived_at_store';
-  const canPickup =
-    (status === 'ready_for_delivery' || status === 'rider_assigned') ||
-    (isPrePickup && stage === 'arrived_at_store');
-  const canStartDelivery = status === 'out_for_delivery' && stage === 'picked_up';
+  // Step 2 -> Step 3: Confirm Order Picked Up ONLY after Arrived at Store is confirmed
+  const canPickup = isPrePickup && stage === 'arrived_at_store';
+  // Step 3 -> Step 4: Start Out for Delivery ONLY after Picked Up
+  const canStartDelivery =
+    status === 'out_for_delivery' && (stage === 'picked_up' || stage === '');
+  // Step 4 -> Optional Arrival at Customer check-in once On the Way
   const canArriveAtCustomer =
-    status === 'out_for_delivery' && stage !== 'arrived_at_customer';
-  const canDeliver = status === 'out_for_delivery';
+    status === 'out_for_delivery' && stage === 'on_the_way';
+  // Step 4 -> Step 5: Confirm Delivered once Out for Delivery (On the Way or Arrived at Customer)
+  const canDeliver =
+    status === 'out_for_delivery' &&
+    (stage === 'on_the_way' || stage === 'arrived_at_customer');
   const canReportIssue = isPrePickup || status === 'out_for_delivery';
   const needsCod = status === 'delivered' && order.paymentStatus === 'pending_collection';
 
   let primaryNextAction: RiderWorkflowAction | null = null;
   if (isPrePickup) {
-    if (stage !== 'arrived_at_store') {
-      primaryNextAction = 'arrive_store';
-    } else {
-      primaryNextAction = 'pickup';
-    }
+    primaryNextAction = stage === 'arrived_at_store' ? 'pickup' : 'arrive_store';
   } else if (status === 'out_for_delivery') {
-    if (stage === 'picked_up') {
+    if (stage === 'picked_up' || stage === '') {
       primaryNextAction = 'start_delivery';
-    } else if (stage !== 'arrived_at_customer') {
-      primaryNextAction = 'arrive_customer';
     } else {
       primaryNextAction = 'deliver';
     }

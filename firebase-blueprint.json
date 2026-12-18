@@ -641,6 +641,18 @@
         "riderAcknowledged": {
           "type": "boolean"
         },
+        "riderDeliveryStage": {
+          "type": "string",
+          "enum": [
+            "",
+            "assigned",
+            "arrived_at_store",
+            "picked_up",
+            "on_the_way",
+            "arrived_at_customer",
+            "delivered"
+          ]
+        },
         "statusHistory": {
           "type": "array"
         },
@@ -672,11 +684,25 @@
         "readyForDeliveryAt": {
           "type": "number"
         },
+        "arrivedAtStoreAt": {
+          "type": "string",
+          "format": "date-time"
+        },
         "pickedUpAt": {
-          "type": "number"
+          "type": "string",
+          "format": "date-time"
+        },
+        "onTheWayAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "arrivedAtCustomerAt": {
+          "type": "string",
+          "format": "date-time"
         },
         "deliveredAt": {
-          "type": "number"
+          "type": "string",
+          "format": "date-time"
         },
         "cancelledAt": {
           "type": "number"

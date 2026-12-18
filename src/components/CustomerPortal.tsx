@@ -44,6 +44,7 @@ import {
   formatPHP,
   generateSafeId,
   getOrderStageTimestamp,
+  getRiderMilestoneTimestamps,
   getTimestampMs,
   ORDER_STATUS_META,
   sanitizeStr,
@@ -6594,6 +6595,37 @@ function OrderDetailView({
             })}
           </div>
         )}
+
+        {/* Live Rider Milestone Timestamps */}
+        {!isCancelled && (() => {
+          const milestones = getRiderMilestoneTimestamps(order);
+          const items = [
+            { label: 'Arrived at Store', ms: milestones.arrivedAtStoreMs },
+            { label: 'Picked Up', ms: milestones.pickedUpMs },
+            { label: 'On the Way', ms: milestones.onTheWayMs },
+            { label: 'Arrived Nearby', ms: milestones.arrivedAtCustomerMs },
+            { label: 'Delivered', ms: milestones.deliveredMs },
+          ].filter((m) => m.ms > 0);
+          if (items.length === 0) return null;
+          return (
+            <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl p-3.5 space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-amber-900">
+                Delivery Progress Timestamps
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {items.map((m) => (
+                  <span
+                    key={m.label}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-amber-200 text-[11px] text-zinc-800"
+                  >
+                    <span className="font-semibold text-amber-900">{m.label}:</span>
+                    <span className="font-mono-num text-zinc-700">{formatDateTime(m.ms)}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Cancel Order Action — visible ONLY while order is pending ('placed') and unconfirmed */}
         {canCustomerCancel && (

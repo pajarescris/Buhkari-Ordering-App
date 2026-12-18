@@ -594,9 +594,9 @@ export const onOrderUpdatedNotifyAdmins = onDocumentUpdated(
       if (nextRiderStage === 'going_to_restaurant') {
         stageTitle = 'RIDER GOING TO RESTAURANT';
         stageMessage = `Rider ${riderName} is heading to the restaurant for Order #${orderNumber}.`;
-      } else if (nextRiderStage === 'arrived_at_restaurant') {
-        stageTitle = 'RIDER ARRIVED AT RESTAURANT';
-        stageMessage = `Rider ${riderName} has arrived at the restaurant for Order #${orderNumber}.`;
+      } else if (nextRiderStage === 'arrived_at_store' || nextRiderStage === 'arrived_at_restaurant') {
+        stageTitle = 'RIDER ARRIVED AT STORE';
+        stageMessage = `Rider ${riderName} has arrived at the store for Order #${orderNumber}.`;
       } else if (nextRiderStage === 'picked_up') {
         stageTitle = 'ORDER PICKED UP';
         stageMessage = `Rider ${riderName} has picked up Order #${orderNumber}.`;

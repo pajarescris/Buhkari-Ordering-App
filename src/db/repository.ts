@@ -1829,7 +1829,14 @@ export async function riderUpdateOrder(params: {
   orderId: string;
   rider: typeof riders.$inferSelect;
   riderUid: string;
-  action: 'acknowledge' | 'pickup' | 'deliver' | 'collect_cod';
+  action:
+    | 'acknowledge'
+    | 'arrive_store'
+    | 'pickup'
+    | 'start_delivery'
+    | 'arrive_customer'
+    | 'deliver'
+    | 'collect_cod';
 }) {
   try {
     const [existing] = await sqlDb
@@ -1851,9 +1858,14 @@ export async function riderUpdateOrder(params: {
 
     const updated = await sqlDb.transaction(async (tx) => {
       const nowMs = Date.now();
+      const isPrePickup =
+        existing.status === 'confirmed' ||
+        existing.status === 'preparing' ||
+        existing.status === 'ready_for_delivery' ||
+        existing.status === 'rider_assigned';
 
       if (params.action === 'acknowledge') {
-        if (existing.status !== 'ready_for_delivery' && existing.status !== 'rider_assigned') {
+        if (!isPrePickup) {
           throw new ApiBusinessError(400, 'Order is not awaiting assignment acknowledgment.');
         }
         const [row] = await tx
@@ -1875,8 +1887,31 @@ export async function riderUpdateOrder(params: {
         return row;
       }
 
+      if (params.action === 'arrive_store') {
+        if (!isPrePickup) {
+          throw new ApiBusinessError(400, 'Order must be Ready for Pickup before confirming arrival at store.');
+        }
+        const [row] = await tx
+          .update(orders)
+          .set({ riderAcknowledged: true, updatedAt: new Date() })
+          .where(eq(orders.id, existing.id))
+          .returning();
+
+        await tx.insert(orderStatusHistory).values({
+          orderId: existing.id,
+          status: existing.status,
+          note: clampStr(
+            `Rider ${params.rider.fullName} arrived at store for pickup`,
+            200
+          ),
+          timestampMs: nowMs,
+          actorRole: 'rider',
+        });
+        return row;
+      }
+
       if (params.action === 'pickup') {
-        if (existing.status !== 'ready_for_delivery' && existing.status !== 'rider_assigned') {
+        if (!isPrePickup) {
           throw new ApiBusinessError(400, 'Order must be Ready for Delivery before marking picked up.');
         }
         const [row] = await tx
@@ -1893,7 +1928,32 @@ export async function riderUpdateOrder(params: {
           orderId: existing.id,
           status: 'out_for_delivery',
           note: clampStr(
-            `Rider ${params.rider.fullName} picked up food — Out for Delivery`,
+            `Rider ${params.rider.fullName} picked up order from store`,
+            200
+          ),
+          timestampMs: nowMs,
+          actorRole: 'rider',
+        });
+        return row;
+      }
+
+      if (params.action === 'start_delivery' || params.action === 'arrive_customer') {
+        if (existing.status !== 'out_for_delivery') {
+          throw new ApiBusinessError(400, 'Order must be picked up before updating delivery progress.');
+        }
+        const [row] = await tx
+          .update(orders)
+          .set({ updatedAt: new Date() })
+          .where(eq(orders.id, existing.id))
+          .returning();
+
+        await tx.insert(orderStatusHistory).values({
+          orderId: existing.id,
+          status: 'out_for_delivery',
+          note: clampStr(
+            params.action === 'start_delivery'
+              ? `Rider ${params.rider.fullName} is now on the way to customer`
+              : `Rider ${params.rider.fullName} arrived at customer delivery location`,
             200
           ),
           timestampMs: nowMs,

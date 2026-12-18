@@ -111,21 +111,36 @@ function sanitizeHistory(entries: StatusHistoryEntry[] | undefined, fallbackStat
   const safe = Array.isArray(entries)
     ? entries
         .filter((e) => e && typeof e.status === 'string')
-        .map((e) => ({
-          status: normalizeOrderStatus(e.status),
-          note: sanitizeStr(e.note || `Order ${e.status}`, FIELD_LIMITS.historyNote) || 'Order updated',
-          timestampMs:
-            typeof e.timestampMs === 'number' && Number.isFinite(e.timestampMs) && e.timestampMs > 0
-              ? Math.floor(e.timestampMs)
-              : createdMs || Date.now(),
-          actorRole:
-            e.actorRole === 'admin' ||
-            e.actorRole === 'rider' ||
-            e.actorRole === 'customer' ||
-            e.actorRole === 'seller'
-              ? e.actorRole
-              : ('admin' as const),
-        }))
+        .map((e) => {
+          const entry: StatusHistoryEntry = {
+            status: normalizeOrderStatus(e.status),
+            note: sanitizeStr(e.note || `Order ${e.status}`, FIELD_LIMITS.historyNote) || 'Order updated',
+            timestampMs:
+              typeof e.timestampMs === 'number' && Number.isFinite(e.timestampMs) && e.timestampMs > 0
+                ? Math.floor(e.timestampMs)
+                : createdMs || Date.now(),
+            actorRole:
+              e.actorRole === 'admin' ||
+              e.actorRole === 'rider' ||
+              e.actorRole === 'customer' ||
+              e.actorRole === 'seller'
+                ? e.actorRole
+                : ('admin' as const),
+          };
+          if (typeof e.previousStatus === 'string' && e.previousStatus) {
+            entry.previousStatus = normalizeOrderStatus(e.previousStatus);
+          }
+          if (typeof e.newStatus === 'string' && e.newStatus.trim()) {
+            entry.newStatus = sanitizeStr(e.newStatus, 40);
+          }
+          if (typeof e.actorUid === 'string' && e.actorUid.trim()) {
+            entry.actorUid = sanitizeStr(e.actorUid, FIELD_LIMITS.id);
+          }
+          if (typeof e.actorName === 'string' && e.actorName.trim()) {
+            entry.actorName = sanitizeStr(e.actorName, FIELD_LIMITS.displayName);
+          }
+          return entry;
+        })
     : [];
 
   if (safe.length === 0) {
@@ -156,7 +171,10 @@ function deriveStageTimestamps(order: Partial<Order>) {
     confirmedAt: toOptionalIntMs(getOrderStageTimestamp(order, 'confirmed')),
     preparingAt: toOptionalIntMs(getOrderStageTimestamp(order, 'preparing')),
     readyForDeliveryAt: toOptionalIntMs(getOrderStageTimestamp(order, 'ready_for_delivery')),
-    pickedUpAt: toOptionalIntMs(getOrderStageTimestamp(order, 'out_for_delivery')),
+    arrivedAtStoreAt: toOptionalIntMs(getTimestampMs(order.arrivedAtStoreAt)),
+    pickedUpAt: toOptionalIntMs(getTimestampMs(order.pickedUpAt) || getOrderStageTimestamp(order, 'out_for_delivery')),
+    onTheWayAt: toOptionalIntMs(getTimestampMs(order.onTheWayAt)),
+    arrivedAtCustomerAt: toOptionalIntMs(getTimestampMs(order.arrivedAtCustomerAt)),
     deliveredAt: toOptionalIntMs(getOrderStageTimestamp(order, 'delivered')),
     cancelledAt: toOptionalIntMs(getOrderStageTimestamp(order, 'cancelled')),
   };
@@ -1387,237 +1405,398 @@ export async function riderUpdateOrderInFirestore(params: {
   const nowMs = Date.now();
 
   try {
-    const existingSnap = await getDoc(ref);
-    if (!existingSnap.exists()) {
-      throw new Error('Order record was not found in the shared delivery database.');
-    }
-
-    const current = normalizeFirestoreOrder(
-      existingSnap.id,
-      existingSnap.data() as Record<string, unknown>
-    );
-    const previousStatus = current.status;
-    const createdMs = getTimestampMs(current.createdAt) || nowMs;
-    const isPrePickupStatus =
-      previousStatus === 'confirmed' ||
-      previousStatus === 'preparing' ||
-      previousStatus === 'ready_for_delivery' ||
-      previousStatus === 'rider_assigned';
-
-    if (action === 'acknowledge') {
-      if (!isPrePickupStatus) {
-        throw new Error('Order is not awaiting assignment acknowledgment.');
+    return await runTransaction(db, async (tx) => {
+      const existingSnap = await tx.get(ref);
+      if (!existingSnap.exists()) {
+        throw new Error('Order record was not found in the shared delivery database.');
       }
-      const nextHistory = sanitizeHistory(
-        [
-          ...(current.statusHistory || []),
-          {
-            status: previousStatus,
-            note: sanitizeStr(
-              `Rider ${rider.fullName} acknowledged delivery assignment`,
-              FIELD_LIMITS.historyNote
-            ),
-            timestampMs: nowMs,
-            actorRole: 'rider',
-          },
-        ],
-        previousStatus,
-        createdMs
+
+      const current = normalizeFirestoreOrder(
+        existingSnap.id,
+        existingSnap.data() as Record<string, unknown>
       );
-      await updateDoc(ref, {
-        riderAcknowledged: true,
-        riderDeliveryStage: current.riderDeliveryStage || 'assigned',
-        statusHistory: nextHistory,
-        updatedAt: serverTimestamp(),
-      });
-      return {
-        updatedOrder: {
-          ...current,
+      const assignedRiderId = current.riderId || current.assignedRiderId || '';
+      if (!assignedRiderId || assignedRiderId !== rider.id) {
+        throw new Error('This order is not assigned to your active rider account.');
+      }
+
+      const previousStatus = current.status;
+      const currentStage = current.riderDeliveryStage || '';
+      const createdMs = getTimestampMs(current.createdAt) || nowMs;
+      const actorName = sanitizeStr(rider.fullName || 'Rider', FIELD_LIMITS.displayName);
+      const safeActorUid = sanitizeStr(riderUid || rider.uid || '', FIELD_LIMITS.id);
+      const isPrePickupStatus =
+        previousStatus === 'confirmed' ||
+        previousStatus === 'preparing' ||
+        previousStatus === 'ready_for_delivery' ||
+        previousStatus === 'rider_assigned';
+
+      if (action === 'acknowledge') {
+        if (!isPrePickupStatus) {
+          throw new Error('Order is not awaiting assignment acknowledgment.');
+        }
+        const nextStage: RiderDeliveryStage =
+          currentStage === 'arrived_at_store' ? 'arrived_at_store' : 'assigned';
+        const nextHistory = sanitizeHistory(
+          [
+            ...(current.statusHistory || []),
+            {
+              status: previousStatus,
+              previousStatus,
+              newStatus: nextStage,
+              actorUid: safeActorUid,
+              actorName,
+              note: sanitizeStr(
+                `Rider ${actorName} acknowledged delivery assignment`,
+                FIELD_LIMITS.historyNote
+              ),
+              timestampMs: nowMs,
+              actorRole: 'rider',
+            },
+          ],
+          previousStatus,
+          createdMs
+        );
+        tx.update(ref, {
           riderAcknowledged: true,
-          riderDeliveryStage: current.riderDeliveryStage || 'assigned',
+          riderDeliveryStage: nextStage,
           statusHistory: nextHistory,
-          updatedAt: nowMs,
-        },
-        previousStatus,
-        statusChanged: false,
-      };
-    }
-
-    if (action === 'arrive_store') {
-      if (!isPrePickupStatus) {
-        throw new Error('Order must be awaiting pickup before confirming arrival at store.');
-      }
-      const nextHistory = sanitizeHistory(
-        [
-          ...(current.statusHistory || []),
-          {
-            status: previousStatus,
-            note: sanitizeStr(
-              `Rider ${rider.fullName} arrived at ${current.storeName || 'store'} for pickup`,
-              FIELD_LIMITS.historyNote
-            ),
-            timestampMs: nowMs,
-            actorRole: 'rider',
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          updatedOrder: {
+            ...current,
+            riderAcknowledged: true,
+            riderDeliveryStage: nextStage,
+            statusHistory: nextHistory,
+            updatedAt: nowMs,
           },
-        ],
-        previousStatus,
-        createdMs
-      );
-      await updateDoc(ref, {
-        riderAcknowledged: true,
-        riderDeliveryStage: 'arrived_at_store',
-        arrivedAtStoreAt: nowMs,
-        statusHistory: nextHistory,
-        updatedAt: serverTimestamp(),
-      });
-      return {
-        updatedOrder: {
-          ...current,
+          previousStatus,
+          statusChanged: false,
+        };
+      }
+
+      if (action === 'arrive_store') {
+        if (!isPrePickupStatus) {
+          throw new Error('Order must be Ready for Pickup before confirming arrival at store.');
+        }
+        if (currentStage === 'arrived_at_store') {
+          throw new Error('Arrival at store has already been confirmed for this order.');
+        }
+        const nextHistory = sanitizeHistory(
+          [
+            ...(current.statusHistory || []),
+            {
+              status: previousStatus,
+              previousStatus,
+              newStatus: 'arrived_at_store',
+              actorUid: safeActorUid,
+              actorName,
+              note: sanitizeStr(
+                `Rider ${actorName} arrived at ${current.storeName || 'store'} for pickup`,
+                FIELD_LIMITS.historyNote
+              ),
+              timestampMs: nowMs,
+              actorRole: 'rider',
+            },
+          ],
+          previousStatus,
+          createdMs
+        );
+        tx.update(ref, {
           riderAcknowledged: true,
           riderDeliveryStage: 'arrived_at_store',
-          arrivedAtStoreAt: nowMs,
+          arrivedAtStoreAt: serverTimestamp(),
           statusHistory: nextHistory,
-          updatedAt: nowMs,
-        },
-        previousStatus,
-        statusChanged: false,
-      };
-    }
-
-    if (action === 'pickup') {
-      if (!isPrePickupStatus) {
-        throw new Error('Order must be ready or awaiting pickup before confirming order pickup.');
-      }
-      const nextHistory = sanitizeHistory(
-        [
-          ...(current.statusHistory || []),
-          {
-            status: 'out_for_delivery',
-            note: sanitizeStr(
-              `Rider ${rider.fullName} picked up order from ${current.storeName || 'store'}`,
-              FIELD_LIMITS.historyNote
-            ),
-            timestampMs: nowMs,
-            actorRole: 'rider',
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          updatedOrder: {
+            ...current,
+            riderAcknowledged: true,
+            riderDeliveryStage: 'arrived_at_store',
+            arrivedAtStoreAt: nowMs,
+            statusHistory: nextHistory,
+            updatedAt: nowMs,
           },
-        ],
-        'out_for_delivery',
-        createdMs
-      );
-      await updateDoc(ref, {
-        status: 'out_for_delivery',
-        orderStatus: 'out_for_delivery',
-        riderAcknowledged: true,
-        riderDeliveryStage: 'picked_up',
-        pickedUpAt: nowMs,
-        statusHistory: nextHistory,
-        updatedAt: serverTimestamp(),
-      });
-      return {
-        updatedOrder: {
-          ...current,
+          previousStatus,
+          statusChanged: false,
+        };
+      }
+
+      if (action === 'pickup') {
+        if (!isPrePickupStatus) {
+          throw new Error('Order must be ready for pickup before confirming order pickup.');
+        }
+        if (currentStage !== 'arrived_at_store') {
+          throw new Error('Please confirm "Arrived at Store" before marking the order Picked Up.');
+        }
+        const nextHistory = sanitizeHistory(
+          [
+            ...(current.statusHistory || []),
+            {
+              status: 'out_for_delivery',
+              previousStatus,
+              newStatus: 'picked_up',
+              actorUid: safeActorUid,
+              actorName,
+              note: sanitizeStr(
+                `Rider ${actorName} picked up order from ${current.storeName || 'store'}`,
+                FIELD_LIMITS.historyNote
+              ),
+              timestampMs: nowMs,
+              actorRole: 'rider',
+            },
+          ],
+          'out_for_delivery',
+          createdMs
+        );
+        tx.update(ref, {
           status: 'out_for_delivery',
           orderStatus: 'out_for_delivery',
           riderAcknowledged: true,
           riderDeliveryStage: 'picked_up',
-          pickedUpAt: nowMs,
+          pickedUpAt: serverTimestamp(),
           statusHistory: nextHistory,
-          updatedAt: nowMs,
-        },
-        previousStatus,
-        statusChanged: true,
-      };
-    }
-
-    if (action === 'start_delivery') {
-      if (previousStatus !== 'out_for_delivery') {
-        throw new Error('Order must be picked up before starting navigation to the customer.');
-      }
-      const nextHistory = sanitizeHistory(
-        [
-          ...(current.statusHistory || []),
-          {
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          updatedOrder: {
+            ...current,
             status: 'out_for_delivery',
-            note: sanitizeStr(
-              `Rider ${rider.fullName} is now on the way to customer`,
-              FIELD_LIMITS.historyNote
-            ),
-            timestampMs: nowMs,
-            actorRole: 'rider',
+            orderStatus: 'out_for_delivery',
+            riderAcknowledged: true,
+            riderDeliveryStage: 'picked_up',
+            pickedUpAt: nowMs,
+            statusHistory: nextHistory,
+            updatedAt: nowMs,
           },
-        ],
-        'out_for_delivery',
-        createdMs
-      );
-      await updateDoc(ref, {
-        riderDeliveryStage: 'on_the_way',
-        onTheWayAt: nowMs,
-        statusHistory: nextHistory,
-        updatedAt: serverTimestamp(),
-      });
-      return {
-        updatedOrder: {
-          ...current,
+          previousStatus,
+          statusChanged: true,
+        };
+      }
+
+      if (action === 'start_delivery') {
+        if (previousStatus !== 'out_for_delivery') {
+          throw new Error('Order must be Picked Up before marking Out for Delivery.');
+        }
+        if (currentStage === 'on_the_way' || currentStage === 'arrived_at_customer') {
+          throw new Error('Order is already marked On the Way to Customer.');
+        }
+        const nextHistory = sanitizeHistory(
+          [
+            ...(current.statusHistory || []),
+            {
+              status: 'out_for_delivery',
+              previousStatus,
+              newStatus: 'on_the_way',
+              actorUid: safeActorUid,
+              actorName,
+              note: sanitizeStr(
+                `Rider ${actorName} is now on the way to customer`,
+                FIELD_LIMITS.historyNote
+              ),
+              timestampMs: nowMs,
+              actorRole: 'rider',
+            },
+          ],
+          'out_for_delivery',
+          createdMs
+        );
+        tx.update(ref, {
           riderDeliveryStage: 'on_the_way',
-          onTheWayAt: nowMs,
+          onTheWayAt: serverTimestamp(),
           statusHistory: nextHistory,
-          updatedAt: nowMs,
-        },
-        previousStatus,
-        statusChanged: false,
-      };
-    }
-
-    if (action === 'arrive_customer') {
-      if (previousStatus !== 'out_for_delivery') {
-        throw new Error('Order must be out for delivery before confirming arrival at customer location.');
-      }
-      const nextHistory = sanitizeHistory(
-        [
-          ...(current.statusHistory || []),
-          {
-            status: 'out_for_delivery',
-            note: sanitizeStr(
-              `Rider ${rider.fullName} arrived at customer delivery location`,
-              FIELD_LIMITS.historyNote
-            ),
-            timestampMs: nowMs,
-            actorRole: 'rider',
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          updatedOrder: {
+            ...current,
+            riderDeliveryStage: 'on_the_way',
+            onTheWayAt: nowMs,
+            statusHistory: nextHistory,
+            updatedAt: nowMs,
           },
-        ],
-        'out_for_delivery',
-        createdMs
-      );
-      await updateDoc(ref, {
-        riderDeliveryStage: 'arrived_at_customer',
-        arrivedAtCustomerAt: nowMs,
-        statusHistory: nextHistory,
-        updatedAt: serverTimestamp(),
-      });
-      return {
-        updatedOrder: {
-          ...current,
-          riderDeliveryStage: 'arrived_at_customer',
-          arrivedAtCustomerAt: nowMs,
-          statusHistory: nextHistory,
-          updatedAt: nowMs,
-        },
-        previousStatus,
-        statusChanged: false,
-      };
-    }
-
-    if (action === 'deliver') {
-      if (previousStatus !== 'out_for_delivery') {
-        throw new Error('Order must be Out for Delivery before marking delivered.');
+          previousStatus,
+          statusChanged: false,
+        };
       }
+
+      if (action === 'arrive_customer') {
+        if (previousStatus !== 'out_for_delivery') {
+          throw new Error('Order must be Out for Delivery before confirming arrival at customer location.');
+        }
+        if (currentStage === 'picked_up' || currentStage === '') {
+          throw new Error('Please confirm "On the Way to Customer" before confirming arrival at customer location.');
+        }
+        if (currentStage === 'arrived_at_customer') {
+          throw new Error('Arrival at customer location is already confirmed.');
+        }
+        const nextHistory = sanitizeHistory(
+          [
+            ...(current.statusHistory || []),
+            {
+              status: 'out_for_delivery',
+              previousStatus,
+              newStatus: 'arrived_at_customer',
+              actorUid: safeActorUid,
+              actorName,
+              note: sanitizeStr(
+                `Rider ${actorName} arrived at customer delivery location`,
+                FIELD_LIMITS.historyNote
+              ),
+              timestampMs: nowMs,
+              actorRole: 'rider',
+            },
+          ],
+          'out_for_delivery',
+          createdMs
+        );
+        tx.update(ref, {
+          riderDeliveryStage: 'arrived_at_customer',
+          arrivedAtCustomerAt: serverTimestamp(),
+          statusHistory: nextHistory,
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          updatedOrder: {
+            ...current,
+            riderDeliveryStage: 'arrived_at_customer',
+            arrivedAtCustomerAt: nowMs,
+            statusHistory: nextHistory,
+            updatedAt: nowMs,
+          },
+          previousStatus,
+          statusChanged: false,
+        };
+      }
+
+      if (action === 'deliver') {
+        if (previousStatus !== 'out_for_delivery') {
+          throw new Error('Order must be Out for Delivery before marking delivered.');
+        }
+        if (currentStage === 'picked_up' || currentStage === '') {
+          throw new Error('Please tap "On the Way to Customer" before confirming delivery.');
+        }
+        const nextHistory = sanitizeHistory(
+          [
+            ...(current.statusHistory || []),
+            {
+              status: 'delivered',
+              previousStatus,
+              newStatus: 'delivered',
+              actorUid: safeActorUid,
+              actorName,
+              note: sanitizeStr(
+                `Order successfully delivered to customer by ${actorName}`,
+                FIELD_LIMITS.historyNote
+              ),
+              timestampMs: nowMs,
+              actorRole: 'rider',
+            },
+          ],
+          'delivered',
+          createdMs
+        );
+        tx.update(ref, {
+          status: 'delivered',
+          orderStatus: 'delivered',
+          riderDeliveryStage: 'delivered',
+          deliveredAt: serverTimestamp(),
+          statusHistory: nextHistory,
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          updatedOrder: {
+            ...current,
+            status: 'delivered',
+            orderStatus: 'delivered',
+            riderDeliveryStage: 'delivered',
+            deliveredAt: nowMs,
+            statusHistory: nextHistory,
+            updatedAt: nowMs,
+          },
+          previousStatus,
+          statusChanged: true,
+        };
+      }
+
+      if (action === 'report_issue') {
+        if (!isPrePickupStatus && previousStatus !== 'out_for_delivery') {
+          throw new Error('Delivery issues can only be reported on active delivery orders.');
+        }
+        const reason = params.issueReason || 'other';
+        const reasonLabels: Record<string, string> = {
+          customer_unavailable: 'Customer unavailable',
+          incorrect_address: 'Incorrect address',
+          reschedule_requested: 'Customer requested rescheduling',
+          other: 'Delivery issue reported',
+        };
+        const cleanNote = sanitizeStr(params.issueNote || '', 240);
+        const nextHistory = sanitizeHistory(
+          [
+            ...(current.statusHistory || []),
+            {
+              status: previousStatus,
+              previousStatus,
+              newStatus: `issue_${reason}`,
+              actorUid: safeActorUid,
+              actorName,
+              note: sanitizeStr(
+                `Delivery Issue (${reasonLabels[reason] || reason})${cleanNote ? `: ${cleanNote}` : ''} — reported by ${actorName}`,
+                FIELD_LIMITS.historyNote
+              ),
+              timestampMs: nowMs,
+              actorRole: 'rider',
+            },
+          ],
+          previousStatus,
+          createdMs
+        );
+        tx.update(ref, {
+          deliveryIssueReason: reason,
+          deliveryIssueNote: cleanNote,
+          deliveryIssueReportedAtMs: nowMs,
+          deliveryIssueReportedBy: riderUid,
+          deliveryIssueResolved: false,
+          statusHistory: nextHistory,
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          updatedOrder: {
+            ...current,
+            deliveryIssueReason: reason,
+            deliveryIssueNote: cleanNote,
+            deliveryIssueReportedAtMs: nowMs,
+            deliveryIssueReportedBy: riderUid,
+            deliveryIssueResolved: false,
+            statusHistory: nextHistory,
+            updatedAt: nowMs,
+          },
+          previousStatus,
+          statusChanged: false,
+        };
+      }
+
+      // collect_cod (separate confirmation step after delivered)
+      if (previousStatus !== 'delivered' || current.paymentStatus !== 'pending_collection') {
+        throw new Error('Order must be delivered with pending COD before confirming cash collection.');
+      }
+      const confirmedAmount =
+        typeof params.collectedAmount === 'number' && params.collectedAmount >= 0
+          ? Number(params.collectedAmount.toFixed(2))
+          : Number(current.totalAmount);
       const nextHistory = sanitizeHistory(
         [
           ...(current.statusHistory || []),
           {
             status: 'delivered',
+            previousStatus,
+            newStatus: 'cod_collected',
+            actorUid: safeActorUid,
+            actorName,
             note: sanitizeStr(
-              `Order successfully delivered to customer by ${rider.fullName}`,
+              `COD payment (₱${confirmedAmount.toFixed(2)}) collected by ${actorName}`,
               FIELD_LIMITS.historyNote
             ),
             timestampMs: nowMs,
@@ -1627,119 +1806,7 @@ export async function riderUpdateOrderInFirestore(params: {
         'delivered',
         createdMs
       );
-      await updateDoc(ref, {
-        status: 'delivered',
-        orderStatus: 'delivered',
-        riderDeliveryStage: 'delivered',
-        deliveredAt: nowMs,
-        statusHistory: nextHistory,
-        updatedAt: serverTimestamp(),
-      });
-      return {
-        updatedOrder: {
-          ...current,
-          status: 'delivered',
-          orderStatus: 'delivered',
-          riderDeliveryStage: 'delivered',
-          deliveredAt: nowMs,
-          statusHistory: nextHistory,
-          updatedAt: nowMs,
-        },
-        previousStatus,
-        statusChanged: true,
-      };
-    }
-
-    if (action === 'report_issue') {
-      if (!isPrePickupStatus && previousStatus !== 'out_for_delivery') {
-        throw new Error('Delivery issues can only be reported on active delivery orders.');
-      }
-      const reason = params.issueReason || 'other';
-      const reasonLabels: Record<string, string> = {
-        customer_unavailable: 'Customer unavailable',
-        incorrect_address: 'Incorrect address',
-        reschedule_requested: 'Customer requested rescheduling',
-        other: 'Delivery issue reported',
-      };
-      const cleanNote = sanitizeStr(params.issueNote || '', 240);
-      const nextHistory = sanitizeHistory(
-        [
-          ...(current.statusHistory || []),
-          {
-            status: previousStatus,
-            note: sanitizeStr(
-              `Delivery Issue (${reasonLabels[reason] || reason})${cleanNote ? `: ${cleanNote}` : ''} — reported by ${rider.fullName}`,
-              FIELD_LIMITS.historyNote
-            ),
-            timestampMs: nowMs,
-            actorRole: 'rider',
-          },
-        ],
-        previousStatus,
-        createdMs
-      );
-      await updateDoc(ref, {
-        deliveryIssueReason: reason,
-        deliveryIssueNote: cleanNote,
-        deliveryIssueReportedAtMs: nowMs,
-        deliveryIssueReportedBy: riderUid,
-        deliveryIssueResolved: false,
-        statusHistory: nextHistory,
-        updatedAt: serverTimestamp(),
-      });
-      return {
-        updatedOrder: {
-          ...current,
-          deliveryIssueReason: reason,
-          deliveryIssueNote: cleanNote,
-          deliveryIssueReportedAtMs: nowMs,
-          deliveryIssueReportedBy: riderUid,
-          deliveryIssueResolved: false,
-          statusHistory: nextHistory,
-          updatedAt: nowMs,
-        },
-        previousStatus,
-        statusChanged: false,
-      };
-    }
-
-    // collect_cod (separate confirmation step after delivered)
-    if (previousStatus !== 'delivered' || current.paymentStatus !== 'pending_collection') {
-      throw new Error('Order must be delivered with pending COD before confirming cash collection.');
-    }
-    const confirmedAmount =
-      typeof params.collectedAmount === 'number' && params.collectedAmount >= 0
-        ? Number(params.collectedAmount.toFixed(2))
-        : Number(current.totalAmount);
-    const nextHistory = sanitizeHistory(
-      [
-        ...(current.statusHistory || []),
-        {
-          status: 'delivered',
-          note: sanitizeStr(
-            `COD payment (₱${confirmedAmount.toFixed(2)}) collected by ${rider.fullName}`,
-            FIELD_LIMITS.historyNote
-          ),
-          timestampMs: nowMs,
-          actorRole: 'rider',
-        },
-      ],
-      'delivered',
-      createdMs
-    );
-    await updateDoc(ref, {
-      paymentStatus: 'collected',
-      codCollectedAtMs: nowMs,
-      codCollectedBy: riderUid,
-      codCollectedAmount: confirmedAmount,
-      codCollectionStatus: 'collected',
-      codReconciliationStatus: 'pending_verification',
-      statusHistory: nextHistory,
-      updatedAt: serverTimestamp(),
-    });
-    return {
-      updatedOrder: {
-        ...current,
+      tx.update(ref, {
         paymentStatus: 'collected',
         codCollectedAtMs: nowMs,
         codCollectedBy: riderUid,
@@ -1747,11 +1814,24 @@ export async function riderUpdateOrderInFirestore(params: {
         codCollectionStatus: 'collected',
         codReconciliationStatus: 'pending_verification',
         statusHistory: nextHistory,
-        updatedAt: nowMs,
-      },
-      previousStatus,
-      statusChanged: false,
-    };
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        updatedOrder: {
+          ...current,
+          paymentStatus: 'collected',
+          codCollectedAtMs: nowMs,
+          codCollectedBy: riderUid,
+          codCollectedAmount: confirmedAmount,
+          codCollectionStatus: 'collected',
+          codReconciliationStatus: 'pending_verification',
+          statusHistory: nextHistory,
+          updatedAt: nowMs,
+        },
+        previousStatus,
+        statusChanged: false,
+      };
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `orders/${order.id}`);
   }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -45,6 +45,7 @@ import { formatCoordinates } from '../lib/maps';
 import {
   formatDateTime,
   formatPHP,
+  getRiderMilestoneTimestamps,
   getTimestampMs,
   ORDER_STATUS_META,
 } from '../lib/catalog';
@@ -58,7 +59,6 @@ import {
   subscribeToRiderOrders,
 } from '../lib/ordersSync';
 import {
-  ensureOrderNotification,
   ensureRiderStageCustomerNotification,
 } from '../lib/messaging';
 import {
@@ -172,6 +172,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
   const [ordersError, setOrdersError] = useState<string | null>(null);
 
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+  const inFlightOrderIdsRef = useRef<Set<string>>(new Set());
   const [togglingAvailability, setTogglingAvailability] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; tone: 'success' | 'error' } | null>(
     null
@@ -539,7 +540,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
     order: Order,
     action: RiderWorkflowAction
   ) => {
-    if (!riderProfile || !user) return;
+    if (!riderProfile || !user) {
+      notify('Your rider session is not active. Please sign in again and retry.', 'error');
+      return;
+    }
     if (isPreLaunchMode) {
       notify(
         'Delivery transactions are disabled during Pre-Launch Mode (Official Launch in January 2027).',
@@ -547,6 +551,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       );
       return;
     }
+    if (inFlightOrderIdsRef.current.has(order.id)) {
+      return;
+    }
+    inFlightOrderIdsRef.current.add(order.id);
     setBusyOrderId(order.id);
     try {
       const result = await riderUpdateOrderInFirestore({
@@ -556,14 +564,12 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
         action,
       });
 
-      // Mirror canonical transitions to SQL API best-effort
-      if (action === 'acknowledge' || action === 'pickup' || action === 'deliver') {
-        void apiRequest(`/api/rider/orders/${encodeURIComponent(order.id)}`, {
-          method: 'PATCH',
-          requireAuth: true,
-          body: { action },
-        }).catch(() => {});
-      }
+      // Mirror delivery transitions to SQL API best-effort (never blocks Firestore confirmation)
+      void apiRequest(`/api/rider/orders/${encodeURIComponent(order.id)}`, {
+        method: 'PATCH',
+        requireAuth: true,
+        body: { action },
+      }).catch(() => {});
 
       // Map rider action to milestone stage for automatic Customer & Seller notifications
       const stageByAction: Partial<Record<RiderWorkflowAction, RiderDeliveryStage>> = {
@@ -582,7 +588,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
           stage: milestoneStage,
         });
 
-        // 1. Notify Customer (in-app Firestore NOTIFICATIONS + FCM push)
+        // 1. Notify Customer (single deduplicated in-app Firestore NOTIFICATIONS doc + FCM push)
         void ensureRiderStageCustomerNotification({
           order: result.updatedOrder,
           stageKey: copy.dedupeSuffix,
@@ -590,15 +596,6 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
           title: copy.customerTitle,
           message: copy.customerMessage,
         });
-
-        if (action === 'pickup' || action === 'deliver') {
-          const nextStatus = action === 'pickup' ? 'out_for_delivery' : 'delivered';
-          void ensureOrderNotification(
-            result.updatedOrder,
-            nextStatus,
-            result.previousStatus
-          );
-        }
 
         void apiRequest('/api/push/send', {
           method: 'POST',
@@ -650,7 +647,8 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
-      setBusyOrderId(null);
+      inFlightOrderIdsRef.current.delete(order.id);
+      setBusyOrderId((prev) => (prev === order.id ? null : prev));
     }
   };
 
@@ -661,6 +659,8 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       notify('Delivery issue reporting is disabled during Pre-Launch Mode.', 'error');
       return;
     }
+    if (inFlightOrderIdsRef.current.has(issueModalOrder.id)) return;
+    inFlightOrderIdsRef.current.add(issueModalOrder.id);
     setBusyOrderId(issueModalOrder.id);
     try {
       await riderUpdateOrderInFirestore({
@@ -697,7 +697,8 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
-      setBusyOrderId(null);
+      inFlightOrderIdsRef.current.delete(issueModalOrder.id);
+      setBusyOrderId((prev) => (prev === issueModalOrder.id ? null : prev));
     }
   };
 
@@ -716,7 +717,8 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       notify('Please enter a valid collected cash amount.', 'error');
       return;
     }
-
+    if (inFlightOrderIdsRef.current.has(codModalOrder.id)) return;
+    inFlightOrderIdsRef.current.add(codModalOrder.id);
     setBusyOrderId(codModalOrder.id);
     try {
       await riderUpdateOrderInFirestore({
@@ -753,7 +755,8 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
-      setBusyOrderId(null);
+      inFlightOrderIdsRef.current.delete(codModalOrder.id);
+      setBusyOrderId((prev) => (prev === codModalOrder.id ? null : prev));
     }
   };
 
@@ -919,17 +922,26 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
         <PreLaunchAnnouncementBanner variant="rider" />
         {feedback && (
           <div
-            className={`rounded-xl px-4 py-3 text-xs font-semibold flex items-start justify-between gap-3 border ${
+            role="status"
+            aria-live="polite"
+            className={`fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] max-w-xl rounded-xl px-4 py-3 text-xs font-semibold flex items-start justify-between gap-3 border shadow-2xl backdrop-blur-md ${
               feedback.tone === 'success'
-                ? 'bg-emerald-950/70 border-emerald-700/60 text-emerald-100'
-                : 'bg-red-950/70 border-red-700/60 text-red-100'
+                ? 'bg-emerald-950/95 border-emerald-500/70 text-emerald-100'
+                : 'bg-red-950/95 border-red-500/80 text-red-100'
             }`}
           >
-            <span>{feedback.text}</span>
+            <div className="flex items-start gap-2.5 min-w-0">
+              {feedback.tone === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              )}
+              <span className="leading-snug">{feedback.text}</span>
+            </div>
             <button
               type="button"
               onClick={() => setFeedback(null)}
-              className="text-current opacity-70 hover:opacity-100"
+              className="text-current opacity-70 hover:opacity-100 shrink-0"
               aria-label="Dismiss alert"
             >
               <X className="w-4 h-4" />
@@ -2158,12 +2170,12 @@ function RiderOrderSummaryCard({
           </button>
         )}
 
-        {actions.primaryNextAction === 'arrive_customer' && (
+        {actions.canArriveAtCustomer && (
           <button
             type="button"
             disabled={isBusy || isPreLaunchMode}
             onClick={() => onAction('arrive_customer')}
-            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold"
+            className="min-h-[44px] px-3.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold"
           >
             {isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Arrived at Customer'}
           </button>
@@ -2346,6 +2358,33 @@ function RiderOrderDetailView({
               );
             })}
           </div>
+
+          {/* Recorded Delivery Milestone Timestamps */}
+          {(() => {
+            const milestones = getRiderMilestoneTimestamps(order);
+            const items = [
+              { label: 'Arrived at Store', ms: milestones.arrivedAtStoreMs },
+              { label: 'Picked Up', ms: milestones.pickedUpMs },
+              { label: 'On the Way', ms: milestones.onTheWayMs },
+              { label: 'At Customer', ms: milestones.arrivedAtCustomerMs },
+              { label: 'Delivered', ms: milestones.deliveredMs },
+            ].filter((m) => m.ms > 0);
+            if (items.length === 0) return null;
+            return (
+              <div className="flex flex-wrap gap-2 pt-1">
+                {items.map((m) => (
+                  <span
+                    key={m.label}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 text-[10px] text-zinc-300"
+                  >
+                    <Clock className="w-3 h-3 text-amber-400" />
+                    <span className="font-semibold text-zinc-400">{m.label}:</span>
+                    <span className="font-mono text-zinc-100">{formatDateTime(m.ms)}</span>
+                  </span>
+                ))}
+              </div>
+            );
+          })()}
 
           {/* Contextual Sequential Action Buttons */}
           {!hideContact && (

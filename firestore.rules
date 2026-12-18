@@ -24,29 +24,26 @@ service cloud.firestore {
     }
 
     function isVerifiedEmailSignedIn() {
-      return isSignedIn() &&
-        'email_verified' in request.auth.token &&
-        request.auth.token.email_verified == true &&
-        'email' in request.auth.token &&
-        request.auth.token.email is string;
+      return request.auth != null &&
+        request.auth.token.get('email_verified', false) == true &&
+        request.auth.token.get('email', '').size() >= 3;
     }
 
     function hasCustomerEmailSignedIn() {
-      return isSignedIn() &&
-        'email' in request.auth.token &&
-        request.auth.token.email is string &&
-        request.auth.token.email.size() >= 3;
+      return request.auth != null &&
+        request.auth.token.get('email', '').size() >= 3;
     }
 
     function isLegacyPhoneSignedIn() {
-      return isSignedIn() &&
-        'phone_number' in request.auth.token &&
-        request.auth.token.phone_number is string &&
-        request.auth.token.phone_number.size() >= 10;
+      return request.auth != null &&
+        request.auth.token.get('phone_number', '').size() >= 10;
     }
 
     function isVerifiedSignedIn() {
-      return hasCustomerEmailSignedIn() || isLegacyPhoneSignedIn();
+      return request.auth != null && (
+        request.auth.token.get('email', '').size() >= 3 ||
+        request.auth.token.get('phone_number', '').size() >= 10
+      );
     }
 
     function emailToId(email) {
@@ -77,14 +74,25 @@ service cloud.firestore {
 
     function isActiveRiderData(riderData) {
       return riderData.isActive == true &&
-        (!('accountStatus' in riderData) || riderData.accountStatus == 'active') &&
-        (riderData.uid == '' || riderData.uid == request.auth.uid);
+        riderData.get('accountStatus', 'active') == 'active' &&
+        (
+          riderData.get('uid', '') != ''
+            ? riderData.uid == request.auth.uid
+            : riderData.get('authUid', '') in ['', request.auth.uid]
+        );
     }
 
     function isActiveRider() {
+      let riderPath = /databases/$(database)/documents/riders/$(emailToId(request.auth.token.email));
       return hasCustomerEmailSignedIn() &&
-        exists(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))) &&
-        isActiveRiderData(get(/databases/$(database)/documents/riders/$(emailToId(request.auth.token.email))).data);
+        exists(riderPath) &&
+        isActiveRiderData(get(riderPath).data);
+    }
+
+    function isOrderAssignedToCallerRider(orderData) {
+      let rId = emailToId(request.auth.token.email);
+      return hasCustomerEmailSignedIn() &&
+        (orderData.get('riderId', '') == rId || orderData.get('assignedRiderId', '') == rId);
     }
 
     function isApprovedActiveStoreData(storeData) {
@@ -97,23 +105,21 @@ service cloud.firestore {
     }
 
     function isOrderOwnedBySellerForCustomer(orderData, customerId) {
-      return 'storeOwnerUid' in orderData &&
-        orderData.storeOwnerUid == request.auth.uid &&
-        'customerId' in orderData &&
-        orderData.customerId == customerId;
+      return orderData.get('storeOwnerUid', '') == request.auth.uid &&
+        orderData.get('customerId', '') == customerId;
     }
 
     function isDeliveredOrderForActiveRider(orderData) {
-      return 'riderId' in orderData &&
-        orderData.riderId == emailToId(request.auth.token.email) &&
-        'status' in orderData &&
-        orderData.status == 'delivered';
+      return isOrderAssignedToCallerRider(orderData) &&
+        orderData.get('status', '') == 'delivered';
     }
 
     function isAssignedRiderOrderFor(orderId, recipientField, recipientUid) {
-      let ord = get(/databases/$(database)/documents/orders/$(orderId)).data;
-      return ord.riderId == emailToId(request.auth.token.email) &&
-        ord[recipientField] == recipientUid;
+      let ordPath = /databases/$(database)/documents/orders/$(orderId);
+      let ord = get(ordPath).data;
+      return exists(ordPath) &&
+        isOrderAssignedToCallerRider(ord) &&
+        ord.get(recipientField, '') == recipientUid;
     }
 
     function isConversationAfterMatch(convId, storeId, customerUid) {
@@ -123,10 +129,8 @@ service cloud.firestore {
 
     function isDeliveredCollectedOrderDataForActiveRider(orderData) {
       return isDeliveredOrderForActiveRider(orderData) &&
-        'paymentStatus' in orderData &&
-        orderData.paymentStatus == 'collected' &&
-        'codCollectedBy' in orderData &&
-        orderData.codCollectedBy == request.auth.uid;
+        orderData.get('paymentStatus', '') == 'collected' &&
+        orderData.get('codCollectedBy', '') == request.auth.uid;
     }
 
     function isValidDeliveredCollectedOrderForRider(orderId) {
@@ -178,8 +182,7 @@ service cloud.firestore {
     }
 
     function isValidRiderCommissionTransactionCreate(commData, commissionId) {
-      return isActiveRider() &&
-        commData.entryType == 'deduction' &&
+      return commData.entryType == 'deduction' &&
         commData.status == 'paid' &&
         commData.authorizedSource == 'rider_cod_collection' &&
         commData.authorizedByUid == request.auth.uid &&
@@ -1044,28 +1047,28 @@ service cloud.firestore {
 
     function isImmutableOrderPreserved(d, prev) {
       return d.id == prev.id &&
-        d.orderNumber == prev.orderNumber &&
-        d.idempotencyKey == prev.idempotencyKey &&
-        (!('storeId' in prev) || d.storeId == prev.storeId) &&
-        (!('storeName' in prev) || d.storeName == prev.storeName) &&
-        (!('storeOwnerUid' in prev) || d.storeOwnerUid == prev.storeOwnerUid) &&
         d.customerId == prev.customerId &&
-        d.customerEmail == prev.customerEmail &&
-        d.deliveryAddress == prev.deliveryAddress &&
-        (!('latitude' in prev) || d.latitude == prev.latitude) &&
-        (!('longitude' in prev) || d.longitude == prev.longitude) &&
-        (!('mapAddress' in prev) || d.mapAddress == prev.mapAddress) &&
-        (!('locationConfirmed' in prev) || d.locationConfirmed == prev.locationConfirmed) &&
-        (!('locationUpdatedAt' in prev) || d.locationUpdatedAt == prev.locationUpdatedAt) &&
-        d.deliveryAreaId == prev.deliveryAreaId &&
-        d.estimatedDeliveryTime == prev.estimatedDeliveryTime &&
-        d.items == prev.items &&
-        d.subtotal == prev.subtotal &&
-        d.deliveryFee == prev.deliveryFee &&
-        d.totalAmount == prev.totalAmount &&
-        d.fulfillmentType == prev.fulfillmentType &&
-        d.paymentMethod == prev.paymentMethod &&
-        d.createdAt == prev.createdAt;
+        d.get('orderNumber', null) == prev.get('orderNumber', null) &&
+        d.get('idempotencyKey', null) == prev.get('idempotencyKey', null) &&
+        d.get('storeId', null) == prev.get('storeId', null) &&
+        d.get('storeName', null) == prev.get('storeName', null) &&
+        d.get('storeOwnerUid', null) == prev.get('storeOwnerUid', null) &&
+        d.get('customerEmail', null) == prev.get('customerEmail', null) &&
+        d.get('deliveryAddress', null) == prev.get('deliveryAddress', null) &&
+        d.get('latitude', null) == prev.get('latitude', null) &&
+        d.get('longitude', null) == prev.get('longitude', null) &&
+        d.get('mapAddress', null) == prev.get('mapAddress', null) &&
+        d.get('locationConfirmed', null) == prev.get('locationConfirmed', null) &&
+        d.get('locationUpdatedAt', null) == prev.get('locationUpdatedAt', null) &&
+        d.get('deliveryAreaId', null) == prev.get('deliveryAreaId', null) &&
+        d.get('estimatedDeliveryTime', null) == prev.get('estimatedDeliveryTime', null) &&
+        d.get('items', null) == prev.get('items', null) &&
+        d.get('subtotal', null) == prev.get('subtotal', null) &&
+        d.get('deliveryFee', null) == prev.get('deliveryFee', null) &&
+        d.get('totalAmount', null) == prev.get('totalAmount', null) &&
+        d.get('fulfillmentType', null) == prev.get('fulfillmentType', null) &&
+        d.get('paymentMethod', null) == prev.get('paymentMethod', null) &&
+        d.get('createdAt', null) == prev.get('createdAt', null);
     }
 
     // === Validation Blueprints (Messaging, Notifications, Promotions, Settings) ===
@@ -2013,12 +2016,9 @@ service cloud.firestore {
     }
 
     function isApprovedActiveStoreForOwnerData(storeData, expectedOwnerUid) {
-      return 'ownerUid' in storeData &&
-        storeData.ownerUid == expectedOwnerUid &&
-        'approvalStatus' in storeData &&
-        storeData.approvalStatus == 'APPROVED' &&
-        'isActive' in storeData &&
-        storeData.isActive == true;
+      return storeData.get('ownerUid', '') == expectedOwnerUid &&
+        storeData.get('approvalStatus', '') == 'APPROVED' &&
+        storeData.get('isActive', false) == true;
     }
 
     function isValidStoreConversation(data, convId) {
@@ -2368,7 +2368,7 @@ service cloud.firestore {
         isAdmin() ||
         existing().customerId == request.auth.uid ||
         ('storeOwnerUid' in existing() && existing().storeOwnerUid == request.auth.uid && 'storeId' in existing() && isApprovedActiveStoreOwner(existing().storeId)) ||
-        (existing().riderId != '' && existing().riderId == emailToId(request.auth.token.email) && isActiveRider())
+        (isOrderAssignedToCallerRider(existing()) && isActiveRider())
       );
 
       // Pillar 8: Secure List Queries (No get()/exists() in allow list)
@@ -2376,13 +2376,14 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.customerId == request.auth.uid ||
         resource.data.storeOwnerUid == request.auth.uid ||
-        (hasCustomerEmailSignedIn() && resource.data.riderId != '' && resource.data.riderId == emailToId(request.auth.token.email))
+        isOrderAssignedToCallerRider(resource.data)
       );
 
       allow create, update: if isOfficialLaunchMode() &&
         isVerifiedSignedIn() &&
         isValidId(orderId) &&
-        incoming().updatedAt == request.time && (
+        incoming().updatedAt == request.time &&
+        (resource == null || isImmutableOrderPreserved(incoming(), existing())) && (
           isAdmin()
             ? (
                 incoming().status in [
@@ -2397,7 +2398,6 @@ service cloud.firestore {
                         incoming().createdAt is timestamp
                       )
                     : (
-                        isImmutableOrderPreserved(incoming(), existing()) &&
                         incoming().diff(existing()).affectedKeys().hasOnly([
                           'orderId', 'customerName', 'customerPhone', 'barangay',
                           'status', 'orderStatus', 'riderDeliveryStage',
@@ -2408,7 +2408,8 @@ service cloud.firestore {
                           'deliveryIssueReportedBy', 'deliveryIssueResolved',
                           'cancelReason', 'statusHistory', 'updatedAt',
                           'confirmedAt', 'preparingAt', 'readyForDeliveryAt',
-                          'pickedUpAt', 'deliveredAt', 'cancelledAt'
+                          'arrivedAtStoreAt', 'pickedUpAt', 'onTheWayAt', 'arrivedAtCustomerAt',
+                          'deliveredAt', 'cancelledAt'
                         ])
                       )
                 )
@@ -2416,52 +2417,89 @@ service cloud.firestore {
             : (
                 resource == null
                   ? isValidCustomerOrderCreate(orderId)
-                  : (
-                      isImmutableOrderPreserved(incoming(), existing()) && (
-          // Tier 2: Assigned active rider — exact permitted delivery state transitions
+                  : ( (
+          // Tier 2: Assigned active rider — exact sequential delivery state transitions
           (
-            existing().riderId != '' &&
-            existing().riderId == emailToId(request.auth.token.email) &&
-            isActiveRider() && (
-              // Action 1: Acknowledge, arrived at store, en route to customer, or arrived at customer
-              (
-                incoming().status == existing().status &&
-                (
-                  (
-                    existing().status in ['confirmed', 'preparing', 'ready_for_delivery', 'rider_assigned'] &&
-                    incoming().riderAcknowledged == true &&
-                    (!('riderDeliveryStage' in incoming()) || incoming().riderDeliveryStage in ['assigned', 'arrived_at_store'])
-                  ) ||
-                  (
-                    existing().status == 'out_for_delivery' &&
-                    incoming().riderDeliveryStage in ['on_the_way', 'arrived_at_customer']
-                  )
-                ) &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'riderAcknowledged', 'riderDeliveryStage', 'arrivedAtStoreAt', 'onTheWayAt', 'arrivedAtCustomerAt', 'statusHistory', 'updatedAt'
-                ])
-              ) ||
-              // Action 2: Confirm order picked up (moves canonical status to out_for_delivery)
+            isOrderAssignedToCallerRider(existing()) &&
+            isActiveRider() &&
+            incoming().statusHistory is list &&
+            incoming().statusHistory.size() <= 40 &&
+            (
+              // Actions 1a, 1b, 2a: Pre-transit (Acknowledge, Arrived at Store, Picked Up)
               (
                 existing().status in ['confirmed', 'preparing', 'ready_for_delivery', 'rider_assigned'] &&
-                incoming().status == 'out_for_delivery' &&
-                incoming().orderStatus == 'out_for_delivery' &&
-                incoming().riderAcknowledged == true &&
-                (!('riderDeliveryStage' in incoming()) || incoming().riderDeliveryStage in ['picked_up', 'on_the_way']) &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'orderStatus', 'riderAcknowledged', 'riderDeliveryStage', 'pickedUpAt', 'statusHistory', 'updatedAt'
-                ])
+                incoming().riderAcknowledged == true && (
+                  (
+                    incoming().status == existing().status && (
+                      // Action 1a: Acknowledge Assignment
+                      (
+                        (!('riderDeliveryStage' in incoming()) || incoming().riderDeliveryStage in ['assigned', 'arrived_at_store']) &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'riderAcknowledged', 'riderDeliveryStage', 'statusHistory', 'updatedAt'
+                        ])
+                      ) ||
+                      // Action 1b: Arrived at Store (records Firestore serverTimestamp; prevents duplicate)
+                      (
+                        existing().get('riderDeliveryStage', '') != 'arrived_at_store' &&
+                        incoming().riderDeliveryStage == 'arrived_at_store' &&
+                        incoming().arrivedAtStoreAt == request.time &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'riderAcknowledged', 'riderDeliveryStage', 'arrivedAtStoreAt', 'statusHistory', 'updatedAt'
+                        ])
+                      )
+                    )
+                  ) ||
+                  // Action 2a: Confirm Order Picked Up (requires arrived_at_store first; moves status to out_for_delivery)
+                  (
+                    existing().get('riderDeliveryStage', '') == 'arrived_at_store' &&
+                    incoming().status == 'out_for_delivery' &&
+                    incoming().orderStatus == 'out_for_delivery' &&
+                    incoming().riderDeliveryStage == 'picked_up' &&
+                    incoming().pickedUpAt == request.time &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'orderStatus', 'riderAcknowledged', 'riderDeliveryStage', 'pickedUpAt', 'statusHistory', 'updatedAt'
+                    ])
+                  )
+                )
               ) ||
-              // Action 3: Mark Delivered (does NOT auto-mark COD collected)
+              // Actions 2b, 2c, 3: In-transit (Out for Delivery, Arrived at Customer, Delivered)
               (
-                existing().status == 'out_for_delivery' &&
-                incoming().status == 'delivered' &&
-                incoming().orderStatus == 'delivered' &&
-                incoming().paymentStatus == existing().paymentStatus &&
-                (!('riderDeliveryStage' in incoming()) || incoming().riderDeliveryStage == 'delivered') &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'status', 'orderStatus', 'riderDeliveryStage', 'deliveredAt', 'statusHistory', 'updatedAt'
-                ])
+                existing().status == 'out_for_delivery' && (
+                  (
+                    incoming().status == existing().status && (
+                      // Action 2b: Start Out for Delivery (on_the_way after picked_up)
+                      (
+                        existing().get('riderDeliveryStage', '') in ['', 'picked_up'] &&
+                        incoming().riderDeliveryStage == 'on_the_way' &&
+                        incoming().onTheWayAt == request.time &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'riderDeliveryStage', 'onTheWayAt', 'statusHistory', 'updatedAt'
+                        ])
+                      ) ||
+                      // Action 2c: Optional Arrived at Customer Location (after on_the_way)
+                      (
+                        existing().get('riderDeliveryStage', '') == 'on_the_way' &&
+                        incoming().riderDeliveryStage == 'arrived_at_customer' &&
+                        incoming().arrivedAtCustomerAt == request.time &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'riderDeliveryStage', 'arrivedAtCustomerAt', 'statusHistory', 'updatedAt'
+                        ])
+                      )
+                    )
+                  ) ||
+                  // Action 3: Mark Delivered (requires on_the_way or arrived_at_customer; does NOT auto-mark COD collected)
+                  (
+                    existing().get('riderDeliveryStage', '') in ['on_the_way', 'arrived_at_customer'] &&
+                    incoming().status == 'delivered' &&
+                    incoming().orderStatus == 'delivered' &&
+                    incoming().paymentStatus == existing().paymentStatus &&
+                    incoming().riderDeliveryStage == 'delivered' &&
+                    incoming().deliveredAt == request.time &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'orderStatus', 'riderDeliveryStage', 'deliveredAt', 'statusHistory', 'updatedAt'
+                    ])
+                  )
+                )
               ) ||
               // Action 4: Confirm COD Payment Collected (separate step after delivery)
               (

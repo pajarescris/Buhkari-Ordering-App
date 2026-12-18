@@ -1230,9 +1230,12 @@ async function startServer() {
         const canonicalStatus =
           rawStatus === 'rider_assigned' ? 'ready_for_delivery' : rawStatus;
 
-        if (!callerIsAdmin && !['out_for_delivery', 'delivered'].includes(canonicalStatus)) {
+        if (
+          !callerIsAdmin &&
+          !['ready_for_delivery', 'out_for_delivery', 'delivered'].includes(canonicalStatus)
+        ) {
           return res.status(403).json({
-            error: 'Riders can only trigger Out for Delivery or Delivered notifications.',
+            error: 'Riders can only trigger Ready for Pickup, Out for Delivery, or Delivered notifications.',
           });
         }
 
@@ -1241,12 +1244,19 @@ async function startServer() {
           return res.status(400).json({ error: 'Valid customerId, orderId, and orderStatus are required.' });
         }
 
+        const safeStageTitle = title && title.length <= 140 ? title : copy.title;
+        const safeStageBody = body && body.length <= 600 ? body : copy.body;
+        const safeDedupeKey =
+          dedupeKey && dedupeKey.startsWith(`ord_${orderId}_`)
+            ? dedupeKey
+            : `ord_${orderId}_${canonicalStatus}`;
+
         const result = await dispatchPushNotification({
-          dedupeKey: `ord_${orderId}_${canonicalStatus}`,
+          dedupeKey: safeDedupeKey,
           notificationType: 'order',
           targetUserIds: [targetCustomerId],
-          title: copy.title,
-          body: copy.body,
+          title: safeStageTitle,
+          body: safeStageBody,
           data: {
             actionTarget: 'orders',
             relatedOrderId: orderId,

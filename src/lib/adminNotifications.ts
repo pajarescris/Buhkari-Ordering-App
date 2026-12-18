@@ -345,6 +345,10 @@ export function buildOrderUpdateAdminAlerts(prev: Order, next: Order): AdminAler
   const riderAssignedChanged = Boolean(nextRiderId) && nextRiderId !== prevRiderId;
   const riderAcceptedNow = prev.riderAcknowledged !== true && next.riderAcknowledged === true;
 
+  const prevRiderStage = clampString(prev.riderDeliveryStage, 40).toLowerCase();
+  const nextRiderStage = clampString(next.riderDeliveryStage, 40).toLowerCase();
+  const riderStageChanged = Boolean(nextRiderStage) && nextRiderStage !== prevRiderStage;
+
   const prevIssueReason = clampString(prev.deliveryIssueReason, 60).toLowerCase();
   const nextIssueReason = clampString(next.deliveryIssueReason, 60).toLowerCase();
   const prevIssueTs = Number(prev.deliveryIssueReportedAtMs || 0);
@@ -353,7 +357,13 @@ export function buildOrderUpdateAdminAlerts(prev: Order, next: Order): AdminAler
     Boolean(nextIssueReason) &&
     (nextIssueReason !== prevIssueReason || nextIssueTs !== prevIssueTs);
 
-  if (!statusChanged && !riderAssignedChanged && !riderAcceptedNow && !deliveryIssueReported) {
+  if (
+    !statusChanged &&
+    !riderAssignedChanged &&
+    !riderAcceptedNow &&
+    !riderStageChanged &&
+    !deliveryIssueReported
+  ) {
     return alerts;
   }
 
@@ -402,6 +412,51 @@ export function buildOrderUpdateAdminAlerts(prev: Order, next: Order): AdminAler
     });
   }
 
+  if (riderStageChanged && nextRiderStage !== 'assigned' && nextRiderStage !== 'delivered') {
+    const stageCopy: Record<string, { title: string; message: string }> = {
+      arrived_at_store: {
+        title: 'RIDER ARRIVED AT STORE',
+        message: `Rider ${riderName} has arrived at the store for Order #${orderNumber}.`,
+      },
+      arrived_at_restaurant: {
+        title: 'RIDER ARRIVED AT STORE',
+        message: `Rider ${riderName} has arrived at the store for Order #${orderNumber}.`,
+      },
+      picked_up: {
+        title: 'ORDER PICKED UP',
+        message: `Rider ${riderName} has picked up Order #${orderNumber}.`,
+      },
+      on_the_way: {
+        title: 'RIDER ON THE WAY',
+        message: `Rider ${riderName} is on the way to the customer. Order #${orderNumber}.`,
+      },
+      arrived_at_customer: {
+        title: 'RIDER ARRIVED AT CUSTOMER',
+        message: `Rider ${riderName} has arrived at the customer's location. Order #${orderNumber}.`,
+      },
+    };
+    const matchedStage = stageCopy[nextRiderStage];
+    if (matchedStage) {
+      const stageId = sanitizeDocId(`adm_rider_stage_${next.id}_${nextRiderStage}`);
+      alerts.push({
+        notificationId: stageId,
+        dedupeKey: stageId,
+        category: 'rider_update',
+        title: matchedStage.title,
+        message: matchedStage.message,
+        customerName,
+        customerId: clampString(next.customerId, 128),
+        orderId: next.id,
+        orderNumber,
+        riderName,
+        previousStatus: prevRiderStage || prevStatus,
+        newStatus: nextRiderStage,
+        totalAmount,
+        actionTarget: 'order',
+      });
+    }
+  }
+
   if (riderAssignedChanged && nextStatus !== 'out_for_delivery' && nextStatus !== 'delivered') {
     const id = sanitizeDocId(`adm_rider_assigned_${next.id}_${nextRiderId}`);
     alerts.push({
@@ -426,6 +481,10 @@ export function buildOrderUpdateAdminAlerts(prev: Order, next: Order): AdminAler
   }
 
   if (statusChanged) {
+    if (nextStatus === 'out_for_delivery' && nextRiderStage === 'picked_up') {
+      // Avoid emitting duplicate ORDER PICKED UP alert when adm_rider_stage_${id}_picked_up was already created
+      return alerts;
+    }
     if (nextStatus === 'out_for_delivery') {
       const pickedUpNow = !prev.pickedUpAt && Boolean(next.pickedUpAt);
       const id = sanitizeDocId(`adm_status_${next.id}_out_for_delivery`);

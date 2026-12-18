@@ -419,6 +419,10 @@ export interface StatusHistoryEntry {
   note: string;
   timestampMs: number;
   actorRole: ActorRole;
+  previousStatus?: OrderStatus;
+  newStatus?: string;
+  actorUid?: string;
+  actorName?: string;
 }
 
 export interface Order {

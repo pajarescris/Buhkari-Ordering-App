@@ -41,12 +41,14 @@ import {
   BRAND_LOGO_URL,
   formatDateTime,
   formatPHP,
+  getRiderMilestoneTimestamps,
   getTimestampMs,
   IMAGE_PRESETS,
   ORDER_STATUS_META,
   sanitizeStr,
   SIGNATURE_MENU_SEEDS,
 } from '../lib/catalog';
+import { resolveUnifiedOrderStage } from '../lib/riderWorkflow';
 import { apiRequest, isNativeBundledApp } from '../lib/api';
 import { isAdminOnlyBuild } from '../lib/router';
 import {
@@ -2675,6 +2677,15 @@ export function AdminPortal({
                     const isReceiptBusy = busyReceiptOrderId === order.id;
                     const issuedReceipt = receiptsByOrderId.get(order.id);
                     const statusMeta = ORDER_STATUS_META[order.status] || ORDER_STATUS_META.placed;
+                    const unifiedStage = resolveUnifiedOrderStage(order);
+                    const milestones = getRiderMilestoneTimestamps(order);
+                    const milestoneChips = [
+                      { label: 'Arrived at Store', ms: milestones.arrivedAtStoreMs },
+                      { label: 'Picked Up', ms: milestones.pickedUpMs },
+                      { label: 'On the Way', ms: milestones.onTheWayMs },
+                      { label: 'At Customer', ms: milestones.arrivedAtCustomerMs },
+                      { label: 'Delivered', ms: milestones.deliveredMs },
+                    ].filter((m) => m.ms > 0);
                     const customerPhone =
                       order.customerPhone || order.deliveryAddress.mobileNumber || 'No phone';
                     return (
@@ -2703,7 +2714,7 @@ export function AdminPortal({
                               <span>{formatDateTime(order.createdAt)}</span>
                               <span aria-hidden="true">·</span>
                               <span className="font-semibold text-[#991B1B]">
-                                {statusMeta.label}
+                                {unifiedStage.label || statusMeta.label}
                               </span>
                               <span aria-hidden="true">·</span>
                               <span className="font-semibold text-zinc-700">
@@ -2753,6 +2764,19 @@ export function AdminPortal({
                               <p className="text-xs text-[#991B1B] font-medium">
                                 Cancelled: {order.cancelReason}
                               </p>
+                            )}
+                            {milestoneChips.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 pt-1">
+                                {milestoneChips.map((m) => (
+                                  <span
+                                    key={m.label}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-100 border border-zinc-200 text-[11px] text-zinc-700"
+                                  >
+                                    <span className="font-semibold text-zinc-600">{m.label}:</span>
+                                    <span className="font-mono-num text-zinc-900">{formatDateTime(m.ms)}</span>
+                                  </span>
+                                ))}
+                              </div>
                             )}
                             {order.deliveryIssueReason && order.deliveryIssueResolved === false && (
                               <div className="mt-2 rounded-xl bg-amber-50 border border-amber-300 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
@@ -4573,7 +4597,7 @@ cd android && ./gradlew assembleDebug`}
                   Status & Payment
                 </p>
                 <p className="text-sm font-bold text-[#991B1B]">
-                  {(ORDER_STATUS_META[detailOrder.status] || ORDER_STATUS_META.placed).label}
+                  {resolveUnifiedOrderStage(detailOrder).label}
                 </p>
                 <p className="text-zinc-700">
                   Cash on Delivery (COD) ·{' '}
@@ -4692,6 +4716,36 @@ cd android && ./gradlew assembleDebug`}
                 </div>
               </div>
             </div>
+
+            {(() => {
+              const msMap = getRiderMilestoneTimestamps(detailOrder);
+              const items = [
+                { label: 'Arrived at Store', ms: msMap.arrivedAtStoreMs },
+                { label: 'Picked Up', ms: msMap.pickedUpMs },
+                { label: 'On the Way', ms: msMap.onTheWayMs },
+                { label: 'Arrived at Customer', ms: msMap.arrivedAtCustomerMs },
+                { label: 'Delivered', ms: msMap.deliveredMs },
+              ].filter((m) => m.ms > 0);
+              if (items.length === 0) return null;
+              return (
+                <div className="bg-zinc-50 rounded-xl p-3.5 space-y-2 text-xs">
+                  <p className="font-bold text-zinc-500 uppercase tracking-wider text-[10px]">
+                    Rider Delivery Milestones
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {items.map((m) => (
+                      <span
+                        key={m.label}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-zinc-200 text-[11px]"
+                      >
+                        <span className="font-semibold text-zinc-600">{m.label}:</span>
+                        <span className="font-mono-num font-bold text-zinc-900">{formatDateTime(m.ms)}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
 
             {detailOrder.statusHistory && detailOrder.statusHistory.length > 0 && (
               <div className="space-y-2">

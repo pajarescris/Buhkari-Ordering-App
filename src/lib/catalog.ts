@@ -1,4 +1,4 @@
-import type { MenuCategory, OrderStatus } from '../types';
+import type { MenuCategory, OrderStatus, TimestampLike } from '../types';
 
 export const BRAND_LOGO_URL = '/assets/bailen-food-hub-logo.png';
 
@@ -229,16 +229,55 @@ export const TRACKING_STEPS: OrderStatus[] = [
   'delivered',
 ];
 
+export interface RiderMilestoneTimestamps {
+  arrivedAtStoreMs: number;
+  pickedUpMs: number;
+  onTheWayMs: number;
+  arrivedAtCustomerMs: number;
+  deliveredMs: number;
+}
+
+export function getRiderMilestoneTimestamps(order: {
+  arrivedAtStoreAt?: TimestampLike;
+  pickedUpAt?: TimestampLike;
+  onTheWayAt?: TimestampLike;
+  arrivedAtCustomerAt?: TimestampLike;
+  deliveredAt?: TimestampLike;
+  statusHistory?: Array<{ status: string; newStatus?: string; timestampMs: number }>;
+}): RiderMilestoneTimestamps {
+  const history = Array.isArray(order.statusHistory) ? order.statusHistory : [];
+  const fromHistory = (stageKey: string) =>
+    history.find((h) => h.newStatus === stageKey || h.status === stageKey)?.timestampMs || 0;
+
+  return {
+    arrivedAtStoreMs:
+      getTimestampMs(order.arrivedAtStoreAt) || fromHistory('arrived_at_store'),
+    pickedUpMs:
+      getTimestampMs(order.pickedUpAt) ||
+      fromHistory('picked_up') ||
+      fromHistory('out_for_delivery'),
+    onTheWayMs:
+      getTimestampMs(order.onTheWayAt) || fromHistory('on_the_way'),
+    arrivedAtCustomerMs:
+      getTimestampMs(order.arrivedAtCustomerAt) || fromHistory('arrived_at_customer'),
+    deliveredMs:
+      getTimestampMs(order.deliveredAt) || fromHistory('delivered'),
+  };
+}
+
 export function getOrderStageTimestamp(
   order: {
-    createdAt?: string | number | { toMillis?: () => number } | null;
-    confirmedAt?: string | number | { toMillis?: () => number } | null;
-    preparingAt?: string | number | { toMillis?: () => number } | null;
-    readyForDeliveryAt?: string | number | { toMillis?: () => number } | null;
-    pickedUpAt?: string | number | { toMillis?: () => number } | null;
-    deliveredAt?: string | number | { toMillis?: () => number } | null;
-    cancelledAt?: string | number | { toMillis?: () => number } | null;
-    statusHistory?: Array<{ status: OrderStatus; timestampMs: number }>;
+    createdAt?: TimestampLike;
+    confirmedAt?: TimestampLike;
+    preparingAt?: TimestampLike;
+    readyForDeliveryAt?: TimestampLike;
+    arrivedAtStoreAt?: TimestampLike;
+    pickedUpAt?: TimestampLike;
+    onTheWayAt?: TimestampLike;
+    arrivedAtCustomerAt?: TimestampLike;
+    deliveredAt?: TimestampLike;
+    cancelledAt?: TimestampLike;
+    statusHistory?: Array<{ status: OrderStatus; newStatus?: string; timestampMs: number }>;
   },
   stage: OrderStatus
 ): number {
@@ -254,7 +293,10 @@ export function getOrderStageTimestamp(
       case 'rider_assigned':
         return getTimestampMs(order.readyForDeliveryAt);
       case 'out_for_delivery':
-        return getTimestampMs(order.pickedUpAt);
+        return (
+          getTimestampMs(order.onTheWayAt) ||
+          getTimestampMs(order.pickedUpAt)
+        );
       case 'delivered':
         return getTimestampMs(order.deliveredAt);
       case 'cancelled':
@@ -276,7 +318,7 @@ export function getOrderStageTimestamp(
 }
 
 export function getTimestampMs(
-  ts: string | number | { toMillis?: () => number } | null | undefined
+  ts: TimestampLike | undefined
 ): number {
   if (!ts) return 0;
   if (typeof ts === 'number') return ts;

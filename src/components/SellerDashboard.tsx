@@ -34,7 +34,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { isNativeBundledApp } from '../lib/api';
 import { BAILEN_BARANGAYS, formatCompleteDeliveryAddress } from '../lib/bailen';
-import { ORDER_STATUS_META } from '../lib/catalog';
+import { getRiderMilestoneTimestamps, ORDER_STATUS_META } from '../lib/catalog';
 import {
   checkNativeNotificationPermission,
   markAlertSeen,
@@ -277,6 +277,8 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
           if (!incoming.isRead && !markAlertSeen(`seller_notif_${incoming.notificationId}`)) {
             notify(`${incoming.title}: ${incoming.message}`, 'ok');
             if (
+              incoming.type === 'new_order' ||
+              incoming.type === 'order_status' ||
               incoming.type === 'customer_message' ||
               incoming.type === 'featured_expiring_24h' ||
               incoming.type === 'featured_expiring_1h' ||
@@ -1197,6 +1199,31 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                           Assigned Rider: <strong>{order.riderName}</strong> ({order.riderPhone})
                         </div>
                       )}
+
+                      {(() => {
+                        const milestones = getRiderMilestoneTimestamps(order);
+                        const items = [
+                          { label: 'Arrived at Store', ms: milestones.arrivedAtStoreMs },
+                          { label: 'Picked Up', ms: milestones.pickedUpMs },
+                          { label: 'On the Way', ms: milestones.onTheWayMs },
+                          { label: 'At Customer', ms: milestones.arrivedAtCustomerMs },
+                          { label: 'Delivered', ms: milestones.deliveredMs },
+                        ].filter((m) => m.ms > 0);
+                        if (items.length === 0) return null;
+                        return (
+                          <div className="flex flex-wrap gap-1.5">
+                            {items.map((m) => (
+                              <span
+                                key={m.label}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-300"
+                              >
+                                <span className="font-semibold text-amber-300">{m.label}:</span>
+                                <span className="font-mono-num text-zinc-100">{formatDateTime(m.ms)}</span>
+                              </span>
+                            ))}
+                          </div>
+                        );
+                      })()}
 
                       {order.status === 'cancelled' && order.cancelReason && (
                         <p className="text-xs text-red-300">Reason: {order.cancelReason}</p>
