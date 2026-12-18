@@ -133,23 +133,64 @@ jobs:
           node scripts/configure-android-manifest.mjs
           npx cap sync android
 
-      - name: Cache persistent Android debug keystore (keeps SHA-1 stable for Firebase Google Sign-In)
-        if: ${{ (github.event.inputs.build_type || 'debug') == 'debug' }}
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: buhkari-android-debug-keystore-v1
-
-      - name: Restore optional custom debug keystore secret
-        if: ${{ (github.event.inputs.build_type || 'debug') == 'debug' }}
+      - name: Restore & verify signing keystore from GitHub Secrets (fail-closed; never auto-generate)
         env:
+          BUILD_TYPE: ${{ github.event.inputs.build_type || 'debug' }}
           ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+          ANDROID_DEBUG_KEY_ALIAS: ${{ secrets.ANDROID_DEBUG_KEY_ALIAS }}
+          ANDROID_DEBUG_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEYSTORE_PASSWORD }}
+          ANDROID_DEBUG_KEY_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ADMIN_EXPECTED_SIGNING_CERT_SHA256: ${{ secrets.ADMIN_EXPECTED_SIGNING_CERT_SHA256 }}
         run: |
-          if [ -n "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
-            mkdir -p ~/.android
-            echo "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 --decode > ~/.android/debug.keystore
-            echo "Restored ~/.android/debug.keystore from ANDROID_DEBUG_KEYSTORE_BASE64 secret."
+          EXPECTED_SHA256=$(echo "${ADMIN_EXPECTED_SIGNING_CERT_SHA256:-8AD0B960CCDF3FD1E433F53AA738443B5C0761F477EE13BAD18219FFE705F882}" | tr '[:lower:]' '[:upper:]' | tr -d ': ')
+          echo "EXPECTED_CERT_SHA256=$EXPECTED_SHA256" >> "$GITHUB_ENV"
+
+          KEYSTORE_PATH="/tmp/admin-signing.keystore"
+
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            if [ -z "$ANDROID_DEBUG_KEYSTORE_BASE64" ]; then
+              echo "::error::Missing ANDROID_DEBUG_KEYSTORE_BASE64 GitHub Secret. Refusing to auto-generate a new debug.keystore because it would cause SIGNATURE_MISMATCH on installed Admin v1.0.9 devices (expected cert SHA-256: $EXPECTED_SHA256)."
+              exit 1
+            fi
+            echo "$ANDROID_DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+            KS_ALIAS="${ANDROID_DEBUG_KEY_ALIAS:-${ANDROID_KEY_ALIAS:-androiddebugkey}}"
+            KS_PASS="${ANDROID_DEBUG_KEYSTORE_PASSWORD:-${ANDROID_KEYSTORE_PASSWORD:-android}}"
+            KEY_PASS="${ANDROID_DEBUG_KEY_PASSWORD:-${ANDROID_KEY_PASSWORD:-android}}"
+          else
+            if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+              echo "::error::Release builds require ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_PASSWORD secrets. Refusing to build an unsigned or mismatched APK."
+              exit 1
+            fi
+            echo "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+            KS_ALIAS="$ANDROID_KEY_ALIAS"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_PASS="$ANDROID_KEY_PASSWORD"
           fi
+
+          KT_OUT=$(keytool -list -v -keystore "$KEYSTORE_PATH" -alias "$KS_ALIAS" -storepass "$KS_PASS" -keypass "$KEY_PASS" 2>&1) || {
+            echo "::error::Failed to read keystore entry '$KS_ALIAS' from GitHub Secret. Check keystore, alias, store password, and key password."
+            exit 1
+          }
+          ACTUAL_KS_SHA256=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA256:" | sed 's/.*SHA256:\s*//' | tr '[:lower:]' '[:upper:]' | tr -d ': ')
+          echo "Loaded keystore cert SHA-256: ${ACTUAL_KS_SHA256:-unknown}"
+          if [ -z "$ACTUAL_KS_SHA256" ] || [ "$ACTUAL_KS_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::Keystore certificate mismatch! Secret keystore SHA-256 ($ACTUAL_KS_SHA256) does not match installed Admin app certificate ($EXPECTED_SHA256). Aborting before build."
+            rm -f "$KEYSTORE_PATH"
+            exit 1
+          fi
+
+          if [ "$BUILD_TYPE" = "debug" ] && [ "$KS_ALIAS" = "androiddebugkey" ] && [ "$KS_PASS" = "android" ] && [ "$KEY_PASS" = "android" ]; then
+            mkdir -p ~/.android
+            cp "$KEYSTORE_PATH" ~/.android/debug.keystore
+          fi
+          echo "KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
+          echo "KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
+          echo "KEY_PASS=$KEY_PASS" >> "$GITHUB_ENV"
 
       - name: Build Admin Debug APK
         if: ${{ (github.event.inputs.build_type || 'debug') == 'debug' }}
@@ -158,6 +199,24 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
+      - name: Re-sign Debug APK with verified secret keystore (when custom alias/passwords are used)
+        if: ${{ (github.event.inputs.build_type || 'debug') == 'debug' }}
+        run: |
+          if [ "$KS_ALIAS" != "androiddebugkey" ] || [ "$KS_PASS" != "android" ] || [ "$KEY_PASS" != "android" ]; then
+            BUILD_TOOLS=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
+            RAW_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+            ALIGNED_APK="android/app/build/outputs/apk/debug/app-debug-aligned.apk"
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-pass "pass:$KS_PASS" \
+              --ks-key-alias "$KS_ALIAS" \
+              --key-pass "pass:$KEY_PASS" \
+              --out "$RAW_APK" \
+              "$ALIGNED_APK"
+            rm -f "$ALIGNED_APK"
+          fi
+
       - name: Build Admin Release APK
         if: ${{ github.event.inputs.build_type == 'release' }}
         working-directory: android
@@ -165,32 +224,26 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
 
-      - name: Sign Admin Release APK (when keystore secrets are configured)
+      - name: Sign Admin Release APK
         if: ${{ github.event.inputs.build_type == 'release' }}
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "No ANDROID_KEYSTORE_BASE64 secret configured; leaving release APK unsigned."
-            exit 0
-          fi
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.keystore
           BUILD_TOOLS=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
           UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           ALIGNED_APK="android/app/build/outputs/apk/release/app-release-aligned.apk"
           SIGNED_APK="android/app/build/outputs/apk/release/app-release-signed.apk"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
-            --ks release.keystore \
-            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
-            --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+            --ks "$KEYSTORE_PATH" \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KS_ALIAS" \
+            --key-pass "pass:$KEY_PASS" \
             --out "$SIGNED_APK" \
             "$ALIGNED_APK"
-          rm -f release.keystore
+          rm -f "$ALIGNED_APK"
+
+      - name: Cleanup temporary keystore file
+        if: always()
+        run: rm -f /tmp/admin-signing.keystore ~/.android/debug.keystore
 
       - name: Prepare named Admin APK output
         env:
@@ -199,40 +252,51 @@ jobs:
           mkdir -p apk-output
           if [ "$BUILD_TYPE" = "debug" ]; then
             cp android/app/build/outputs/apk/debug/app-debug.apk "apk-output/bailen-admin-debug-v1.0.${GITHUB_RUN_NUMBER}.apk"
-          elif [ -f android/app/build/outputs/apk/release/app-release-signed.apk ]; then
-            cp android/app/build/outputs/apk/release/app-release-signed.apk "apk-output/bailen-admin-release-signed-v1.0.${GITHUB_RUN_NUMBER}.apk"
           else
-            cp android/app/build/outputs/apk/release/app-release-unsigned.apk "apk-output/bailen-admin-release-unsigned-v1.0.${GITHUB_RUN_NUMBER}.apk"
+            cp android/app/build/outputs/apk/release/app-release-signed.apk "apk-output/bailen-admin-release-signed-v1.0.${GITHUB_RUN_NUMBER}.apk"
           fi
           ls -lh apk-output
 
-      - name: Publish Admin APK SHA-1 fingerprint for Firebase Google Sign-In
+      - name: Verify APK signing certificate & package before publishing
         run: |
           PKG="com.buhkarihouse.admin"
           APK_FILE=$(ls -1 apk-output/*.apk | head -n 1)
           BUILD_TOOLS=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
-          APKSIGNER_OUT=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --print-certs "$APK_FILE" 2>/dev/null || true)
-          RAW_SHA1=$(echo "$APKSIGNER_OUT" | grep -m1 "SHA-1 digest:" | awk '{print $NF}' || true)
-          RAW_SHA256=$(echo "$APKSIGNER_OUT" | grep -m1 "SHA-256 digest:" | awk '{print $NF}' || true)
-          if [ -n "$RAW_SHA1" ]; then
-            SHA1=$(echo "$RAW_SHA1" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')
-            SHA256=$(echo "$RAW_SHA256" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')
-          elif [ -f ~/.android/debug.keystore ]; then
-            KT_OUT=$(keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android -keypass android 2>/dev/null || true)
-            SHA1=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA1:" | sed 's/.*SHA1:\s*//')
-            SHA256=$(echo "$KT_OUT" | grep -m1 -E "^\s*SHA256:" | sed 's/.*SHA256:\s*//')
+
+          BADGING_OUT=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK_FILE" | head -n 3)
+          if ! echo "$BADGING_OUT" | grep -q "package: name='${PKG}'"; then
+            echo "::error::APK package ID does not match ${PKG}: $BADGING_OUT"
+            exit 1
           fi
+          if ! echo "$BADGING_OUT" | grep -q "versionCode='${GITHUB_RUN_NUMBER}'"; then
+            echo "::error::APK versionCode does not match ${GITHUB_RUN_NUMBER}: $BADGING_OUT"
+            exit 1
+          fi
+
+          APKSIGNER_OUT=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --print-certs "$APK_FILE")
+          RAW_SHA1=$(echo "$APKSIGNER_OUT" | grep -m1 "SHA-1 digest:" | awk '{print $NF}')
+          RAW_SHA256=$(echo "$APKSIGNER_OUT" | grep -m1 "SHA-256 digest:" | awk '{print $NF}')
+          ACTUAL_SHA256=$(echo "$RAW_SHA256" | tr '[:lower:]' '[:upper:]' | tr -d ': ')
+
+          if [ -z "$ACTUAL_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::Generated APK certificate SHA-256 ($ACTUAL_SHA256) does NOT match expected installed Admin certificate ($EXPECTED_CERT_SHA256). Refusing to publish update."
+            exit 1
+          fi
+
+          SHA1=$(echo "$RAW_SHA1" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')
+          SHA256=$(echo "$RAW_SHA256" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')
           APK_SHA256=$(sha256sum "$APK_FILE" | awk '{print $1}')
           APK_BYTES=$(wc -c < "$APK_FILE" | tr -d ' ')
           {
-            echo "### Bailen Food Hub Admin Android APK"
+            echo "### Bailen Food Hub Admin Android APK (Certificate Verified)"
             echo "- **App Name:** \`Bailen Food Hub Admin\`"
             echo "- **Package Name:** \`${PKG}\`"
             echo "- **Version Code:** \`${GITHUB_RUN_NUMBER}\` (\`1.0.${GITHUB_RUN_NUMBER}\`)"
             echo "- **APK File:** \`$(basename "$APK_FILE")\` (\`${APK_BYTES}\` bytes)"
             echo "- **APK File SHA-256:** \`${APK_SHA256}\`"
-            echo "- **Signing Cert SHA-1:** \`${SHA1:-Unavailable (unsigned APK)}\`"
-            echo "- **Signing Cert SHA-256:** \`${SHA256:-Unavailable (unsigned APK)}\`"
+            echo "- **Signing Cert SHA-1:** \`${SHA1}\`"
+            echo "- **Signing Cert SHA-256:** \`${SHA256}\`"
+            echo "- **Certificate Match:** Verified against expected Admin cert (\`${EXPECTED_CERT_SHA256}\`)"
             echo ""
             echo "Publish via **Admin Panel → Android** (choose **Admin APK**) to push automatic in-app updates."
           } >> "$GITHUB_STEP_SUMMARY"
