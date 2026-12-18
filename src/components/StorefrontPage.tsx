@@ -79,7 +79,7 @@ export function StorefrontPage({
   onOpenSellerMessages,
   onChatError,
 }: StorefrontPageProps) {
-  const { user, profile } = useAuth();
+  const { user, profile, isPreLaunchMode } = useAuth();
   const [section, setSection] = useState<'menu' | 'info' | 'reviews' | 'chat'>('menu');
   const [products, setProducts] = useState<VendorProduct[]>([]);
   const [categories, setCategories] = useState<VendorCategory[]>([]);
@@ -416,7 +416,7 @@ export function StorefrontPage({
                   Boolean(product.customizationEnabled) &&
                   Array.isArray(product.customizationGroups) &&
                   product.customizationGroups.length > 0;
-                const canOrder = acceptingOrders && product.isAvailable;
+                const canOrder = !isPreLaunchMode && acceptingOrders && product.isAvailable;
 
                 return (
                   <article
@@ -509,7 +509,15 @@ export function StorefrontPage({
                           )}
                         </div>
 
-                        {!product.isAvailable ? (
+                        {isPreLaunchMode ? (
+                          <button
+                            type="button"
+                            disabled
+                            className="w-full min-h-[38px] sm:min-h-[40px] px-2.5 py-2 rounded-xl bg-amber-100 border border-amber-200 text-amber-900 text-[11px] sm:text-xs font-bold cursor-not-allowed flex items-center justify-center"
+                          >
+                            Pre-Launch · Jan 2027
+                          </button>
+                        ) : !product.isAvailable ? (
                           <button
                             type="button"
                             disabled

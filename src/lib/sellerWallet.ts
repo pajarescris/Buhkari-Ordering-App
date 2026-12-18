@@ -13,6 +13,7 @@ import {
 } from 'firebase/firestore';
 import { apiRequest, isNativeBundledApp } from './api';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { assertOfficialLaunchModeClient } from './launchMode';
 import {
   FLAGSHIP_STORE_ID,
   type CommissionTransaction,
@@ -1183,6 +1184,7 @@ export async function creditCodOrderToSellerWallets(params: {
   allocations: RiderCollectionSellerAllocation[];
   alreadySettled: boolean;
 }> {
+  await assertOfficialLaunchModeClient('Seller COD wallet settlement');
   const { order, actorUid, source, fallbackCollection } = params;
   const settings = await fetchWalletSettingsOnce();
   const orderRef = doc(db, 'orders', order.id);
@@ -1474,6 +1476,7 @@ export async function settleVerifiedCodCollectionToSellerWallets(params: {
   totalCommission: number;
   alreadySettled: boolean;
 }> {
+  await assertOfficialLaunchModeClient('COD remittance settlement');
   const { collection: col, adminUid } = params;
   const colRef = doc(db, 'rider_cod_collections', col.collectionId);
   const nowMs = Date.now();
@@ -1540,6 +1543,7 @@ export async function adminSyncUncreditedCodOrder(params: {
   totalNetCredited: number;
   alreadySettled: boolean;
 }> {
+  await assertOfficialLaunchModeClient('Uncredited COD order synchronization');
   const { order, adminUid, matchingCollection } = params;
   const creditResult = await creditCodOrderToSellerWallets({
     order,
@@ -1693,6 +1697,7 @@ export async function submitSellerWithdrawalRequest(params: {
   existingPendingRequests: WithdrawalRequest[];
   idempotencyKey?: string;
 }): Promise<string> {
+  await assertOfficialLaunchModeClient('Seller withdrawal requests');
   const { sellerUid, store, wallet, payoutAccount, settings, withdrawalMethod } = params;
   const amount = roundPeso(params.requestedAmount);
 
@@ -1871,6 +1876,7 @@ export async function adminApproveWithdrawalRequest(params: {
   adminUid: string;
   adminNote?: string;
 }): Promise<void> {
+  await assertOfficialLaunchModeClient('Approving seller withdrawals');
   const { request: req, adminUid } = params;
   const noteClean = sanitizeStr(params.adminNote || '', 300);
   const reqRef = doc(db, 'withdrawalRequests', req.requestId);
@@ -1990,6 +1996,7 @@ export async function adminMarkWithdrawalRequestPaid(params: {
   payoutReference: string;
   adminNote?: string;
 }): Promise<void> {
+  await assertOfficialLaunchModeClient('Marking withdrawals as paid');
   const { request: req, adminUid } = params;
   const refClean = sanitizeStr(params.payoutReference, 120);
   const noteClean = sanitizeStr(params.adminNote || req.adminNote || '', 300);
@@ -2106,6 +2113,7 @@ export async function adminRejectWithdrawalRequest(params: {
   adminUid: string;
   rejectionReason: string;
 }): Promise<void> {
+  await assertOfficialLaunchModeClient('Rejecting seller withdrawals');
   const { request: req, adminUid } = params;
   const reasonClean = sanitizeStr(params.rejectionReason, 300);
   if (reasonClean.length < 4) {
@@ -2217,6 +2225,7 @@ export async function adminManualWalletAdjustment(params: {
   amount: number;
   reason: string;
 }): Promise<void> {
+  await assertOfficialLaunchModeClient('Manual wallet balance adjustments');
   const absAmount = roundPeso(Math.abs(params.amount));
   const reasonClean = sanitizeStr(params.reason, 300);
   if (!Number.isFinite(absAmount) || absAmount <= 0) {
@@ -2638,6 +2647,7 @@ export async function adminReverseOrderCommission(params: {
   alreadyReversed: boolean;
   refundedAmount: number;
 }> {
+  await assertOfficialLaunchModeClient('Commission reversals');
   const { orderId, sellerUid, storeId, adminUid } = params;
   const orderNumber = sanitizeStr(params.orderNumber, 40) || orderId;
   const cleanStoreName = sanitizeStr(params.storeName, 100) || 'Partner Store';
@@ -2832,6 +2842,7 @@ export async function adminReverseAllCommissionsForOrder(params: {
   adminUid: string;
   reason?: string;
 }): Promise<{ reversedCount: number; totalRefunded: number }> {
+  await assertOfficialLaunchModeClient('Order commission reversals');
   const { order, adminUid } = params;
   const allocs = computeOrderSellerAllocations(order, 10);
   if (allocs.length === 0) return { reversedCount: 0, totalRefunded: 0 };

@@ -1454,3 +1454,42 @@ export interface AppReleaseInfo {
   updatedAt: TimestampLike;
 }
 
+// === Platform Launch Mode & Rider Self-Registration Types ===
+
+export type PlatformLaunchMode = 'pre_launch' | 'official_launch';
+
+export interface PlatformLaunchSettings {
+  settingId: 'launch';
+  mode: PlatformLaunchMode;
+  announcementTitle: string;
+  announcementSubtitle: string;
+  targetLaunchLabel: string;
+  updatedByAdminUid: string;
+  updatedByEmail: string;
+  updatedAt: TimestampLike;
+  updatedAtMs: number;
+}
+
+export type RiderApplicationStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export interface RiderApplication {
+  applicationId: string;
+  applicantUid: string;
+  email: string;
+  fullName: string;
+  phone: string;
+  barangay: string;
+  completeAddress: string;
+  vehicleType: string;
+  plateNumber: string;
+  driversLicenseUrl: string;
+  notes: string;
+  status: RiderApplicationStatus;
+  assignedRiderId: string;
+  rejectionReason: string;
+  adminNotes: string;
+  reviewedByAdminUid: string;
+  reviewedAt?: TimestampLike;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}

@@ -22,6 +22,7 @@ import {
   subscribeToPopularVendorProducts,
 } from '../lib/marketplace';
 import type { MarketplaceStore, VendorProduct } from '../types';
+import { useAuth } from '../context/AuthContext';
 import { FoodImage } from './FoodImage';
 
 interface MarketplaceHomeProps {
@@ -692,6 +693,7 @@ function PartnerProductDetailsModal({
   onAddToCart: (product: VendorProduct, store: MarketplaceStore) => void;
   onVisitStore: (store: MarketplaceStore) => void;
 }) {
+  const { isPreLaunchMode } = useAuth();
   const openNow = isStoreCurrentlyAcceptingOrders(store);
   const completedOrders = Number(product.orderCount || 0);
 
@@ -787,20 +789,30 @@ function PartnerProductDetailsModal({
           </div>
 
           <div className="pt-1 flex flex-col gap-2">
-            <button
-              type="button"
-              disabled={!openNow}
-              onClick={() => onAddToCart(product, store)}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-sm font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
-            >
-              <ShoppingBag className="w-4 h-4" />
-              {openNow
-                ? product.customizationEnabled && (product.customizationGroups?.length ?? 0) > 0
-                  ? `Customize & Add · ${formatPeso(product.price)}`
-                  : `Add to Delivery Bag · ${formatPeso(product.price)}`
-                : 'Store Currently Closed'}
-            </button>
-            {!openNow && (
+            {isPreLaunchMode ? (
+              <button
+                type="button"
+                disabled
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-amber-100 border border-amber-200 text-amber-950 text-xs sm:text-sm font-bold cursor-not-allowed"
+              >
+                Coming Soon – Official Launch in January 2027
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!openNow}
+                onClick={() => onAddToCart(product, store)}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-sm font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <ShoppingBag className="w-4 h-4" />
+                {openNow
+                  ? product.customizationEnabled && (product.customizationGroups?.length ?? 0) > 0
+                    ? `Customize & Add · ${formatPeso(product.price)}`
+                    : `Add to Delivery Bag · ${formatPeso(product.price)}`
+                  : 'Store Currently Closed'}
+              </button>
+            )}
+            {!openNow && !isPreLaunchMode && (
               <p className="text-[11px] text-center text-zinc-500">
                 {store.temporaryClosureReason ||
                   `Operating hours: ${store.operatingHours || 'Check store page for schedule'}`}

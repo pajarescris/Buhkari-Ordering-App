@@ -12,6 +12,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db } from './firebase';
+import { assertOfficialLaunchModeClient } from './launchMode';
 import { apiRequest, isNativeBundledApp } from './api';
 import {
   calculateRiderDeliveryFeeCommission,
@@ -370,6 +371,8 @@ export async function recordRiderDeliveryFeeTransaction(input: {
       transaction: normalizeRiderDeliveryFeeTransaction(existingSnap.id, existingSnap.data()),
     };
   }
+
+  await assertOfficialLaunchModeClient('Delivery fee commission settlement');
 
   const effectiveRate = await getEffectiveRiderCommissionSettingFromFirestore(input.riderDocId);
   const calc = await computeAuthoritativeCommission({

@@ -35,6 +35,7 @@ import {
 import { apiRequest, isNativeBundledApp } from '../lib/api';
 import {
   linkRiderAuthUidInFirestore,
+  subscribeToOwnRiderApplications,
   subscribeToOwnRiderProfile,
 } from '../lib/riderService';
 import {
@@ -43,9 +44,16 @@ import {
   subscribeToOwnerStoreApplications,
 } from '../lib/marketplace';
 import {
+  DEFAULT_LAUNCH_SETTINGS,
+  subscribeToLaunchSettings,
+} from '../lib/launchMode';
+import {
   FIELD_LIMITS,
   type MarketplaceStore,
+  type PlatformLaunchMode,
+  type PlatformLaunchSettings,
   type Rider,
+  type RiderApplication,
   type StoreApplication,
   type UserProfile,
 } from '../types';
@@ -74,6 +82,7 @@ interface AuthContextValue {
   profile: UserProfile | null;
   riderProfile: Rider | null;
   riderProfileLoading: boolean;
+  riderApplications: RiderApplication[];
   sellerStore: MarketplaceStore | null;
   sellerApplications: StoreApplication[];
   sellerLoading: boolean;
@@ -83,6 +92,11 @@ interface AuthContextValue {
   isInactiveRider: boolean;
   hasPasswordProvider: boolean;
   isLegacyPhoneOnlyUser: boolean;
+  launchSettings: PlatformLaunchSettings;
+  launchMode: PlatformLaunchMode;
+  isPreLaunchMode: boolean;
+  isOfficialLaunchMode: boolean;
+  launchSettingsLoading: boolean;
   loading: boolean;
   authError: string | null;
   signInWithGoogle: () => Promise<void>;
@@ -208,14 +222,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [sqlRiderProfile, setSqlRiderProfile] = useState<Rider | null>(null);
   const [firestoreRiderProfile, setFirestoreRiderProfile] = useState<Rider | null>(null);
   const [riderProfileLoading, setRiderProfileLoading] = useState(false);
+  const [riderApplications, setRiderApplications] = useState<RiderApplication[]>([]);
   const [sellerStore, setSellerStore] = useState<MarketplaceStore | null>(null);
   const [sellerApplications, setSellerApplications] = useState<StoreApplication[]>([]);
   const [sellerLoading, setSellerLoading] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [launchSettings, setLaunchSettings] =
+    useState<PlatformLaunchSettings>(DEFAULT_LAUNCH_SETTINGS);
+  const [launchSettingsLoading, setLaunchSettingsLoading] = useState(true);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const registrationInFlightRef = useRef(false);
   const nativeSocialInitRef = useRef<Promise<void> | null>(null);
+
+  useEffect(() => {
+    const unsubLaunch = subscribeToLaunchSettings(
+      (next) => {
+        setLaunchSettings(next);
+        setLaunchSettingsLoading(false);
+      },
+      () => {
+        setLaunchSettingsLoading(false);
+      }
+    );
+    return () => unsubLaunch();
+  }, []);
 
   const ensureNativeSocialAuthInitialized = useCallback(async () => {
     if (!Capacitor.isNativePlatform()) return;
@@ -412,6 +443,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!user?.uid) {
       setSellerStore(null);
       setSellerApplications([]);
+      setRiderApplications([]);
       setSellerLoading(false);
       return;
     }
@@ -449,9 +481,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     );
 
+    const unsubRiderApps = subscribeToOwnRiderApplications(
+      user.uid,
+      (apps) => setRiderApplications(apps),
+      () => setRiderApplications([])
+    );
+
     return () => {
       unsubStore();
       unsubApps();
+      unsubRiderApps();
     };
   }, [user?.uid]);
 
@@ -984,6 +1023,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
   }, []);
 
+  const launchMode: PlatformLaunchMode = launchSettings.mode;
+  const isOfficialLaunchMode = launchMode === 'official_launch';
+  const isPreLaunchMode = !isOfficialLaunchMode;
+
   return (
     <AuthContext.Provider
       value={{
@@ -991,6 +1034,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         profile,
         riderProfile,
         riderProfileLoading,
+        riderApplications,
         sellerStore,
         sellerApplications,
         sellerLoading,
@@ -1000,6 +1044,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isInactiveRider,
         hasPasswordProvider,
         isLegacyPhoneOnlyUser,
+        launchSettings,
+        launchMode,
+        isPreLaunchMode,
+        isOfficialLaunchMode,
+        launchSettingsLoading,
         loading,
         authError,
         signInWithGoogle,

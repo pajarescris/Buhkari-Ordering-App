@@ -79,6 +79,7 @@ import {
 } from '../types';
 import { DeliveryLocationPickerModal, type ConfirmedPinPayload } from './DeliveryMapPicker';
 import { FoodImage } from './FoodImage';
+import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
 import { ProductCustomizationEditor } from './ProductCustomizationEditor';
 import { SellerFeaturedMenuView } from './SellerFeaturedMenuView';
 import { SellerMessagesView } from './SellerMessagesView';
@@ -136,8 +137,15 @@ function formatDateTime(value: unknown): string {
 }
 
 export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
-  const { user, sellerStore, sellerApplications, sellerLoading, isApprovedSeller, signOut } =
-    useAuth();
+  const {
+    user,
+    sellerStore,
+    sellerApplications,
+    sellerLoading,
+    isApprovedSeller,
+    isPreLaunchMode,
+    signOut,
+  } = useAuth();
 
   const [activeTab, setActiveTab] = useState<SellerTab>('orders');
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -518,6 +526,13 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     action: 'accept' | 'preparing' | 'ready' | 'reject',
     reason?: string
   ) => {
+    if (isPreLaunchMode) {
+      notify(
+        'Order management is disabled during Pre-Launch Mode. Official Launch begins in January 2027.',
+        'err'
+      );
+      return;
+    }
     setBusyOrderId(order.id);
     setFeedback(null);
     try {
@@ -1032,6 +1047,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+        <PreLaunchAnnouncementBanner variant="seller" />
         {feedback && (
           <div
             className={`rounded-xl border px-4 py-3 text-xs sm:text-sm flex items-center justify-between gap-3 ${
@@ -1192,25 +1208,25 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                           <>
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={isBusy || isPreLaunchMode}
                               onClick={() => void handleOrderAction(order, 'accept')}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50"
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               {isBusy ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                               ) : (
                                 <CheckCircle2 className="w-3.5 h-3.5" />
                               )}
-                              Accept Order
+                              {isPreLaunchMode ? 'Pre-Launch Locked' : 'Accept Order'}
                             </button>
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={isBusy || isPreLaunchMode}
                               onClick={() => {
                                 setRejectOrderTarget(order);
                                 setRejectReason('');
                               }}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 text-xs font-semibold"
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <XCircle className="w-3.5 h-3.5" />
                               Reject Order
@@ -1222,30 +1238,30 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                           <>
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={isBusy || isPreLaunchMode}
                               onClick={() => void handleOrderAction(order, 'preparing')}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold disabled:opacity-50"
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <ChefHat className="w-3.5 h-3.5" />
-                              Mark Preparing
+                              {isPreLaunchMode ? 'Pre-Launch Locked' : 'Mark Preparing'}
                             </button>
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={isBusy || isPreLaunchMode}
                               onClick={() => void handleOrderAction(order, 'ready')}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50"
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <Package className="w-3.5 h-3.5" />
                               Ready for Pickup
                             </button>
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={isBusy || isPreLaunchMode}
                               onClick={() => {
                                 setRejectOrderTarget(order);
                                 setRejectReason('');
                               }}
-                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-medium"
+                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               Cancel
                             </button>
@@ -1255,16 +1271,16 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                         {order.status === 'preparing' && (
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={isBusy || isPreLaunchMode}
                             onClick={() => void handleOrderAction(order, 'ready')}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             {isBusy ? (
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
                             ) : (
                               <Package className="w-3.5 h-3.5" />
                             )}
-                            Mark Ready for Pickup
+                            {isPreLaunchMode ? 'Pre-Launch Locked' : 'Mark Ready for Pickup'}
                           </button>
                         )}
                       </div>
@@ -2208,7 +2224,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
               </button>
               <button
                 type="button"
-                disabled={busyOrderId === rejectOrderTarget.id}
+                disabled={isPreLaunchMode || busyOrderId === rejectOrderTarget.id}
                 onClick={() =>
                   void handleOrderAction(
                     rejectOrderTarget,
@@ -2216,7 +2232,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                     rejectReason || 'Item currently unavailable'
                   )
                 }
-                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold"
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white text-xs font-semibold"
               >
                 Confirm Rejection
               </button>

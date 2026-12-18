@@ -68,6 +68,7 @@ import type {
   WithdrawalMethod,
   WithdrawalRequest,
 } from '../types';
+import { useAuth } from '../context/AuthContext';
 import { FoodImage } from './FoodImage';
 
 interface SellerWalletViewProps {
@@ -180,6 +181,7 @@ export function SellerWalletView({
   initialOpenCashIn,
   onConsumeOpenCashIn,
 }: SellerWalletViewProps) {
+  const { isPreLaunchMode } = useAuth();
   const [wallet, setWallet] = useState<SellerWallet | null>(null);
   const [payoutAccount, setPayoutAccount] = useState<SellerPayoutAccount | null>(null);
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
@@ -287,6 +289,14 @@ export function SellerWalletView({
   // Deep-link from Featured Menu "Cash In Now" button
   useEffect(() => {
     if (!initialOpenCashIn) return;
+    if (isPreLaunchMode) {
+      onNotify(
+        'Cash-In and balance top-ups are disabled during Pre-Launch Mode (Official Launch in January 2027).',
+        'err'
+      );
+      onConsumeOpenCashIn?.();
+      return;
+    }
     if (store.approvalStatus === 'APPROVED' && store.isActive && (!wallet || wallet.walletStatus === 'active')) {
       setCashInMode('gcash');
       setCashInRefNumber(generateCashInReferenceNumber());
@@ -310,7 +320,7 @@ export function SellerWalletView({
     }
     onConsumeOpenCashIn?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialOpenCashIn]);
+  }, [initialOpenCashIn, isPreLaunchMode]);
 
   const activePendingCount = useMemo(
     () => withdrawals.filter((w) => w.status === 'pending' || w.status === 'processing').length,
@@ -405,6 +415,13 @@ export function SellerWalletView({
     Boolean(payoutAccount?.bankAccountName && payoutAccount.bankAccountName.length >= 2);
 
   const handleOpenCashInModal = (initialMode: 'gcash' | 'earning_transfer' = 'gcash') => {
+    if (isPreLaunchMode) {
+      onNotify(
+        'Cash-In and balance transfers are disabled during Pre-Launch Mode (Official Launch in January 2027).',
+        'err'
+      );
+      return;
+    }
     if (!canCashIn) {
       onNotify(
         wallet?.walletStatus === 'suspended'
@@ -452,6 +469,13 @@ export function SellerWalletView({
   const handleSubmitManualCashIn = async (e: FormEvent) => {
     e.preventDefault();
     setCashInModalError(null);
+    if (isPreLaunchMode) {
+      const msg =
+        'Manual Cash-In is disabled during Pre-Launch Mode (Official Launch in January 2027).';
+      setCashInModalError(msg);
+      onNotify(msg, 'err');
+      return;
+    }
     const numericAmount = roundPeso(Number(cashInAmount));
     if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
       const msg = 'Please enter a valid cash-in amount.';
@@ -524,6 +548,12 @@ export function SellerWalletView({
 
   const handleReviewEarningTransfer = () => {
     setCashInModalError(null);
+    if (isPreLaunchMode) {
+      setCashInModalError(
+        'Earning-to-Top-Up transfers are disabled during Pre-Launch Mode (Official Launch in January 2027).'
+      );
+      return;
+    }
     if (!Number.isFinite(numericTransferAmount) || numericTransferAmount <= 0) {
       setCashInModalError('Please enter a transfer amount greater than ₱0.00.');
       return;
@@ -540,6 +570,12 @@ export function SellerWalletView({
 
   const handleConfirmEarningTransfer = async () => {
     if (submittingTransfer) return;
+    if (isPreLaunchMode) {
+      setCashInModalError(
+        'Earning-to-Top-Up transfers are disabled during Pre-Launch Mode.'
+      );
+      return;
+    }
     if (!transferValid) {
       setCashInModalError(
         `Enter a valid amount up to ${formatPesoAmount(withdrawableNow)} to transfer.`
@@ -598,6 +634,13 @@ export function SellerWalletView({
   }, [withdrawModalOpen, isKycVerified, kycStatus]);
 
   const handleOpenWithdrawModal = () => {
+    if (isPreLaunchMode) {
+      onNotify(
+        'Withdrawals are disabled during Pre-Launch Mode (Official Launch in January 2027). You can still save your Payout Account & KYC ID.',
+        'err'
+      );
+      return;
+    }
     if (!isKycVerified) {
       onNotify(kycStatusMessage, 'err');
       if (kycStatus === 'not_submitted' || kycStatus === 'rejected') {
@@ -633,6 +676,10 @@ export function SellerWalletView({
 
   const handleSubmitWithdrawal = async (e: FormEvent) => {
     e.preventDefault();
+    if (isPreLaunchMode) {
+      onNotify('Withdrawals are disabled during Pre-Launch Mode.', 'err');
+      return;
+    }
     if (!isKycVerified) {
       onNotify(kycStatusMessage, 'err');
       return;
@@ -756,15 +803,30 @@ export function SellerWalletView({
           </button>
           <button
             type="button"
-            disabled={!canCashIn}
+            disabled={!canCashIn || isPreLaunchMode}
             onClick={() => handleOpenCashInModal('gcash')}
+            title={isPreLaunchMode ? 'Cash-In is paused during Pre-Launch Mode' : undefined}
             className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold text-zinc-950 flex items-center gap-1.5 whitespace-nowrap"
           >
             <PlusCircle className="w-4 h-4" />
-            <span>Cash In</span>
+            <span>{isPreLaunchMode ? 'Cash In (Jan 2027)' : 'Cash In'}</span>
           </button>
         </div>
       </div>
+
+      {isPreLaunchMode && (
+        <div className="rounded-2xl border border-amber-500/35 bg-amber-950/25 p-4 flex items-start gap-3">
+          <Lock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+          <div className="text-xs space-y-1">
+            <p className="font-bold text-amber-200">
+              Pre-Launch Mode — Financial Transactions Paused Until January 2027
+            </p>
+            <p className="text-zinc-300">
+              GCash Cash-Ins, Earning-to-Top-Up transfers, and Withdrawals are disabled while Bailen Food Hub is in Pre-Launch Mode. You can still submit your Payout Account &amp; KYC verification ahead of Official Launch.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Wallet Suspension / Initialization Notices */}
       {wallet && wallet.walletStatus !== 'active' && (
@@ -821,10 +883,17 @@ export function SellerWalletView({
           <div className="mt-3 space-y-2">
             <button
               type="button"
-              disabled={!isKycVerified || !walletIsActive || withdrawableNow < settings.minWithdrawalAmount}
+              disabled={
+                isPreLaunchMode ||
+                !isKycVerified ||
+                !walletIsActive ||
+                withdrawableNow < settings.minWithdrawalAmount
+              }
               onClick={handleOpenWithdrawModal}
               title={
-                !isKycVerified
+                isPreLaunchMode
+                  ? 'Withdrawals are disabled during Pre-Launch Mode'
+                  : !isKycVerified
                   ? kycStatusMessage
                   : !walletIsActive
                   ? 'Wallet must be active to withdraw'
@@ -834,12 +903,12 @@ export function SellerWalletView({
               }
               className="w-full min-h-[38px] py-2 px-3 rounded-xl bg-[#991B1B] hover:bg-[#B91C1C] disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold text-white flex items-center justify-center gap-1.5 transition-colors"
             >
-              {isKycVerified ? (
+              {isKycVerified && !isPreLaunchMode ? (
                 <ArrowUpRight className="w-4 h-4" />
               ) : (
                 <Lock className="w-3.5 h-3.5" />
               )}
-              <span>Withdraw Funds</span>
+              <span>{isPreLaunchMode ? 'Withdrawals Paused' : 'Withdraw Funds'}</span>
             </button>
 
             <div
@@ -883,7 +952,7 @@ export function SellerWalletView({
               )}
             </div>
 
-            {withdrawableNow > 0 && canCashIn && (
+            {withdrawableNow > 0 && canCashIn && !isPreLaunchMode && (
               <button
                 type="button"
                 onClick={() => handleOpenCashInModal('earning_transfer')}
@@ -914,12 +983,12 @@ export function SellerWalletView({
           </div>
           <button
             type="button"
-            disabled={!canCashIn}
+            disabled={!canCashIn || isPreLaunchMode}
             onClick={() => handleOpenCashInModal('gcash')}
-            className="mt-3 w-full py-1.5 px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-50 border border-amber-500/40 text-[11px] font-bold text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
+            className="mt-3 w-full py-1.5 px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-50 disabled:cursor-not-allowed border border-amber-500/40 text-[11px] font-bold text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
           >
             <PlusCircle className="w-3.5 h-3.5" />
-            <span>Cash In / Top Up</span>
+            <span>{isPreLaunchMode ? 'Cash In Paused' : 'Cash In / Top Up'}</span>
           </button>
         </div>
 

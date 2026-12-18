@@ -54,6 +54,7 @@ import type {
   SellerWallet,
   VendorProduct,
 } from '../types';
+import { useAuth } from '../context/AuthContext';
 import { FoodImage } from './FoodImage';
 
 interface SellerFeaturedMenuViewProps {
@@ -114,6 +115,7 @@ export function SellerFeaturedMenuView({
   initialRenewFeaturedId,
   onConsumeRenewDeepLink,
 }: SellerFeaturedMenuViewProps) {
+  const { isPreLaunchMode } = useAuth();
   const [settings, setSettings] = useState<FeaturedMenuSettings>(DEFAULT_FEATURED_MENU_SETTINGS);
   const [featuredDishes, setFeaturedDishes] = useState<FeaturedDishListing[]>([]);
   const [subscriptions, setSubscriptions] = useState<FeaturedDishSubscription[]>([]);
@@ -311,7 +313,11 @@ export function SellerFeaturedMenuView({
   }, [enabledPlans, settings.paidSlotPrice]);
 
   const canPurchaseMorePaid =
-    settings.paidSlotsEnabled && enabledPlans.length > 0 && remainingPaidSlots > 0 && walletActive;
+    !isPreLaunchMode &&
+    settings.paidSlotsEnabled &&
+    enabledPlans.length > 0 &&
+    remainingPaidSlots > 0 &&
+    walletActive;
 
   const cleanTxIdMap = useMemo(() => buildCleanFeaturedPaymentIdMap(payments), [payments]);
 
@@ -340,6 +346,11 @@ export function SellerFeaturedMenuView({
     setPickerSearch('');
     if (!freeListing) {
       setPickerMode('free');
+    } else if (isPreLaunchMode) {
+      onNotify(
+        'Paid featured dish plans are paused during Pre-Launch Mode. Your Permanent Free Featured Dish remains active.',
+        'err'
+      );
     } else {
       setPickerMode('paid');
     }
@@ -375,6 +386,14 @@ export function SellerFeaturedMenuView({
     }
 
     if (pickerMode === 'paid') {
+      if (isPreLaunchMode) {
+        setPickerMode(null);
+        onNotify(
+          'Paid featured dish purchases are disabled during Pre-Launch Mode (Official Launch in January 2027).',
+          'err'
+        );
+        return;
+      }
       setPickerMode(null);
       setModalError(null);
       setSelectedBuyPlan(defaultEnabledPlanKey);
@@ -384,6 +403,13 @@ export function SellerFeaturedMenuView({
   };
 
   const openRenewModal = (listing: FeaturedDishListing) => {
+    if (isPreLaunchMode) {
+      onNotify(
+        'Paid featured dish renewals are disabled during Pre-Launch Mode (Official Launch in January 2027).',
+        'err'
+      );
+      return;
+    }
     const preferredKey =
       listing.planKey && settings.plans[listing.planKey]?.enabled
         ? listing.planKey
@@ -402,6 +428,13 @@ export function SellerFeaturedMenuView({
   const handleConfirmPaidPurchase = async () => {
     if (!confirmPaidProduct || submittingPaid || !activeBuyPlan) return;
     setModalError(null);
+    if (isPreLaunchMode) {
+      const msg =
+        'Paid featured dish purchases are disabled during Pre-Launch Mode (Official Launch in January 2027).';
+      setModalError(msg);
+      onNotify(msg, 'err');
+      return;
+    }
     if (!settings.paidSlotsEnabled || !activeBuyPlan.enabled) {
       const msg = 'This featured dish duration plan is currently disabled by Admin.';
       setModalError(msg);
@@ -459,6 +492,13 @@ export function SellerFeaturedMenuView({
   const handleConfirmRenewal = async () => {
     if (!renewTarget || submittingRenew || !activeRenewPlan) return;
     setModalError(null);
+    if (isPreLaunchMode) {
+      const msg =
+        'Paid featured dish renewals are disabled during Pre-Launch Mode (Official Launch in January 2027).';
+      setModalError(msg);
+      onNotify(msg, 'err');
+      return;
+    }
     if (!settings.paidSlotsEnabled || !activeRenewPlan.enabled) {
       const msg = 'This duration plan is currently disabled by Admin.';
       setModalError(msg);
@@ -671,10 +711,11 @@ export function SellerFeaturedMenuView({
             </span>
             <button
               type="button"
+              disabled={isPreLaunchMode}
               onClick={onOpenCashIn || onOpenWallet}
-              className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-[10px] font-bold text-amber-300 hover:bg-amber-500/30"
+              className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-[10px] font-bold text-amber-300 hover:bg-amber-500/30 disabled:opacity-45 disabled:cursor-not-allowed"
             >
-              + Cash In
+              {isPreLaunchMode ? 'Paused' : '+ Cash In'}
             </button>
           </div>
           <p className="mt-2 text-2xl font-bold text-amber-300 tabular-nums">
@@ -891,18 +932,25 @@ export function SellerFeaturedMenuView({
 
           <button
             type="button"
-            disabled={products.length === 0 || !canPurchaseMorePaid}
+            disabled={isPreLaunchMode || products.length === 0 || !canPurchaseMorePaid}
             onClick={() => {
+              if (isPreLaunchMode) return;
               setModalError(null);
               setPickerSearch('');
               setPickerMode('paid');
             }}
-            className="px-3.5 py-2 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+            className="px-3.5 py-2 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
           >
             <CreditCard className="w-3.5 h-3.5" />
-            <span>Add Paid Featured Dish</span>
+            <span>{isPreLaunchMode ? 'Paid Plans Paused (Jan 2027)' : 'Add Paid Featured Dish'}</span>
           </button>
         </div>
+
+        {isPreLaunchMode && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-950/25 px-4 py-3 text-xs text-amber-200">
+            Paid featured dish purchases and renewals are disabled during Pre-Launch Mode (Official Launch in January 2027). Your <strong>Permanent Free Featured Dish</strong> slot above remains fully active!
+          </div>
+        )}
 
         {/* Available Duration Plans Strip */}
         {settings.paidSlotsEnabled && enabledPlans.length > 0 && (
@@ -1095,12 +1143,12 @@ export function SellerFeaturedMenuView({
                     <div className="flex items-center gap-1.5 pt-1">
                       <button
                         type="button"
-                        disabled={!settings.paidSlotsEnabled || enabledPlans.length === 0}
+                        disabled={isPreLaunchMode || !settings.paidSlotsEnabled || enabledPlans.length === 0}
                         onClick={() => openRenewModal(listing)}
-                        className="flex-1 py-1.5 px-2 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors"
+                        className="flex-1 py-1.5 px-2 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors"
                       >
                         <RotateCcw className="w-3 h-3" />
-                        <span>{isExpired ? 'Renew Now' : 'Renew'}</span>
+                        <span>{isPreLaunchMode ? 'Paused' : isExpired ? 'Renew Now' : 'Renew'}</span>
                       </button>
                       <button
                         type="button"

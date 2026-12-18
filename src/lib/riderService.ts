@@ -31,19 +31,23 @@ import {
   OperationType,
 } from './firebase';
 import { apiRequest } from './api';
+import { assertOfficialLaunchModeClient } from './launchMode';
 import {
   creditCodOrderToSellerWallets,
   settleVerifiedCodCollectionToSellerWallets,
 } from './sellerWallet';
 import { recordRiderDeliveryFeeTransaction } from './riderCommissionService';
-import type {
-  CodReconciliationStatus,
-  Order,
-  Rider,
-  RiderCodCollection,
-  RiderDeliveryFeeTransaction,
-  RiderNotification,
-  RiderNotificationType,
+import { normalizeBailenBarangay } from './bailen';
+import {
+  FIELD_LIMITS,
+  type CodReconciliationStatus,
+  type Order,
+  type Rider,
+  type RiderApplication,
+  type RiderCodCollection,
+  type RiderDeliveryFeeTransaction,
+  type RiderNotification,
+  type RiderNotificationType,
 } from '../types';
 
 const PROVISIONER_APP_NAME = 'buhkari_rider_provisioner';
@@ -595,6 +599,7 @@ export async function recordRiderCodCollection(input: {
   walletSettled: boolean;
   deliveryFeeTransaction: RiderDeliveryFeeTransaction | null;
 }> {
+  await assertOfficialLaunchModeClient('COD payment collection');
   const collectionId = input.order.id;
   const ref = doc(db, 'rider_cod_collections', collectionId);
   const nowMs = Date.now();
@@ -737,6 +742,7 @@ export async function adminReconcileCodCollection(input: {
   reconciliationNote: string;
   adminUid: string;
 }): Promise<{ settledSellers: number; totalNetCredited: number; alreadySettled: boolean }> {
+  await assertOfficialLaunchModeClient('COD remittance reconciliation');
   const noteClean = input.reconciliationNote.trim().slice(0, 240);
   const colRef = doc(db, 'rider_cod_collections', input.collection.collectionId);
 
@@ -784,3 +790,233 @@ export async function adminReconcileCodCollection(input: {
 
   return settlementSummary;
 }
+
+// === Rider Self-Registration Applications & Admin Review ===
+
+export interface SubmitRiderApplicationInput {
+  applicantUid: string;
+  email: string;
+  fullName: string;
+  phone: string;
+  barangay: string;
+  completeAddress: string;
+  vehicleType: string;
+  plateNumber: string;
+  driversLicenseUrl?: string;
+  notes?: string;
+}
+
+export async function submitRiderApplication(
+  input: SubmitRiderApplicationInput
+): Promise<RiderApplication> {
+  const applicantUid = input.applicantUid.trim();
+  const email = input.email.trim().toLowerCase().slice(0, FIELD_LIMITS.email);
+  const fullName = input.fullName.trim().slice(0, FIELD_LIMITS.displayName);
+  const phone = input.phone.trim().slice(0, FIELD_LIMITS.mobileNumber);
+  const canonicalBarangay = normalizeBailenBarangay(input.barangay);
+  const completeAddress = input.completeAddress.trim().slice(0, 220);
+  const vehicleType = input.vehicleType.trim().slice(0, FIELD_LIMITS.vehicleType);
+  const plateNumber = input.plateNumber.trim().toUpperCase().slice(0, FIELD_LIMITS.plateNumber);
+  const driversLicenseUrl = (input.driversLicenseUrl || '').trim().slice(0, FIELD_LIMITS.imageUrl);
+  const notes = (input.notes || '').trim().slice(0, 300);
+
+  if (!applicantUid) {
+    throw new Error('Please sign in first before submitting a rider application.');
+  }
+  if (!email.includes('@') || email.length < 5) {
+    throw new Error('A valid email-based account is required for rider portal access.');
+  }
+  if (fullName.length < 2) {
+    throw new Error('Please enter your full name (at least 2 characters).');
+  }
+  if (phone.length < 7) {
+    throw new Error('Please enter a valid Philippine mobile number.');
+  }
+  if (!canonicalBarangay) {
+    throw new Error('Please select your Bailen, Cavite barangay.');
+  }
+  if (completeAddress.length < 5) {
+    throw new Error('Please enter your complete home address in Bailen.');
+  }
+  if (vehicleType.length < 2) {
+    throw new Error('Please enter your delivery vehicle type.');
+  }
+  if (plateNumber.length < 2) {
+    throw new Error('Please enter your vehicle plate number (or N/A for bicycle).');
+  }
+
+  const applicationId = `riderapp_${Date.now().toString(36)}_${Math.random()
+    .toString(36)
+    .slice(2, 7)}`;
+
+  const payload: Omit<RiderApplication, 'createdAt' | 'updatedAt'> & {
+    createdAt: ReturnType<typeof serverTimestamp>;
+    updatedAt: ReturnType<typeof serverTimestamp>;
+  } = {
+    applicationId,
+    applicantUid,
+    email,
+    fullName,
+    phone,
+    barangay: canonicalBarangay,
+    completeAddress,
+    vehicleType,
+    plateNumber,
+    driversLicenseUrl,
+    notes,
+    status: 'PENDING',
+    assignedRiderId: '',
+    rejectionReason: '',
+    adminNotes: '',
+    reviewedByAdminUid: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'riderApplications', applicationId), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `riderApplications/${applicationId}`);
+  }
+
+  return {
+    ...payload,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+}
+
+export function subscribeToOwnRiderApplications(
+  applicantUid: string,
+  onApps: (apps: RiderApplication[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'riderApplications'),
+    where('applicantUid', '==', applicantUid),
+    limit(20)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as RiderApplication)
+        .sort((a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt));
+      onApps(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export function subscribeToAllRiderApplicationsAdmin(
+  onApps: (apps: RiderApplication[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const q = query(collection(db, 'riderApplications'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as RiderApplication)
+        .sort((a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt));
+      onApps(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export async function adminReviewRiderApplication(input: {
+  application: RiderApplication;
+  decision: 'APPROVED' | 'REJECTED';
+  adminUid: string;
+  assignedRiderId?: string;
+  existingRiders?: Rider[];
+  rejectionReason?: string;
+  adminNotes?: string;
+}): Promise<{ rider?: Rider }> {
+  const { application, decision, adminUid } = input;
+  const appRef = doc(db, 'riderApplications', application.applicationId);
+
+  if (decision === 'REJECTED') {
+    const reason = (input.rejectionReason || '').trim().slice(0, 240);
+    if (reason.length < 4) {
+      throw new Error('Please provide a clear rejection reason (at least 4 characters).');
+    }
+    try {
+      await updateDoc(appRef, {
+        status: 'REJECTED',
+        rejectionReason: reason,
+        adminNotes: (input.adminNotes || '').trim().slice(0, 240),
+        reviewedByAdminUid: adminUid,
+        reviewedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(
+        err,
+        OperationType.UPDATE,
+        `riderApplications/${application.applicationId}`
+      );
+    }
+    return {};
+  }
+
+  const riderCode = (
+    input.assignedRiderId ||
+    generateUniqueRiderId(input.existingRiders || [])
+  )
+    .trim()
+    .toUpperCase()
+    .slice(0, 40);
+
+  const duplicateCode = (input.existingRiders || []).find(
+    (r) =>
+      (r.riderId || '').toUpperCase() === riderCode &&
+      r.id !== emailToId(application.email)
+  );
+  if (duplicateCode) {
+    throw new Error(`Rider ID ${riderCode} is already assigned to ${duplicateCode.fullName}.`);
+  }
+
+  const { rider } = await provisionOrUpdateRiderAccount({
+    riderId: riderCode,
+    fullName: application.fullName,
+    email: application.email,
+    phone: application.phone,
+    vehicleType: application.vehicleType,
+    plateNumber: application.plateNumber,
+    isActive: true,
+    isAvailable: true,
+    isEditing: false,
+    existingUid: application.applicantUid,
+  });
+
+  try {
+    await updateDoc(appRef, {
+      status: 'APPROVED',
+      assignedRiderId: rider.riderId || riderCode,
+      rejectionReason: '',
+      adminNotes: (input.adminNotes || '').trim().slice(0, 240),
+      reviewedByAdminUid: adminUid,
+      reviewedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      OperationType.UPDATE,
+      `riderApplications/${application.applicationId}`
+    );
+  }
+
+  void createRiderNotificationInFirestore({
+    notificationId: `rider_approved_${application.applicationId}`,
+    rider,
+    type: 'announcement',
+    title: 'Welcome to Bailen Food Hub Rider Fleet!',
+    message: `Your rider application has been approved. Your Rider ID is ${rider.riderId || riderCode}. Complete your profile and watch for Official Launch updates.`,
+  });
+
+  return { rider };
+}
+

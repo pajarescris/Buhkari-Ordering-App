@@ -16,6 +16,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { assertOfficialLaunchModeClient } from './launchMode';
 import { getWalletTimestampMs } from './sellerWallet';
 import type {
   FeaturedDishListing,
@@ -618,6 +619,7 @@ export async function sellerPurchasePaidFeaturedDish(params: {
   idempotencyKey?: string;
   existingSellerFeatured: FeaturedDishListing[];
 }): Promise<PaidFeaturedPurchaseResult> {
+  await assertOfficialLaunchModeClient('Paid Featured Dish purchases');
   const { store, sellerName, product, planKey, existingSellerFeatured } = params;
   const idempotencyKey = sanitizeId(
     params.idempotencyKey || generateFeaturedIdempotencyKey(store.ownerUid, 'buy')
@@ -983,6 +985,7 @@ export async function sellerRenewFeaturedDish(params: {
   idempotencyKey?: string;
   existingSellerFeatured: FeaturedDishListing[];
 }): Promise<PaidFeaturedPurchaseResult> {
+  await assertOfficialLaunchModeClient('Paid Featured Dish renewals');
   const { store, sellerName, listing, product, planKey, existingSellerFeatured } = params;
   if (listing.slotType !== 'paid') {
     throw new Error('The permanent FREE Featured Dish does not expire and cannot be converted into a paid slot.');

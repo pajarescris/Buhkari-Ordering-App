@@ -257,3 +257,60 @@ export const CUSTOMER_SELLER_MESSAGING_SECURITY_TESTS: SecurityTestCase[] = [
   },
 ];
 
+export const PRELAUNCH_MODE_SECURITY_TESTS: SecurityTestCase[] = [
+  {
+    id: 'PRE-01',
+    title: 'Non-admin attempting to switch platformSettings/launch to official_launch',
+    collection: 'platformSettings/launch',
+    operation: 'update',
+    actor: { uid: 'seller_a', email: 'seller-a@example.com', email_verified: true },
+    payload: {
+      settingId: 'launch',
+      mode: 'official_launch',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'PRE-02',
+    title: 'Customer attempting to create order while platform is in Pre-Launch Mode',
+    collection: 'orders/ord_prelaunch_bypass',
+    operation: 'create',
+    actor: { uid: 'customer_a', email: 'a@example.com', email_verified: true },
+    payload: {
+      id: 'ord_prelaunch_bypass',
+      customerId: 'customer_a',
+      status: 'placed',
+      paymentStatus: 'pending_collection',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'PRE-03',
+    title: 'Seller attempting to submit withdrawal during Pre-Launch Mode',
+    collection: 'withdrawalRequests/wdr_prelaunch_bypass',
+    operation: 'create',
+    actor: { uid: 'seller_a', email: 'seller-a@example.com', email_verified: true },
+    payload: {
+      requestId: 'wdr_prelaunch_bypass',
+      sellerUid: 'seller_a',
+      requestedAmount: 500,
+      status: 'pending',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'PRE-04',
+    title: 'Applicant attempting to self-approve rider application',
+    collection: 'riderApplications/riderapp_self_approve',
+    operation: 'create',
+    actor: { uid: 'applicant_a', email: 'rider@example.com', email_verified: true },
+    payload: {
+      applicationId: 'riderapp_self_approve',
+      applicantUid: 'applicant_a',
+      status: 'APPROVED',
+      assignedRiderId: 'RDR-999',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+];
+

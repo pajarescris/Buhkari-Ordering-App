@@ -15,6 +15,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { auth, db, firebaseConfig, handleFirestoreError, OperationType } from './firebase';
+import { assertOfficialLaunchModeClient } from './launchMode';
 import {
   BAILEN_MUNICIPALITY,
   BAILEN_PROVINCE,
@@ -744,6 +745,7 @@ export async function syncNewCustomerOrderToFirestore(order: Order): Promise<voi
   if (!auth.currentUser) {
     throw new Error('Please sign in to your customer account before placing your order.');
   }
+  await assertOfficialLaunchModeClient('Placing food delivery orders');
 
   let orderToWrite: Order = order;
   const targetStoreId = sanitizeStr(order.storeId || FLAGSHIP_STORE_ID, FIELD_LIMITS.id) || FLAGSHIP_STORE_ID;
@@ -1053,6 +1055,7 @@ export async function customerCancelPendingOrderInFirestore(params: {
   customerUid: string;
   cancelReason?: string;
 }): Promise<Order> {
+  await assertOfficialLaunchModeClient('Cancelling orders');
   const { order, customerUid } = params;
   const cleanReason = sanitizeStr(
     params.cancelReason?.trim() || 'Cancelled by customer before confirmation',
@@ -1138,6 +1141,7 @@ export async function adminUpdateOrderInFirestore(params: {
   rider?: Rider;
   cancelReason?: string;
 }): Promise<OrderUpdateResult> {
+  await assertOfficialLaunchModeClient('Managing delivery orders');
   const { order, adminUid, action } = params;
   const ref = doc(db, 'orders', order.id);
   const nowMs = Date.now();
@@ -1329,6 +1333,7 @@ export async function adminUpdateOrderInFirestore(params: {
 }
 
 export async function adminResolveDeliveryIssueInFirestore(order: Order): Promise<void> {
+  await assertOfficialLaunchModeClient('Resolving delivery issues');
   const ref = doc(db, 'orders', order.id);
   const nowMs = Date.now();
   const createdMs = getTimestampMs(order.createdAt) || nowMs;
@@ -1376,6 +1381,7 @@ export async function riderUpdateOrderInFirestore(params: {
   issueReason?: 'customer_unavailable' | 'incorrect_address' | 'reschedule_requested' | 'other';
   issueNote?: string;
 }): Promise<OrderUpdateResult> {
+  await assertOfficialLaunchModeClient('Rider delivery and COD actions');
   const { order, rider, riderUid, action } = params;
   const ref = doc(db, 'orders', order.id);
   const nowMs = Date.now();
@@ -1898,6 +1904,7 @@ export async function sellerUpdateOrderInFirestore(params: {
   action: 'accept' | 'preparing' | 'ready' | 'reject';
   cancelReason?: string;
 }): Promise<OrderUpdateResult> {
+  await assertOfficialLaunchModeClient('Seller order management');
   const { order, storeName, action } = params;
   const ref = doc(db, 'orders', order.id);
   const nowMs = Date.now();

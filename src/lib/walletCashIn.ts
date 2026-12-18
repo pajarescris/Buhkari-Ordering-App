@@ -12,6 +12,7 @@ import {
 } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { app, auth, db, handleFirestoreError, OperationType } from './firebase';
+import { assertOfficialLaunchModeClient } from './launchMode';
 import { uploadMarketplaceImage } from './marketplace';
 import { getWalletTimestampMs, roundPeso } from './sellerWallet';
 import type {
@@ -463,6 +464,7 @@ export interface SubmitManualCashInInput {
 export async function submitManualCashInRequest(
   input: SubmitManualCashInInput
 ): Promise<{ requestId: string; referenceNumber: string }> {
+  await assertOfficialLaunchModeClient('Manual GCash Cash-In requests');
   const uid = auth.currentUser?.uid;
   if (!uid || uid !== input.store.ownerUid) {
     throw new Error('Please sign in with your seller account first.');
@@ -605,6 +607,7 @@ export async function transferSellerEarningToTopUp(params: {
   pendingUnreservedWithdrawals: number;
   idempotencyKey?: string;
 }): Promise<EarningToTopUpTransferResult> {
+  await assertOfficialLaunchModeClient('Wallet balance transfers');
   const uid = auth.currentUser?.uid;
   if (!uid || uid !== params.store.ownerUid) {
     throw new Error('Please sign in with your seller account first.');
@@ -799,6 +802,7 @@ export async function adminApproveCashInRequest(params: {
   requestId: string;
   adminNote?: string;
 }): Promise<{ amount: number; nextTopUp: number; referenceNumber: string }> {
+  await assertOfficialLaunchModeClient('Approving Cash-In requests');
   const adminUid = auth.currentUser?.uid;
   if (!adminUid) {
     throw new Error('Admin authentication required.');
@@ -987,6 +991,7 @@ export async function adminRejectCashInRequest(params: {
   rejectionReason: string;
   adminNote?: string;
 }): Promise<void> {
+  await assertOfficialLaunchModeClient('Rejecting Cash-In requests');
   const adminUid = auth.currentUser?.uid;
   if (!adminUid) {
     throw new Error('Admin authentication required.');

@@ -35,6 +35,7 @@ import { RiderLoginPage } from './RiderLoginPage';
 import { PWAInstallButton } from './PWAInstallButton';
 import { AppVersionUpdateCard } from './AppUpdatePrompt';
 import { FoodImage } from './FoodImage';
+import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
 import {
   RiderDualLocationMapCard,
   RiderDualLocationMapModal,
@@ -155,6 +156,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
     riderProfileLoading,
     isRider,
     isInactiveRider,
+    isPreLaunchMode,
     signOut,
   } = useAuth();
 
@@ -538,6 +540,13 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
     action: RiderWorkflowAction
   ) => {
     if (!riderProfile || !user) return;
+    if (isPreLaunchMode) {
+      notify(
+        'Delivery transactions are disabled during Pre-Launch Mode (Official Launch in January 2027).',
+        'error'
+      );
+      return;
+    }
     setBusyOrderId(order.id);
     try {
       const result = await riderUpdateOrderInFirestore({
@@ -648,6 +657,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
   const handleSubmitDeliveryIssue = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!issueModalOrder || !riderProfile || !user) return;
+    if (isPreLaunchMode) {
+      notify('Delivery issue reporting is disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setBusyOrderId(issueModalOrder.id);
     try {
       await riderUpdateOrderInFirestore({
@@ -691,6 +704,13 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
   const handleConfirmCodCollection = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!codModalOrder || !riderProfile || !user) return;
+    if (isPreLaunchMode) {
+      notify(
+        'COD payment collection is disabled during Pre-Launch Mode (Official Launch in January 2027).',
+        'error'
+      );
+      return;
+    }
     const parsed = Number(codAmountInput);
     if (!Number.isFinite(parsed) || parsed < 0) {
       notify('Please enter a valid collected cash amount.', 'error');
@@ -896,6 +916,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
 
       {/* Main Content Container */}
       <main className="w-full max-w-5xl mx-auto flex-1 pt-5 space-y-5 rider-main-safe md:pb-10">
+        <PreLaunchAnnouncementBanner variant="rider" />
         {feedback && (
           <div
             className={`rounded-xl px-4 py-3 text-xs font-semibold flex items-start justify-between gap-3 border ${
@@ -1107,6 +1128,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                       order={order}
                       liveStore={order.storeId ? storesById[order.storeId] || null : null}
                       isBusy={busyOrderId === order.id}
+                      isPreLaunchMode={isPreLaunchMode}
                       onOpenDetails={() => openOrderDetail(order)}
                       onAction={(act) => void handleDeliveryAction(order, act)}
                       onOpenCod={() => {
@@ -1171,6 +1193,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                   }
                   codRecord={codByOrderId.get(selectedOrder.id)}
                   isBusy={busyOrderId === selectedOrder.id}
+                  isPreLaunchMode={isPreLaunchMode}
                   onAction={(act) => void handleDeliveryAction(selectedOrder, act)}
                   onCopyFeedback={(msg) => notify(msg)}
                   onOpenIssue={() => {
@@ -1247,6 +1270,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                         order={order}
                         liveStore={order.storeId ? storesById[order.storeId] || null : null}
                         isBusy={busyOrderId === order.id}
+                        isPreLaunchMode={isPreLaunchMode}
                         onOpenDetails={() => openOrderDetail(order)}
                         onAction={(act) => void handleDeliveryAction(order, act)}
                         onOpenCod={() => {
@@ -1889,6 +1913,7 @@ function RiderOrderSummaryCard({
   order,
   liveStore,
   isBusy,
+  isPreLaunchMode,
   onOpenDetails,
   onAction,
   onOpenCod,
@@ -1896,6 +1921,7 @@ function RiderOrderSummaryCard({
   order: Order;
   liveStore: MarketplaceStore | null;
   isBusy: boolean;
+  isPreLaunchMode: boolean;
   onOpenDetails: () => void;
   onAction: (act: RiderWorkflowAction) => void;
   onOpenCod: () => void;
@@ -2102,68 +2128,68 @@ function RiderOrderSummaryCard({
         {actions.primaryNextAction === 'arrive_store' && (
           <button
             type="button"
-            disabled={isBusy}
+            disabled={isBusy || isPreLaunchMode}
             onClick={() => onAction('arrive_store')}
-            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold"
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-[#141416] text-xs font-extrabold"
           >
-            {isBusy ? 'Updating...' : 'Arrived at Store'}
+            {isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Arrived at Store'}
           </button>
         )}
 
         {actions.primaryNextAction === 'pickup' && (
           <button
             type="button"
-            disabled={isBusy}
+            disabled={isBusy || isPreLaunchMode}
             onClick={() => onAction('pickup')}
-            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold"
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold"
           >
-            {isBusy ? 'Updating...' : 'Confirm Order Picked Up'}
+            {isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Confirm Order Picked Up'}
           </button>
         )}
 
         {actions.primaryNextAction === 'start_delivery' && (
           <button
             type="button"
-            disabled={isBusy}
+            disabled={isBusy || isPreLaunchMode}
             onClick={() => onAction('start_delivery')}
-            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold"
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold"
           >
-            {isBusy ? 'Updating...' : 'On the Way to Customer'}
+            {isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'On the Way to Customer'}
           </button>
         )}
 
         {actions.primaryNextAction === 'arrive_customer' && (
           <button
             type="button"
-            disabled={isBusy}
+            disabled={isBusy || isPreLaunchMode}
             onClick={() => onAction('arrive_customer')}
-            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-extrabold"
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold"
           >
-            {isBusy ? 'Updating...' : 'Arrived at Customer'}
+            {isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Arrived at Customer'}
           </button>
         )}
 
         {actions.primaryNextAction === 'deliver' && (
           <button
             type="button"
-            disabled={isBusy}
+            disabled={isBusy || isPreLaunchMode}
             onClick={() => onAction('deliver')}
-            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-1.5"
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold flex items-center justify-center gap-1.5"
           >
             <Check className="w-4 h-4" />
-            <span>{isBusy ? 'Updating...' : 'Confirm Delivered'}</span>
+            <span>{isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Confirm Delivered'}</span>
           </button>
         )}
 
         {actions.needsCod && (
           <button
             type="button"
-            disabled={isBusy}
+            disabled={isBusy || isPreLaunchMode}
             onClick={onOpenCod}
-            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold flex items-center justify-center gap-1.5"
+            className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-[#141416] text-xs font-extrabold flex items-center justify-center gap-1.5"
           >
             <Banknote className="w-4 h-4" />
-            <span>Confirm COD Collected</span>
+            <span>{isPreLaunchMode ? 'COD Paused' : 'Confirm COD Collected'}</span>
           </button>
         )}
       </div>
@@ -2176,6 +2202,7 @@ function RiderOrderDetailView({
   liveStore,
   codRecord,
   isBusy,
+  isPreLaunchMode,
   onAction,
   onCopyFeedback,
   onOpenIssue,
@@ -2185,6 +2212,7 @@ function RiderOrderDetailView({
   liveStore: MarketplaceStore | null;
   codRecord?: RiderCodCollection;
   isBusy: boolean;
+  isPreLaunchMode: boolean;
   onAction: (act: RiderWorkflowAction) => void;
   onCopyFeedback: (message: string) => void;
   onOpenIssue: () => void;
@@ -2325,71 +2353,71 @@ function RiderOrderDetailView({
               {actions.canAcknowledge && (
                 <button
                   type="button"
-                  disabled={isBusy}
+                  disabled={isBusy || isPreLaunchMode}
                   onClick={() => onAction('acknowledge')}
-                  className="min-h-[46px] px-4 rounded-xl border border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-50 text-amber-300 text-xs font-extrabold"
+                  className="min-h-[46px] px-4 rounded-xl border border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 disabled:opacity-50 disabled:cursor-not-allowed text-amber-300 text-xs font-extrabold"
                 >
-                  {isBusy ? 'Updating...' : 'Acknowledge Assignment'}
+                  {isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Acknowledge Assignment'}
                 </button>
               )}
 
               {actions.canArriveAtStore && (
                 <button
                   type="button"
-                  disabled={isBusy}
+                  disabled={isBusy || isPreLaunchMode}
                   onClick={() => onAction('arrive_store')}
-                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold flex items-center justify-center gap-2"
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-[#141416] text-xs font-extrabold flex items-center justify-center gap-2"
                 >
                   <Store className="w-4 h-4" />
-                  <span>{isBusy ? 'Updating...' : 'Step 2: Confirm Arrival at Store'}</span>
+                  <span>{isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Step 2: Confirm Arrival at Store'}</span>
                 </button>
               )}
 
               {actions.canPickup && (
                 <button
                   type="button"
-                  disabled={isBusy}
+                  disabled={isBusy || isPreLaunchMode}
                   onClick={() => onAction('pickup')}
-                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold flex items-center justify-center gap-2"
                 >
                   <Package className="w-4 h-4" />
-                  <span>{isBusy ? 'Updating...' : 'Step 3: Confirm Order Picked Up'}</span>
+                  <span>{isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Step 3: Confirm Order Picked Up'}</span>
                 </button>
               )}
 
               {actions.canStartDelivery && (
                 <button
                   type="button"
-                  disabled={isBusy}
+                  disabled={isBusy || isPreLaunchMode}
                   onClick={() => onAction('start_delivery')}
-                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold flex items-center justify-center gap-2"
                 >
                   <Truck className="w-4 h-4" />
-                  <span>{isBusy ? 'Updating...' : 'Step 4: On the Way to Customer'}</span>
+                  <span>{isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Step 4: On the Way to Customer'}</span>
                 </button>
               )}
 
               {actions.canArriveAtCustomer && (
                 <button
                   type="button"
-                  disabled={isBusy}
+                  disabled={isBusy || isPreLaunchMode}
                   onClick={() => onAction('arrive_customer')}
-                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold flex items-center justify-center gap-2"
                 >
                   <MapPin className="w-4 h-4" />
-                  <span>{isBusy ? 'Updating...' : 'Step 4B: Arrived at Customer Location'}</span>
+                  <span>{isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Step 4B: Arrived at Customer Location'}</span>
                 </button>
               )}
 
               {actions.canDeliver && (
                 <button
                   type="button"
-                  disabled={isBusy}
+                  disabled={isBusy || isPreLaunchMode}
                   onClick={() => onAction('deliver')}
-                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-extrabold flex items-center justify-center gap-2"
+                  className="flex-1 min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold flex items-center justify-center gap-2"
                 >
                   <Check className="w-4 h-4" />
-                  <span>{isBusy ? 'Updating...' : 'Step 5: Confirm Successful Delivery'}</span>
+                  <span>{isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Step 5: Confirm Successful Delivery'}</span>
                 </button>
               )}
             </div>
@@ -2997,24 +3025,24 @@ function RiderOrderDetailView({
           {actions.needsCod && (
             <button
               type="button"
-              disabled={isBusy}
+              disabled={isBusy || isPreLaunchMode}
               onClick={onOpenCod}
-              className="flex-1 min-h-[48px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold flex items-center justify-center gap-2"
+              className="flex-1 min-h-[48px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-[#141416] text-xs font-extrabold flex items-center justify-center gap-2"
             >
               <Banknote className="w-4 h-4" />
-              <span>Confirm COD Payment Collected</span>
+              <span>{isPreLaunchMode ? 'COD Collection Paused (Pre-Launch)' : 'Confirm COD Payment Collected'}</span>
             </button>
           )}
 
           {actions.canReportIssue && (
             <button
               type="button"
-              disabled={isBusy}
+              disabled={isBusy || isPreLaunchMode}
               onClick={onOpenIssue}
-              className="min-h-[48px] px-4 rounded-xl border border-amber-500/50 hover:bg-amber-950/50 text-amber-300 text-xs font-bold flex items-center justify-center gap-2"
+              className="min-h-[48px] px-4 rounded-xl border border-amber-500/50 hover:bg-amber-950/50 disabled:opacity-50 disabled:cursor-not-allowed text-amber-300 text-xs font-bold flex items-center justify-center gap-2"
             >
               <AlertTriangle className="w-4 h-4" />
-              <span>Report Delivery Issue</span>
+              <span>{isPreLaunchMode ? 'Pre-Launch Locked' : 'Report Delivery Issue'}</span>
             </button>
           )}
         </div>

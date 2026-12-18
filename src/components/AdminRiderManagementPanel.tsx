@@ -23,12 +23,16 @@ import { formatDateTime, formatPHP, ORDER_STATUS_META } from '../lib/catalog';
 import { formatUserFriendlyError } from '../lib/firebase';
 import {
   adminReconcileCodCollection,
+  adminReviewRiderApplication,
   adminUpdateRiderStatusInFirestore,
   generateUniqueRiderId,
   provisionOrUpdateRiderAccount,
   sendRiderInstructionBroadcast,
   sendRiderPasswordReset,
+  subscribeToAllRiderApplicationsAdmin,
 } from '../lib/riderService';
+import { isSafeImageUrl } from '../lib/messaging';
+import { useAuth } from '../context/AuthContext';
 import {
   subscribeToAllDeliveryFeeTransactions,
   subscribeToRiderCommissionSettings,
@@ -38,6 +42,7 @@ import {
   FIELD_LIMITS,
   type Order,
   type Rider,
+  type RiderApplication,
   type RiderCodCollection,
   type RiderCommissionSetting,
   type RiderDeliveryFeeTransaction,
@@ -106,10 +111,17 @@ export function AdminRiderManagementPanel({
   const [reconcileStatus, setReconcileStatus] = useState<'verified' | 'discrepancy'>('verified');
   const [reconcileNote, setReconcileNote] = useState('');
 
+  const { isPreLaunchMode } = useAuth();
+
   // Sub-section navigation inside the Riders section
-  const [activeSubTab, setActiveSubTab] = useState<'fleet' | 'fee_reports' | 'commission_settings'>(
-    'fleet'
-  );
+  const [activeSubTab, setActiveSubTab] = useState<
+    'fleet' | 'applications' | 'fee_reports' | 'commission_settings'
+  >('fleet');
+  const [riderApplications, setRiderApplications] = useState<RiderApplication[]>([]);
+  const [riderAppFilter, setRiderAppFilter] = useState<'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED'>('ALL');
+  const [approveIdByApp, setApproveIdByApp] = useState<Record<string, string>>({});
+  const [rejectAppTarget, setRejectAppTarget] = useState<RiderApplication | null>(null);
+  const [rejectAppReason, setRejectAppReason] = useState('');
   const [commissionSettings, setCommissionSettings] = useState<
     Record<string, RiderCommissionSetting>
   >({});
@@ -118,6 +130,9 @@ export function AdminRiderManagementPanel({
   >([]);
 
   useEffect(() => {
+    const unsubApps = subscribeToAllRiderApplicationsAdmin((list) => {
+      setRiderApplications(list);
+    });
     const unsubSettings = subscribeToRiderCommissionSettings((map) => {
       setCommissionSettings(map);
     });
@@ -125,10 +140,21 @@ export function AdminRiderManagementPanel({
       setDeliveryFeeTransactions(list);
     });
     return () => {
+      unsubApps();
       unsubSettings();
       unsubTransactions();
     };
   }, []);
+
+  const pendingRiderAppsCount = useMemo(
+    () => riderApplications.filter((a) => a.status === 'PENDING').length,
+    [riderApplications]
+  );
+
+  const filteredRiderApps = useMemo(() => {
+    if (riderAppFilter === 'ALL') return riderApplications;
+    return riderApplications.filter((a) => a.status === riderAppFilter);
+  }, [riderApplications, riderAppFilter]);
 
   const suggestedRiderId = useMemo(() => generateUniqueRiderId(riders), [riders]);
   const activeRiders = useMemo(() => riders.filter((r) => r.isActive), [riders]);
@@ -345,6 +371,13 @@ export function AdminRiderManagementPanel({
   const handleConfirmReconciliation = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reconcileTarget) return;
+    if (isPreLaunchMode) {
+      onNotify(
+        'COD reconciliation is disabled during Pre-Launch Mode. Switch to Official Launch Mode to process COD transactions.',
+        'error'
+      );
+      return;
+    }
     setBusyId(`cod_${reconcileTarget.collectionId}`);
     try {
       await adminReconcileCodCollection({
@@ -358,6 +391,51 @@ export function AdminRiderManagementPanel({
       );
       setReconcileTarget(null);
       setReconcileNote('');
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleApproveRiderApplication = async (app: RiderApplication) => {
+    setBusyId(`app_${app.applicationId}`);
+    try {
+      const customCode = (approveIdByApp[app.applicationId] || suggestedRiderId)
+        .trim()
+        .toUpperCase();
+      const { rider } = await adminReviewRiderApplication({
+        application: app,
+        decision: 'APPROVED',
+        adminUid,
+        assignedRiderId: customCode,
+        existingRiders: riders,
+      });
+      onNotify(
+        `Approved rider ${app.fullName} (${rider?.riderId || customCode}). They can now access the Rider Portal.`
+      );
+      void onRefreshAdmin();
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmRejectRiderApplication = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectAppTarget) return;
+    setBusyId(`app_${rejectAppTarget.applicationId}`);
+    try {
+      await adminReviewRiderApplication({
+        application: rejectAppTarget,
+        decision: 'REJECTED',
+        adminUid,
+        rejectionReason: rejectAppReason,
+      });
+      onNotify(`Rejected rider application for ${rejectAppTarget.fullName}.`);
+      setRejectAppTarget(null);
+      setRejectAppReason('');
     } catch (err) {
       onNotify(formatUserFriendlyError(err), 'error');
     } finally {
@@ -421,6 +499,29 @@ export function AdminRiderManagementPanel({
         </button>
         <button
           type="button"
+          onClick={() => setActiveSubTab('applications')}
+          className={`min-h-[40px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-2 transition-colors ${
+            activeSubTab === 'applications'
+              ? 'bg-[#991B1B] text-white'
+              : 'bg-white border border-zinc-200 text-zinc-700 hover:bg-zinc-50'
+          }`}
+        >
+          <UserPlus className="w-4 h-4" />
+          <span>Rider Applications</span>
+          {pendingRiderAppsCount > 0 && (
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
+                activeSubTab === 'applications'
+                  ? 'bg-white text-[#991B1B]'
+                  : 'bg-[#991B1B] text-white'
+              }`}
+            >
+              {pendingRiderAppsCount}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
           onClick={() => setActiveSubTab('fee_reports')}
           className={`min-h-[40px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-2 transition-colors ${
             activeSubTab === 'fee_reports'
@@ -444,6 +545,184 @@ export function AdminRiderManagementPanel({
           <span>Commission Settings</span>
         </button>
       </div>
+
+      {activeSubTab === 'applications' && (
+        <section className="bg-white border border-zinc-200 rounded-2xl p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-xl font-bold text-zinc-900">
+                Rider Onboarding Applications
+              </h2>
+              <p className="text-xs text-zinc-500 mt-0.5">
+                Review rider registrations from Bailen applicants. Approving an application provisions their Rider Portal account automatically (allowed in Pre-Launch Mode).
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {(['ALL', 'PENDING', 'APPROVED', 'REJECTED'] as const).map((statusKey) => (
+                <button
+                  key={statusKey}
+                  type="button"
+                  onClick={() => setRiderAppFilter(statusKey)}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-bold border ${
+                    riderAppFilter === statusKey
+                      ? 'bg-[#141416] text-white border-[#141416]'
+                      : 'bg-white text-zinc-700 border-zinc-200 hover:bg-zinc-50'
+                  }`}
+                >
+                  {statusKey === 'ALL'
+                    ? `All (${riderApplications.length})`
+                    : statusKey === 'PENDING'
+                    ? `Pending (${pendingRiderAppsCount})`
+                    : statusKey}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredRiderApps.length === 0 ? (
+            <div className="py-10 text-center text-xs text-zinc-500 border border-dashed border-zinc-200 rounded-xl">
+              No rider applications match this filter yet.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {filteredRiderApps.map((app) => {
+                const isBusy = busyId === `app_${app.applicationId}`;
+                const assignedInput =
+                  approveIdByApp[app.applicationId] ?? (app.assignedRiderId || suggestedRiderId);
+                return (
+                  <div
+                    key={app.applicationId}
+                    className="border border-zinc-200 rounded-2xl p-4 sm:p-5 space-y-3.5 bg-zinc-50/40"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="font-bold text-sm text-zinc-900 truncate">
+                            {app.fullName}
+                          </h3>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${
+                              app.status === 'APPROVED'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : app.status === 'REJECTED'
+                                ? 'bg-red-100 text-red-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {app.status}
+                          </span>
+                          {app.assignedRiderId && (
+                            <span className="text-[11px] font-mono font-bold text-[#991B1B]">
+                              {app.assignedRiderId}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-zinc-600 mt-0.5 break-all">
+                          {app.email} · {app.phone}
+                        </p>
+                      </div>
+                      <span className="text-[11px] text-zinc-400 shrink-0">
+                        {formatDateTime(app.createdAt)}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs bg-white border border-zinc-200/80 rounded-xl p-3">
+                      <div>
+                        <p className="text-[10px] text-zinc-400 uppercase font-semibold">Barangay</p>
+                        <p className="font-semibold text-zinc-800">Brgy. {app.barangay}</p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] text-zinc-400 uppercase font-semibold">Vehicle</p>
+                        <p className="font-semibold text-zinc-800">
+                          {app.vehicleType} ({app.plateNumber})
+                        </p>
+                      </div>
+                      <div className="col-span-2">
+                        <p className="text-[10px] text-zinc-400 uppercase font-semibold">Address</p>
+                        <p className="text-zinc-700">{app.completeAddress}</p>
+                      </div>
+                      {app.notes && (
+                        <div className="col-span-2">
+                          <p className="text-[10px] text-zinc-400 uppercase font-semibold">Notes</p>
+                          <p className="text-zinc-600">{app.notes}</p>
+                        </div>
+                      )}
+                    </div>
+
+                    {app.driversLicenseUrl && isSafeImageUrl(app.driversLicenseUrl) && (
+                      <div className="flex items-center gap-3 bg-white border border-zinc-200/80 rounded-xl p-2.5">
+                        <img
+                          src={app.driversLicenseUrl}
+                          alt={`${app.fullName} ID or License`}
+                          className="w-16 h-12 rounded-lg object-cover border border-zinc-200 shrink-0"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold text-zinc-800">
+                            License / Valid ID Uploaded
+                          </p>
+                          <a
+                            href={app.driversLicenseUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[11px] font-semibold text-[#991B1B] hover:underline"
+                          >
+                            View Full Photo
+                          </a>
+                        </div>
+                      </div>
+                    )}
+
+                    {app.status === 'REJECTED' && app.rejectionReason && (
+                      <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-900">
+                        <strong>Rejection Reason:</strong> {app.rejectionReason}
+                      </div>
+                    )}
+
+                    {app.status === 'PENDING' && (
+                      <div className="pt-1 flex flex-col sm:flex-row sm:items-center gap-2">
+                        <input
+                          type="text"
+                          value={assignedInput}
+                          onChange={(e) =>
+                            setApproveIdByApp((prev) => ({
+                              ...prev,
+                              [app.applicationId]: e.target.value.toUpperCase(),
+                            }))
+                          }
+                          maxLength={24}
+                          placeholder="RDR-0001"
+                          aria-label={`Assign Rider ID for ${app.fullName}`}
+                          className="sm:w-32 min-h-[38px] px-3 rounded-xl border border-zinc-200 bg-white text-xs font-mono font-bold text-zinc-900 focus:outline-none focus:border-[#991B1B]"
+                        />
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleApproveRiderApplication(app)}
+                          className="flex-1 min-h-[38px] px-3.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>{isBusy ? 'Approving...' : 'Approve & Provision'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setRejectAppTarget(app);
+                            setRejectAppReason('');
+                          }}
+                          className="min-h-[38px] px-3.5 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 disabled:opacity-50 text-[#991B1B] text-xs font-bold"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       {activeSubTab === 'fee_reports' && (
         <AdminRiderDeliveryFeePanel
@@ -1027,12 +1306,25 @@ export function AdminRiderManagementPanel({
                       <td className="py-3 pl-3 text-right">
                         <button
                           type="button"
+                          disabled={isPreLaunchMode}
                           onClick={() => {
+                            if (isPreLaunchMode) {
+                              onNotify(
+                                'COD reconciliation is disabled during Pre-Launch Mode.',
+                                'error'
+                              );
+                              return;
+                            }
                             setReconcileTarget(rec);
                             setReconcileStatus(hasMismatch ? 'discrepancy' : 'verified');
                             setReconcileNote(rec.reconciliationNote || '');
                           }}
-                          className="min-h-[34px] px-3 rounded-lg border border-zinc-200 hover:bg-zinc-100 text-xs font-bold text-zinc-800"
+                          title={
+                            isPreLaunchMode
+                              ? 'Disabled during Pre-Launch Mode'
+                              : 'Review or update COD reconciliation'
+                          }
+                          className="min-h-[34px] px-3 rounded-lg border border-zinc-200 hover:bg-zinc-100 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold text-zinc-800"
                         >
                           {rec.reconciliationStatus === 'pending_verification' ? 'Review' : 'Update'}
                         </button>
@@ -1263,10 +1555,74 @@ export function AdminRiderManagementPanel({
               </button>
               <button
                 type="submit"
-                disabled={Boolean(busyId)}
+                disabled={Boolean(busyId) || isPreLaunchMode}
                 className="flex-1 min-h-[44px] rounded-xl bg-[#141416] text-white text-xs font-bold hover:bg-zinc-800 disabled:opacity-50"
               >
-                Save Reconciliation
+                {isPreLaunchMode ? 'Pre-Launch Locked' : 'Save Reconciliation'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ================= RIDER APPLICATION REJECTION MODAL ================= */}
+      {rejectAppTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmRejectRiderApplication}
+            className="w-full max-w-md bg-white rounded-2xl p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-[#991B1B]">
+                  Reject Rider Application
+                </p>
+                <h3 className="font-display text-lg font-bold text-zinc-900">
+                  {rejectAppTarget.fullName}
+                </h3>
+                <p className="text-xs text-zinc-500">{rejectAppTarget.email}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRejectAppTarget(null)}
+                className="p-1 text-zinc-500 hover:text-zinc-900"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-zinc-700">
+                Rejection Reason (visible to applicant) *
+              </span>
+              <textarea
+                required
+                minLength={4}
+                maxLength={240}
+                rows={3}
+                value={rejectAppReason}
+                onChange={(e) => setRejectAppReason(e.target.value)}
+                placeholder="e.g., Please upload a clearer photo of your valid driver's license."
+                className="w-full p-3 rounded-xl border border-zinc-200 text-xs focus:outline-none focus:border-[#991B1B]"
+              />
+            </label>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setRejectAppTarget(null)}
+                className="flex-1 min-h-[44px] rounded-xl border border-zinc-200 text-xs font-bold text-zinc-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={Boolean(busyId)}
+                className="flex-1 min-h-[44px] rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs font-bold disabled:opacity-50"
+              >
+                {busyId === `app_${rejectAppTarget.applicationId}`
+                  ? 'Rejecting...'
+                  : 'Confirm Rejection'}
               </button>
             </div>
           </form>

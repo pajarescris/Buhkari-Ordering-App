@@ -6,6 +6,7 @@ import {
   ArrowUp,
   Banknote,
   BarChart3,
+  CalendarClock,
   Check,
   CheckCircle2,
   Download,
@@ -20,7 +21,9 @@ import {
   Plus,
   Receipt,
   RefreshCw,
+  Rocket,
   Search,
+  ShieldCheck,
   Smartphone,
   Star,
   Store,
@@ -165,6 +168,8 @@ import {
   subscribeToAllCashInRequestsAdmin,
   subscribeToWalletReconciliationReportsAdmin,
 } from '../lib/walletCashIn';
+import { adminUpdateLaunchMode } from '../lib/launchMode';
+import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
 
 type AdminTab =
   | 'orders'
@@ -216,9 +221,22 @@ export function AdminPortal({
     return merged;
   }, [categories]);
   const deliveryAreas = Array.isArray(rawDeliveryAreas) ? rawDeliveryAreas : [];
-  const { user, isRider, signOut } = useAuth();
+  const {
+    user,
+    isRider,
+    signOut,
+    launchSettings,
+    launchMode,
+    isPreLaunchMode,
+    isOfficialLaunchMode,
+    launchSettingsLoading,
+  } = useAuth();
   const adminOnlyApp = isAdminOnlyBuild();
   const [activeTab, setActiveTab] = useState<AdminTab>('orders');
+  const [pendingLaunchMode, setPendingLaunchMode] = useState<
+    'pre_launch' | 'official_launch' | null
+  >(null);
+  const [updatingLaunchMode, setUpdatingLaunchMode] = useState(false);
   const [pendingStoreAppsCount, setPendingStoreAppsCount] = useState(0);
   const [pendingWithdrawalsCount, setPendingWithdrawalsCount] = useState(0);
   const [pendingCashInCount, setPendingCashInCount] = useState(0);
@@ -498,8 +516,20 @@ export function AdminPortal({
   const handleOpenOrderReceipt = useCallback(
     async (order: Order, autoPrint = false) => {
       if (!order?.id) return;
+      const existingReceipt = receiptsByOrderId.get(order.id);
+      if (!existingReceipt && isPreLaunchMode) {
+        notify(
+          'New transaction receipts are disabled during Pre-Launch Mode. Historical receipts remain viewable.',
+          'error'
+        );
+        return;
+      }
       setBusyReceiptOrderId(order.id);
       try {
+        if (existingReceipt && isPreLaunchMode) {
+          setActiveReceiptModal({ order, receipt: existingReceipt, autoPrint });
+          return;
+        }
         if (!firestoreOrderIds.has(order.id)) {
           await backfillOrdersToFirestoreIfMissing([order]);
         }
@@ -511,7 +541,7 @@ export function AdminPortal({
         setBusyReceiptOrderId(null);
       }
     },
-    [firestoreOrderIds, notify]
+    [firestoreOrderIds, receiptsByOrderId, isPreLaunchMode, notify]
   );
 
   const resolveOrderForReceipt = useCallback(
@@ -1021,10 +1051,36 @@ export function AdminPortal({
     };
   }, [orders, reportPeriod]);
 
+  const handleConfirmSwitchLaunchMode = async () => {
+    if (!user || !pendingLaunchMode) return;
+    setUpdatingLaunchMode(true);
+    try {
+      await adminUpdateLaunchMode({
+        mode: pendingLaunchMode,
+        adminUid: user.uid,
+        adminEmail: user.email || '',
+      });
+      notify(
+        pendingLaunchMode === 'official_launch'
+          ? 'Platform switched to Official Launch Mode — ordering, deliveries, payments, and withdrawals are now enabled in real time.'
+          : 'Platform switched to Pre-Launch Mode — ordering, deliveries, and financial transactions are paused across all portals.'
+      );
+      setPendingLaunchMode(null);
+    } catch (err) {
+      notify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setUpdatingLaunchMode(false);
+    }
+  };
+
   // Order workflow actions — write directly to shared Firestore `/orders/{orderId}` first,
   // confirm Firebase persistence, then mirror to backend SQL & send deduplicated notification + FCM push.
   const updateOrderStatus = async (order: Order, nextStatus: OrderStatus, note: string) => {
     if (!user) return;
+    if (isPreLaunchMode) {
+      notify('Order workflow transitions are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setBusyId(order.id);
     const cleanNote = sanitizeStr(note, FIELD_LIMITS.historyNote);
     try {
@@ -1072,6 +1128,10 @@ export function AdminPortal({
 
   const assignRiderToOrder = async (order: Order, riderId: string) => {
     if (!user) return;
+    if (isPreLaunchMode) {
+      notify('Rider order assignments are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     const rider = activeRiders.find((r) => r.id === riderId);
     if (!rider) {
       notify('Selected rider account is inactive or no longer registered.', 'error');
@@ -1198,6 +1258,10 @@ export function AdminPortal({
   };
 
   const handleResolveDeliveryIssue = async (order: Order) => {
+    if (isPreLaunchMode) {
+      notify('Delivery transaction actions are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setBusyId(order.id);
     try {
       await adminResolveDeliveryIssueInFirestore(order);
@@ -1212,6 +1276,10 @@ export function AdminPortal({
   const handleConfirmCancelOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cancelTarget || !user) return;
+    if (isPreLaunchMode) {
+      notify('Order cancellations & commission refunds are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setBusyId(cancelTarget.id);
     const reason = sanitizeStr(
       cancelReason.trim() || 'Cancelled by restaurant admin',
@@ -1281,6 +1349,10 @@ export function AdminPortal({
 
   const adminMarkCodCollected = async (order: Order) => {
     if (!user) return;
+    if (isPreLaunchMode) {
+      notify('COD collection & seller wallet settlement are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setBusyId(order.id);
     try {
       await adminUpdateOrderInFirestore({
@@ -2168,6 +2240,31 @@ export function AdminPortal({
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                setPendingLaunchMode(isPreLaunchMode ? 'official_launch' : 'pre_launch')
+              }
+              title="Switch Platform Launch Mode"
+              className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                isPreLaunchMode
+                  ? 'bg-amber-500/15 border-amber-400/50 text-amber-300 hover:bg-amber-500/25'
+                  : 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300 hover:bg-emerald-500/25'
+              }`}
+            >
+              {isPreLaunchMode ? (
+                <CalendarClock className="w-3.5 h-3.5" />
+              ) : (
+                <Rocket className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {launchSettingsLoading
+                  ? 'Syncing Mode...'
+                  : isPreLaunchMode
+                    ? 'Pre-Launch Mode'
+                    : 'Official Launch'}
+              </span>
+            </button>
             {adminOnlyApp ? (
               <button
                 type="button"
@@ -2315,6 +2412,84 @@ export function AdminPortal({
       )}
 
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 md:px-6 py-6 space-y-6">
+        <PreLaunchAnnouncementBanner variant="admin" />
+
+        {/* Platform Launch Mode Switcher (Admin-only, synced live via Firestore) */}
+        <section className="rounded-2xl bg-white border border-zinc-200 p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-xs">
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
+                isPreLaunchMode
+                  ? 'bg-amber-50 border-amber-300 text-amber-800'
+                  : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+              }`}
+            >
+              {isPreLaunchMode ? (
+                <CalendarClock className="w-5 h-5" />
+              ) : (
+                <Rocket className="w-5 h-5" />
+              )}
+            </div>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                  Platform Launch Mode
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                    isPreLaunchMode
+                      ? 'bg-amber-50 border-amber-300 text-amber-900'
+                      : 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                  }`}
+                >
+                  {isPreLaunchMode
+                    ? 'PRE-LAUNCH MODE · JAN 2027'
+                    : 'OFFICIAL LAUNCH MODE · LIVE'}
+                </span>
+              </div>
+              <p className="text-xs text-zinc-600 leading-relaxed">
+                {isPreLaunchMode
+                  ? 'Store & rider onboarding, profile/menu setup, and approvals are active. Customer ordering, delivery transactions, payments, and withdrawals are enforced disabled on Firebase & APIs.'
+                  : 'All portals are live: customer ordering, seller fulfillment, rider deliveries, payments, cash-ins, commissions, and withdrawals are active.'}
+                {launchSettings.updatedByEmail && (
+                  <span className="ml-1.5 text-zinc-400">
+                    (Last set by {launchSettings.updatedByEmail})
+                  </span>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={updatingLaunchMode || isPreLaunchMode}
+              onClick={() => setPendingLaunchMode('pre_launch')}
+              className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold border transition-colors flex items-center gap-1.5 ${
+                isPreLaunchMode
+                  ? 'bg-amber-500 text-zinc-950 border-amber-500 cursor-default'
+                  : 'bg-white border-zinc-300 text-zinc-700 hover:bg-zinc-50'
+              }`}
+            >
+              <CalendarClock className="w-3.5 h-3.5" />
+              <span>Pre-Launch Mode</span>
+            </button>
+            <button
+              type="button"
+              disabled={updatingLaunchMode || isOfficialLaunchMode}
+              onClick={() => setPendingLaunchMode('official_launch')}
+              className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-bold border transition-colors flex items-center gap-1.5 ${
+                isOfficialLaunchMode
+                  ? 'bg-emerald-700 text-white border-emerald-700 cursor-default'
+                  : 'bg-[#991B1B] border-[#991B1B] text-white hover:bg-[#7F1D1D]'
+              }`}
+            >
+              <Rocket className="w-3.5 h-3.5" />
+              <span>Official Launch Mode</span>
+            </button>
+          </div>
+        </section>
+
         {/* ================= ORDERS DISPATCH & LIVE KPI DASHBOARD ================= */}
         {activeTab === 'orders' && (
           <div className="space-y-6">
@@ -2591,9 +2766,9 @@ export function AdminPortal({
                                 </div>
                                 <button
                                   type="button"
-                                  disabled={isBusy}
+                                  disabled={isBusy || isPreLaunchMode}
                                   onClick={() => void handleResolveDeliveryIssue(order)}
-                                  className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-bold"
+                                  className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-[11px] font-bold"
                                 >
                                   Mark Resolved
                                 </button>
@@ -2631,7 +2806,8 @@ export function AdminPortal({
                             {order.status === 'placed' && (
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={isBusy || isPreLaunchMode}
+                                title={isPreLaunchMode ? 'Disabled during Pre-Launch Mode' : undefined}
                                 onClick={() =>
                                   updateOrderStatus(
                                     order,
@@ -2639,7 +2815,7 @@ export function AdminPortal({
                                     'Order confirmed by Bailen Food Hub kitchen'
                                   )
                                 }
-                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D] disabled:opacity-50"
+                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 Confirm Order
                               </button>
@@ -2648,7 +2824,8 @@ export function AdminPortal({
                             {order.status === 'confirmed' && (
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={isBusy || isPreLaunchMode}
+                                title={isPreLaunchMode ? 'Disabled during Pre-Launch Mode' : undefined}
                                 onClick={() =>
                                   updateOrderStatus(
                                     order,
@@ -2656,7 +2833,7 @@ export function AdminPortal({
                                     'Kitchen started preparing your food'
                                   )
                                 }
-                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#141416] text-white text-xs font-bold hover:bg-zinc-800 disabled:opacity-50"
+                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#141416] text-white text-xs font-bold hover:bg-zinc-800 disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 Start Preparing Food
                               </button>
@@ -2665,7 +2842,8 @@ export function AdminPortal({
                             {order.status === 'preparing' && (
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={isBusy || isPreLaunchMode}
+                                title={isPreLaunchMode ? 'Disabled during Pre-Launch Mode' : undefined}
                                 onClick={() =>
                                   updateOrderStatus(
                                     order,
@@ -2673,7 +2851,7 @@ export function AdminPortal({
                                     'Order is packed hot and ready for delivery pickup'
                                   )
                                 }
-                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#141416] text-white text-xs font-bold hover:bg-zinc-800 disabled:opacity-50"
+                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#141416] text-white text-xs font-bold hover:bg-zinc-800 disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 Mark as Ready for Delivery
                               </button>
@@ -2683,7 +2861,8 @@ export function AdminPortal({
                               order.status === 'rider_assigned') && (
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={isBusy || isPreLaunchMode}
+                                title={isPreLaunchMode ? 'Disabled during Pre-Launch Mode' : undefined}
                                 onClick={() =>
                                   updateOrderStatus(
                                     order,
@@ -2691,7 +2870,7 @@ export function AdminPortal({
                                     'Order dispatched — Out for Delivery'
                                   )
                                 }
-                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D] disabled:opacity-50"
+                                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 Mark Out for Delivery
                               </button>
@@ -2702,7 +2881,8 @@ export function AdminPortal({
                               order.status === 'out_for_delivery') && (
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={isBusy || isPreLaunchMode}
+                                title={isPreLaunchMode ? 'Disabled during Pre-Launch Mode' : undefined}
                                 onClick={() =>
                                   updateOrderStatus(
                                     order,
@@ -2710,7 +2890,7 @@ export function AdminPortal({
                                     'Order marked as delivered by Bailen Food Hub admin'
                                   )
                                 }
-                                className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 disabled:opacity-50 flex items-center gap-1.5"
+                                className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5"
                               >
                                 <Check className="w-3.5 h-3.5" />
                                 <span>Mark as Delivered</span>
@@ -2724,7 +2904,7 @@ export function AdminPortal({
                                 <div className="flex flex-wrap items-center gap-2">
                                   <select
                                     aria-label="Assign delivery rider"
-                                    disabled={isBusy || activeRiders.length === 0}
+                                    disabled={isBusy || isPreLaunchMode || activeRiders.length === 0}
                                     value={order.assignedRiderId || order.riderId || ''}
                                     onChange={(e) => {
                                       if (e.target.value) {
@@ -2782,9 +2962,10 @@ export function AdminPortal({
                               order.paymentStatus === 'pending_collection' && (
                                 <button
                                   type="button"
-                                  disabled={isBusy}
+                                  disabled={isBusy || isPreLaunchMode}
+                                  title={isPreLaunchMode ? 'Disabled during Pre-Launch Mode' : undefined}
                                   onClick={() => adminMarkCodCollected(order)}
-                                  className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 disabled:opacity-50 flex items-center gap-1.5"
+                                  className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold hover:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5"
                                 >
                                   <Banknote className="w-4 h-4" />
                                   <span>Verify COD Collected</span>
@@ -2827,12 +3008,13 @@ export function AdminPortal({
                             {order.status !== 'delivered' && order.status !== 'cancelled' && (
                               <button
                                 type="button"
-                                disabled={isBusy}
+                                disabled={isBusy || isPreLaunchMode}
+                                title={isPreLaunchMode ? 'Disabled during Pre-Launch Mode' : undefined}
                                 onClick={() => {
                                   setCancelTarget(order);
                                   setCancelReason('');
                                 }}
-                                className="min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-600 hover:text-[#991B1B] hover:border-red-200"
+                                className="min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-600 hover:text-[#991B1B] hover:border-red-200 disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 Cancel Order
                               </button>
@@ -4621,8 +4803,8 @@ cd android && ./gradlew assembleDebug`}
               </button>
               <button
                 type="submit"
-                disabled={busyId === cancelTarget.id}
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D]"
+                disabled={busyId === cancelTarget.id || isPreLaunchMode}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] text-white text-xs font-bold hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Confirm Cancellation
               </button>
@@ -4646,6 +4828,110 @@ cd android && ./gradlew assembleDebug`}
           />
         );
       })()}
+
+      {/* Platform Launch Mode Switch Confirmation Modal */}
+      {pendingLaunchMode && (
+        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-2xl border border-zinc-200 p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                    pendingLaunchMode === 'official_launch'
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border border-amber-200'
+                  }`}
+                >
+                  {pendingLaunchMode === 'official_launch' ? (
+                    <Rocket className="w-5 h-5" />
+                  ) : (
+                    <CalendarClock className="w-5 h-5" />
+                  )}
+                </div>
+                <div>
+                  <h2 className="font-display text-lg font-bold text-zinc-900">
+                    {pendingLaunchMode === 'official_launch'
+                      ? 'Activate Official Launch Mode?'
+                      : 'Switch Back to Pre-Launch Mode?'}
+                  </h2>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Real-time update across Customer, Seller, Rider, and Admin portals
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={updatingLaunchMode}
+                onClick={() => setPendingLaunchMode(null)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-zinc-50 border border-zinc-200 p-3.5 space-y-2 text-xs text-zinc-700">
+              {pendingLaunchMode === 'official_launch' ? (
+                <>
+                  <p className="font-semibold text-zinc-900">
+                    Switching to Official Launch Mode immediately enables:
+                  </p>
+                  <ul className="list-disc pl-4 space-y-1">
+                    <li>Customer add-to-cart, checkout, and real COD ordering</li>
+                    <li>Seller order acceptance, preparation, and fulfillment</li>
+                    <li>Rider order pickups, delivery steps, and COD collections</li>
+                    <li>Payments, cash-ins, withdrawals, and commission ledger credits</li>
+                  </ul>
+                </>
+              ) : (
+                <>
+                  <p className="font-semibold text-zinc-900">
+                    Switching to Pre-Launch Mode safely pauses transactions:
+                  </p>
+                  <ul className="list-disc pl-4 space-y-1">
+                    <li>Customers can still browse stores &amp; menus with the January 2027 announcement</li>
+                    <li>Store &amp; rider registrations, approvals, and menu setup remain open</li>
+                    <li>Ordering, deliveries, payments, cash-ins, and withdrawals are blocked</li>
+                  </ul>
+                </>
+              )}
+              <p className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1.5 pt-1 border-t border-zinc-200">
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  All existing users, stores, menus, orders, wallets, and history remain preserved.
+                </span>
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={updatingLaunchMode}
+                onClick={() => setPendingLaunchMode(null)}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={updatingLaunchMode || launchMode === pendingLaunchMode}
+                onClick={() => void handleConfirmSwitchLaunchMode()}
+                className={`min-h-[42px] px-4 py-2 rounded-xl text-xs font-bold text-white flex items-center gap-1.5 disabled:opacity-60 ${
+                  pendingLaunchMode === 'official_launch'
+                    ? 'bg-emerald-700 hover:bg-emerald-800'
+                    : 'bg-amber-600 hover:bg-amber-700'
+                }`}
+              >
+                {updatingLaunchMode && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {pendingLaunchMode === 'official_launch'
+                    ? 'Confirm Official Launch'
+                    : 'Confirm Pre-Launch Mode'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

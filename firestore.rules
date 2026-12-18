@@ -64,6 +64,13 @@ service cloud.firestore {
       );
     }
 
+    // Fail-closed launch mode gate: defaults to pre_launch unless /platformSettings/launch
+    // explicitly specifies mode == 'official_launch'.
+    function isOfficialLaunchMode() {
+      return exists(/databases/$(database)/documents/platformSettings/launch) &&
+        get(/databases/$(database)/documents/platformSettings/launch).data.mode == 'official_launch';
+    }
+
     function isOwner(userId) {
       return isVerifiedSignedIn() && request.auth.uid == userId;
     }
@@ -81,19 +88,12 @@ service cloud.firestore {
     }
 
     function isApprovedActiveStoreData(storeData) {
-      return 'ownerUid' in storeData &&
-        storeData.ownerUid == request.auth.uid &&
-        'approvalStatus' in storeData &&
-        storeData.approvalStatus == 'APPROVED' &&
-        'isActive' in storeData &&
-        storeData.isActive == true;
+      return isApprovedActiveStoreForOwnerData(storeData, request.auth.uid);
     }
 
     function isApprovedActiveStoreOwner(storeId) {
       return isVerifiedSignedIn() &&
-        isValidId(storeId) &&
-        exists(/databases/$(database)/documents/stores/$(storeId)) &&
-        isApprovedActiveStoreData(get(/databases/$(database)/documents/stores/$(storeId)).data);
+        isApprovedActiveStoreForOwner(storeId, request.auth.uid);
     }
 
     function isOrderOwnedBySellerForCustomer(orderData, customerId) {
@@ -330,7 +330,7 @@ service cloud.firestore {
     }
 
     function isAtomicSellerFeaturedFeeDebit(walletData, prevData, sellerUid) {
-      return isOwner(sellerUid) &&
+      return request.auth.uid == sellerUid &&
         prevData.walletStatus == 'active' &&
         walletData.lastTransactionId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
         !exists(/databases/$(database)/documents/featuredMenuPayments/$(walletData.lastTransactionId)) &&
@@ -351,7 +351,7 @@ service cloud.firestore {
     }
 
     function isAtomicSellerEarningToTopUpTransfer(walletData, prevData, sellerUid) {
-      return isOwner(sellerUid) &&
+      return request.auth.uid == sellerUid &&
         (!('walletStatus' in prevData) || prevData.walletStatus == 'active') &&
         isApprovedActiveStoreOwner(prevData.storeId) &&
         walletData.lastTransactionId.matches('^xin_[a-zA-Z0-9_-]+$') &&
@@ -366,8 +366,7 @@ service cloud.firestore {
     }
 
     function isValidSellerTransferTxCreate(txData, txId) {
-      return isVerifiedSignedIn() &&
-        txData.sellerUid == request.auth.uid &&
+      return txData.sellerUid == request.auth.uid &&
         txData.status == 'completed' &&
         txData.authorizedSource == 'seller_earning_transfer' &&
         txData.authorizedByUid == request.auth.uid &&
@@ -407,8 +406,7 @@ service cloud.firestore {
     }
 
     function isValidSellerFeaturedWalletTxCreate(txData, txId) {
-      return isVerifiedSignedIn() &&
-        txId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
+      return txId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
         txData.sellerUid == request.auth.uid &&
         txData.type == 'featured_menu_fee' &&
         txData.status == 'completed' &&
@@ -423,8 +421,7 @@ service cloud.firestore {
     }
 
     function isValidSellerFeaturedPaymentCreate(payData, paymentId) {
-      return isVerifiedSignedIn() &&
-        paymentId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
+      return paymentId.matches('^fmpay_[a-zA-Z0-9_-]+$') &&
         payData.sellerUid == request.auth.uid &&
         payData.walletTransactionId == paymentId &&
         payData.authorizedSource == 'featured_menu_payment' &&
@@ -487,8 +484,7 @@ service cloud.firestore {
     }
 
     function isValidSellerFeaturedSubscriptionCreate(data, subId) {
-      return isVerifiedSignedIn() &&
-        subId.matches('^fmsub_[a-zA-Z0-9_-]+$') &&
+      return subId.matches('^fmsub_[a-zA-Z0-9_-]+$') &&
         data.sellerUid == request.auth.uid &&
         data.featuredId == 'paid_' + request.auth.uid + '_' + data.productId &&
         isValidFeaturedPlanKey(data.planKey) &&
@@ -530,8 +526,7 @@ service cloud.firestore {
     }
 
     function isValidSellerFreeFeaturedDishWrite(data, featuredId) {
-      return isVerifiedSignedIn() &&
-        featuredId == 'free_' + request.auth.uid &&
+      return featuredId == 'free_' + request.auth.uid &&
         data.sellerUid == request.auth.uid &&
         data.slotType == 'free' &&
         data.status == 'approved' &&
@@ -558,8 +553,7 @@ service cloud.firestore {
     }
 
     function isValidSellerPaidFeaturedDishAtomicWrite(data, featuredId) {
-      return isVerifiedSignedIn() &&
-        featuredId == 'paid_' + request.auth.uid + '_' + data.productId &&
+      return featuredId == 'paid_' + request.auth.uid + '_' + data.productId &&
         data.sellerUid == request.auth.uid &&
         data.slotType == 'paid' &&
         data.status == 'approved' &&
@@ -581,6 +575,10 @@ service cloud.firestore {
           featuredId,
           getAfter(/databases/$(database)/documents/featuredDishSubscriptions/$(data.activeSubscriptionId)).data
         );
+    }
+
+    function isStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
     }
 
     function isStringBetween(val, minLen, maxLen) {
@@ -644,14 +642,14 @@ service cloud.firestore {
         ]) &&
         data.uid == userId &&
         isStringBetween(data.displayName, 1, 100) &&
-        isStringBetween(data.email, 0, 160) &&
-        isStringBetween(data.mobileNumber, 0, 20) &&
+        isStr(data.email, 160) &&
+        isStr(data.mobileNumber, 20) &&
         (!('role' in data) || data.role in ['customer', 'admin', 'rider', 'seller']) &&
         (!('accountStatus' in data) || data.accountStatus in ['active', 'suspended']) &&
-        (!('storeId' in data) || isStringBetween(data.storeId, 0, 128)) &&
+        (!('storeId' in data) || isStr(data.storeId, 128)) &&
         (!('sellerStatus' in data) || data.sellerStatus in ['', 'PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED', 'INACTIVE']) &&
-        (!('photoURL' in data) || isStringBetween(data.photoURL, 0, 500)) &&
-        (!('defaultAddressId' in data) || isStringBetween(data.defaultAddressId, 0, 128)) &&
+        (!('photoURL' in data) || isStr(data.photoURL, 500)) &&
+        (!('defaultAddressId' in data) || isStr(data.defaultAddressId, 128)) &&
         (!('welcome_message_shown' in data) || data.welcome_message_shown is bool) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -671,14 +669,14 @@ service cloud.firestore {
         isStringBetween(data.mobileNumber, 7, 20) &&
         isApprovedBailenLocation(data.province, data.city, data.barangay) &&
         isStringBetween(data.streetAddress, 2, 160) &&
-        (!('houseNumber' in data) || isStringBetween(data.houseNumber, 0, 60)) &&
+        (!('houseNumber' in data) || isStr(data.houseNumber, 60)) &&
         isStringBetween(data.landmark, 2, 140) &&
-        isStringBetween(data.instructions, 0, 240) &&
+        isStr(data.instructions, 240) &&
         (!('latitude' in data) || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
         (!('longitude' in data) || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
-        (!('mapAddress' in data) || isStringBetween(data.mapAddress, 0, 240)) &&
+        (!('mapAddress' in data) || isStr(data.mapAddress, 240)) &&
         (!('locationConfirmed' in data) || data.locationConfirmed is bool) &&
-        (!('locationUpdatedAt' in data) || data.locationUpdatedAt is timestamp || isStringBetween(data.locationUpdatedAt, 0, 64)) &&
+        (!('locationUpdatedAt' in data) || data.locationUpdatedAt is timestamp || isStr(data.locationUpdatedAt, 64)) &&
         data.isDefault is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -702,7 +700,7 @@ service cloud.firestore {
         isStringBetween(data.description, 4, 300) &&
         isPosNumber(data.price, 100000) &&
         isStringBetween(data.servingSize, 1, 60) &&
-        isStringBetween(data.imageUrl, 0, 500) &&
+        isStr(data.imageUrl, 500) &&
         data.isAvailable is bool &&
         (!('isPublished' in data) || data.isPublished is bool) &&
         data.isFeatured is bool &&
@@ -728,28 +726,24 @@ service cloud.firestore {
     }
 
     function isValidAdSlide(data, slideId) {
-      return data.keys().hasAll([
-          'id', 'title', 'subtitle', 'mediaType', 'mediaUrl', 'ctaLabel',
-          'ctaTarget', 'durationSeconds', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
+      return data.keys().hasOnly([
           'id', 'title', 'subtitle', 'mediaType', 'mediaUrl', 'originalMediaUrl',
           'imageFitMode', 'focalPointX', 'focalPointY', 'mediaWidth', 'mediaHeight',
           'ctaLabel', 'ctaTarget', 'durationSeconds', 'sortOrder', 'isActive',
           'createdAt', 'updatedAt'
         ]) &&
         data.id == slideId &&
-        isStringBetween(data.title, 0, 120) &&
-        isStringBetween(data.subtitle, 0, 240) &&
+        isStr(data.title, 120) &&
+        isStr(data.subtitle, 240) &&
         data.mediaType in ['image', 'video'] &&
         isStringBetween(data.mediaUrl, 1, 1000) &&
-        (!('originalMediaUrl' in data) || isStringBetween(data.originalMediaUrl, 0, 1000)) &&
+        (!('originalMediaUrl' in data) || isStr(data.originalMediaUrl, 1000)) &&
         (!('imageFitMode' in data) || data.imageFitMode in ['auto', 'cover', 'contain']) &&
         (!('focalPointX' in data) || isNonNegNumber(data.focalPointX, 100)) &&
         (!('focalPointY' in data) || isNonNegNumber(data.focalPointY, 100)) &&
         (!('mediaWidth' in data) || isNonNegNumber(data.mediaWidth, 10000)) &&
         (!('mediaHeight' in data) || isNonNegNumber(data.mediaHeight, 10000)) &&
-        isStringBetween(data.ctaLabel, 0, 40) &&
+        isStr(data.ctaLabel, 40) &&
         data.ctaTarget in ['menu', 'messages', 'orders', 'none'] &&
         isPosNumber(data.durationSeconds, 20) &&
         isNonNegNumber(data.sortOrder, 999) &&
@@ -803,7 +797,7 @@ service cloud.firestore {
         isStringBetween(data.email, 5, 160) &&
         isStringBetween(data.phone, 7, 20) &&
         (!('mobileNumber' in data) || isStringBetween(data.mobileNumber, 7, 20)) &&
-        (!('profileImage' in data) || isStringBetween(data.profileImage, 0, 500)) &&
+        (!('profileImage' in data) || isStr(data.profileImage, 500)) &&
         isStringBetween(data.vehicleType, 2, 40) &&
         isStringBetween(data.plateNumber, 2, 30) &&
         (!('role' in data) || data.role == 'rider') &&
@@ -811,8 +805,8 @@ service cloud.firestore {
         (!('accountStatus' in data) || data.accountStatus in ['active', 'inactive']) &&
         data.isAvailable is bool &&
         (!('availability' in data) || data.availability in ['online', 'offline']) &&
-        isStringBetween(data.uid, 0, 128) &&
-        (!('authUid' in data) || isStringBetween(data.authUid, 0, 128)) &&
+        isStr(data.uid, 128) &&
+        (!('authUid' in data) || isStr(data.authUid, 128)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -825,13 +819,13 @@ service cloud.firestore {
         ]) &&
         data.notificationId == notificationId &&
         isValidId(data.riderDocId) &&
-        isStringBetween(data.riderId, 0, 40) &&
-        isStringBetween(data.riderAuthUid, 0, 128) &&
+        isStr(data.riderId, 40) &&
+        isStr(data.riderAuthUid, 128) &&
         data.type in ['assignment', 'reassignment', 'cancellation', 'announcement', 'cod'] &&
         isStringBetween(data.title, 1, 140) &&
         isStringBetween(data.message, 1, 600) &&
-        isStringBetween(data.relatedOrderId, 0, 128) &&
-        isStringBetween(data.orderNumber, 0, 40) &&
+        isStr(data.relatedOrderId, 128) &&
+        isStr(data.orderNumber, 40) &&
         data.isRead is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -853,26 +847,26 @@ service cloud.firestore {
         data.orderId == collectionId &&
         isStringBetween(data.orderNumber, 1, 40) &&
         isValidId(data.riderDocId) &&
-        isStringBetween(data.riderId, 0, 40) &&
-        isStringBetween(data.riderAuthUid, 0, 128) &&
+        isStr(data.riderId, 40) &&
+        isStr(data.riderAuthUid, 128) &&
         isStringBetween(data.riderName, 1, 100) &&
-        isStringBetween(data.customerName, 0, 100) &&
-        isStringBetween(data.barangay, 0, 80) &&
-        (!('storeId' in data) || isStringBetween(data.storeId, 0, 128)) &&
-        (!('storeName' in data) || isStringBetween(data.storeName, 0, 100)) &&
-        (!('sellerUid' in data) || isStringBetween(data.sellerUid, 0, 128)) &&
-        (!('paymentMethod' in data) || isStringBetween(data.paymentMethod, 0, 30)) &&
+        isStr(data.customerName, 100) &&
+        isStr(data.barangay, 80) &&
+        (!('storeId' in data) || isStr(data.storeId, 128)) &&
+        (!('storeName' in data) || isStr(data.storeName, 100)) &&
+        (!('sellerUid' in data) || isStr(data.sellerUid, 128)) &&
+        (!('paymentMethod' in data) || isStr(data.paymentMethod, 30)) &&
         (!('foodSubtotal' in data) || isNonNegNumber(data.foodSubtotal, 500000)) &&
         isNonNegNumber(data.expectedAmount, 500000) &&
         isNonNegNumber(data.collectedAmount, 500000) &&
         isNonNegNumber(data.deliveryFee, 10000) &&
         data.collectionStatus in ['pending', 'collected'] &&
         data.reconciliationStatus in ['pending_verification', 'verified', 'discrepancy'] &&
-        isStringBetween(data.reconciliationNote, 0, 240) &&
+        isStr(data.reconciliationNote, 240) &&
         data.collectedAt is timestamp &&
         isNonNegNumber(data.collectedAtMs, 9999999999999) &&
         (!('verifiedAt' in data) || data.verifiedAt is timestamp) &&
-        (!('verifiedByAdminUid' in data) || isStringBetween(data.verifiedByAdminUid, 0, 128)) &&
+        (!('verifiedByAdminUid' in data) || isStr(data.verifiedByAdminUid, 128)) &&
         (!('walletSettled' in data) || data.walletSettled is bool) &&
         (!('walletSettledAtMs' in data) || isNonNegNumber(data.walletSettledAtMs, 9999999999999)) &&
         (!('commissionRatePercent' in data) || isNonNegNumber(data.commissionRatePercent, 100)) &&
@@ -1048,30 +1042,30 @@ service cloud.firestore {
         isSafeOrderItem(data.items[0], sid);
     }
 
-    function isImmutableOrderPreserved() {
-      return incoming().id == existing().id &&
-        incoming().orderNumber == existing().orderNumber &&
-        incoming().idempotencyKey == existing().idempotencyKey &&
-        (!('storeId' in existing()) || incoming().storeId == existing().storeId) &&
-        (!('storeName' in existing()) || incoming().storeName == existing().storeName) &&
-        (!('storeOwnerUid' in existing()) || incoming().storeOwnerUid == existing().storeOwnerUid) &&
-        incoming().customerId == existing().customerId &&
-        incoming().customerEmail == existing().customerEmail &&
-        incoming().deliveryAddress == existing().deliveryAddress &&
-        (!('latitude' in existing()) || incoming().latitude == existing().latitude) &&
-        (!('longitude' in existing()) || incoming().longitude == existing().longitude) &&
-        (!('mapAddress' in existing()) || incoming().mapAddress == existing().mapAddress) &&
-        (!('locationConfirmed' in existing()) || incoming().locationConfirmed == existing().locationConfirmed) &&
-        (!('locationUpdatedAt' in existing()) || incoming().locationUpdatedAt == existing().locationUpdatedAt) &&
-        incoming().deliveryAreaId == existing().deliveryAreaId &&
-        incoming().estimatedDeliveryTime == existing().estimatedDeliveryTime &&
-        incoming().items == existing().items &&
-        incoming().subtotal == existing().subtotal &&
-        incoming().deliveryFee == existing().deliveryFee &&
-        incoming().totalAmount == existing().totalAmount &&
-        incoming().fulfillmentType == existing().fulfillmentType &&
-        incoming().paymentMethod == existing().paymentMethod &&
-        incoming().createdAt == existing().createdAt;
+    function isImmutableOrderPreserved(d, prev) {
+      return d.id == prev.id &&
+        d.orderNumber == prev.orderNumber &&
+        d.idempotencyKey == prev.idempotencyKey &&
+        (!('storeId' in prev) || d.storeId == prev.storeId) &&
+        (!('storeName' in prev) || d.storeName == prev.storeName) &&
+        (!('storeOwnerUid' in prev) || d.storeOwnerUid == prev.storeOwnerUid) &&
+        d.customerId == prev.customerId &&
+        d.customerEmail == prev.customerEmail &&
+        d.deliveryAddress == prev.deliveryAddress &&
+        (!('latitude' in prev) || d.latitude == prev.latitude) &&
+        (!('longitude' in prev) || d.longitude == prev.longitude) &&
+        (!('mapAddress' in prev) || d.mapAddress == prev.mapAddress) &&
+        (!('locationConfirmed' in prev) || d.locationConfirmed == prev.locationConfirmed) &&
+        (!('locationUpdatedAt' in prev) || d.locationUpdatedAt == prev.locationUpdatedAt) &&
+        d.deliveryAreaId == prev.deliveryAreaId &&
+        d.estimatedDeliveryTime == prev.estimatedDeliveryTime &&
+        d.items == prev.items &&
+        d.subtotal == prev.subtotal &&
+        d.deliveryFee == prev.deliveryFee &&
+        d.totalAmount == prev.totalAmount &&
+        d.fulfillmentType == prev.fulfillmentType &&
+        d.paymentMethod == prev.paymentMethod &&
+        d.createdAt == prev.createdAt;
     }
 
     // === Validation Blueprints (Messaging, Notifications, Promotions, Settings) ===
@@ -1086,9 +1080,9 @@ service cloud.firestore {
         data.conversationId == convId &&
         data.customerId == convId &&
         isStringBetween(data.customerName, 1, 100) &&
-        isStringBetween(data.customerMobile, 0, 20) &&
-        isStringBetween(data.customerEmail, 0, 160) &&
-        isStringBetween(data.lastMessage, 0, 500) &&
+        isStr(data.customerMobile, 20) &&
+        isStr(data.customerEmail, 160) &&
+        isStr(data.lastMessage, 500) &&
         data.lastMessageTimestamp is timestamp &&
         data.lastSenderRole in ['customer', 'admin'] &&
         isNonNegInt(data.unreadCustomerCount, 9999) &&
@@ -1106,13 +1100,12 @@ service cloud.firestore {
         ]) &&
         data.messageId == msgId &&
         data.conversationId == data.customerId &&
-        isValidId(data.conversationId) &&
         isValidId(data.customerId) &&
-        isStringBetween(data.adminId, 0, 128) &&
+        isStr(data.adminId, 128) &&
         data.senderRole in ['customer', 'admin'] &&
         isStringBetween(data.messageText, 1, 1000) &&
         data.messageCategory in ['general', 'product', 'order', 'promotion', 'announcement'] &&
-        isStringBetween(data.relatedOrderId, 0, 128) &&
+        isStr(data.relatedOrderId, 128) &&
         data.timestamp is timestamp &&
         data.readStatus in ['unread', 'read'];
     }
@@ -1126,7 +1119,7 @@ service cloud.firestore {
         ]) &&
         data.notificationId == notifId &&
         isValidId(data.customerId) &&
-        (!('orderId' in data) || isStringBetween(data.orderId, 0, 128)) &&
+        (!('orderId' in data) || isStr(data.orderId, 128)) &&
         isStringBetween(data.title, 1, 140) &&
         isStringBetween(data.message, 1, 600) &&
         data.notificationType in ['order', 'message', 'promotion', 'account'] &&
@@ -1135,8 +1128,8 @@ service cloud.firestore {
           '', 'placed', 'confirmed', 'preparing', 'ready_for_delivery',
           'rider_assigned', 'out_for_delivery', 'delivered', 'cancelled'
         ]) &&
-        isStringBetween(data.relatedOrderId, 0, 128) &&
-        isStringBetween(data.relatedPromotionId, 0, 128) &&
+        isStr(data.relatedOrderId, 128) &&
+        isStr(data.relatedPromotionId, 128) &&
         data.actionTarget in ['orders', 'messages', 'promotions', 'account', 'menu'] &&
         data.isRead is bool &&
         data.createdAt is timestamp &&
@@ -1151,13 +1144,12 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         data.promotionId == promoId &&
-        isValidId(data.promotionId) &&
         isStringBetween(data.title, 2, 140) &&
         isStringBetween(data.description, 4, 800) &&
-        isStringBetween(data.imageUrl, 0, 500) &&
+        isStr(data.imageUrl, 500) &&
         isStringBetween(data.startDate, 10, 40) &&
         isStringBetween(data.expirationDate, 10, 40) &&
-        isStringBetween(data.scheduledAt, 0, 40) &&
+        isStr(data.scheduledAt, 40) &&
         data.targetAudience in ['all', 'selected'] &&
         data.targetCustomerIds is list &&
         data.targetCustomerIds.size() <= 100 &&
@@ -1175,7 +1167,6 @@ service cloud.firestore {
           'targetCustomerIds', 'isActive', 'sentCount', 'createdAt', 'updatedAt'
         ]) &&
         data.announcementId == announcementId &&
-        isValidId(data.announcementId) &&
         isStringBetween(data.title, 2, 140) &&
         isStringBetween(data.message, 4, 600) &&
         data.targetAudience in ['all', 'selected'] &&
@@ -1195,14 +1186,13 @@ service cloud.firestore {
           'pushEnabled', 'pushPlatform', 'fcmToken', 'updatedAt'
         ]) &&
         data.customerId == custId &&
-        isValidId(data.customerId) &&
         data.orderNotifications is bool &&
         data.messageNotifications is bool &&
         data.promotionalNotifications is bool &&
         data.generalAnnouncements is bool &&
         (!('pushEnabled' in data) || data.pushEnabled is bool) &&
         (!('pushPlatform' in data) || data.pushPlatform in ['android', 'web']) &&
-        (!('fcmToken' in data) || isStringBetween(data.fcmToken, 0, 512)) &&
+        (!('fcmToken' in data) || isStr(data.fcmToken, 512)) &&
         data.updatedAt is timestamp;
     }
 
@@ -1212,13 +1202,12 @@ service cloud.firestore {
           'deviceLabel', 'appPackage', 'isActive', 'createdAt', 'updatedAt'
         ]) &&
         data.tokenId == tokenId &&
-        isValidId(data.tokenId) &&
         isValidId(data.adminUid) &&
         isStringBetween(data.adminEmail, 3, 160) &&
         isStringBetween(data.token, 20, 512) &&
         data.platform in ['android', 'web'] &&
-        isStringBetween(data.deviceLabel, 0, 120) &&
-        isStringBetween(data.appPackage, 0, 120) &&
+        isStr(data.deviceLabel, 120) &&
+        isStr(data.appPackage, 120) &&
         data.isActive is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -1230,12 +1219,11 @@ service cloud.firestore {
           'deviceLabel', 'appPackage', 'isActive', 'createdAt', 'updatedAt'
         ]) &&
         data.tokenId == tokenId &&
-        isValidId(data.tokenId) &&
         isValidId(data.customerId) &&
         isStringBetween(data.token, 20, 512) &&
         data.platform in ['android', 'web'] &&
-        isStringBetween(data.deviceLabel, 0, 120) &&
-        isStringBetween(data.appPackage, 0, 120) &&
+        isStr(data.deviceLabel, 120) &&
+        isStr(data.appPackage, 120) &&
         data.isActive is bool &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -1249,18 +1237,17 @@ service cloud.firestore {
           'isRead', 'source', 'createdAt', 'updatedAt'
         ]) &&
         data.notificationId == notificationId &&
-        isValidId(data.notificationId) &&
         isStringBetween(data.dedupeKey, 3, 160) &&
         data.category in ['new_order', 'order_status', 'rider_update', 'customer_message'] &&
         isStringBetween(data.title, 1, 140) &&
         isStringBetween(data.message, 1, 600) &&
-        isStringBetween(data.customerName, 0, 100) &&
-        isStringBetween(data.customerId, 0, 128) &&
-        isStringBetween(data.orderId, 0, 128) &&
-        isStringBetween(data.orderNumber, 0, 40) &&
-        isStringBetween(data.riderName, 0, 100) &&
-        isStringBetween(data.previousStatus, 0, 60) &&
-        isStringBetween(data.newStatus, 0, 60) &&
+        isStr(data.customerName, 100) &&
+        isStr(data.customerId, 128) &&
+        isStr(data.orderId, 128) &&
+        isStr(data.orderNumber, 40) &&
+        isStr(data.riderName, 100) &&
+        isStr(data.previousStatus, 60) &&
+        isStr(data.newStatus, 60) &&
         isNonNegNumber(data.totalAmount, 500000) &&
         data.actionTarget in ['order', 'conversation'] &&
         data.isRead is bool &&
@@ -1291,19 +1278,18 @@ service cloud.firestore {
         ]) &&
         data.receiptId == receiptId &&
         data.orderId == receiptId &&
-        isValidId(data.receiptId) &&
         isStringBetween(data.receiptNumber, 13, 24) &&
         data.receiptNumber.matches('^BH-RCP-[0-9]{6,}$') &&
         data.sequenceNumber is int &&
         data.sequenceNumber >= 1 &&
         data.sequenceNumber <= 999999999 &&
         isStringBetween(data.orderNumber, 1, 40) &&
-        isStringBetween(data.customerId, 0, 128) &&
+        isStr(data.customerId, 128) &&
         isStringBetween(data.customerName, 1, 100) &&
-        isStringBetween(data.customerPhone, 0, 30) &&
-        isStringBetween(data.customerEmail, 0, 160) &&
-        isStringBetween(data.deliveryAddressSummary, 0, 320) &&
-        isStringBetween(data.deliveryLocationText, 0, 320) &&
+        isStr(data.customerPhone, 30) &&
+        isStr(data.customerEmail, 160) &&
+        isStr(data.deliveryAddressSummary, 320) &&
+        isStr(data.deliveryLocationText, 320) &&
         data.paymentMethod in ['COD'] &&
         data.paymentStatus in ['pending_collection', 'collected'] &&
         data.orderStatus in [
@@ -1319,7 +1305,7 @@ service cloud.firestore {
         isNonNegNumber(data.orderCreatedAtMs, 9999999999999) &&
         isNonNegInt(data.printCount, 100000) &&
         isNonNegNumber(data.lastPrintedAtMs, 9999999999999) &&
-        isStringBetween(data.issuedByAdminUid, 0, 128) &&
+        isStr(data.issuedByAdminUid, 128) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1341,36 +1327,36 @@ service cloud.firestore {
         isValidId(data.ownerUid) &&
         isStringBetween(data.ownerName, 2, 100) &&
         isStringBetween(data.ownerEmail, 5, 160) &&
-        isStringBetween(data.ownerPhone, 0, 24) &&
+        isStr(data.ownerPhone, 24) &&
         isStringBetween(data.name, 2, 100) &&
         isStringBetween(data.description, 4, 400) &&
         isStringBetween(data.category, 2, 60) &&
-        isStringBetween(data.specialties, 0, 240) &&
+        isStr(data.specialties, 240) &&
         isApprovedBailenLocation(data.province, data.city, data.barangay) &&
         isStringBetween(data.streetAddress, 2, 160) &&
         isStringBetween(data.completeAddress, 4, 260) &&
         (!('latitude' in data) || data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
         (!('longitude' in data) || data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
-        (!('mapAddress' in data) || isStringBetween(data.mapAddress, 0, 240)) &&
-        (!('pickupInstructions' in data) || isStringBetween(data.pickupInstructions, 0, 240)) &&
-        isStringBetween(data.logoUrl, 0, 500) &&
-        isStringBetween(data.coverPhotoUrl, 0, 500) &&
-        isStringBetween(data.businessPermitUrl, 0, 500) &&
+        (!('mapAddress' in data) || isStr(data.mapAddress, 240)) &&
+        (!('pickupInstructions' in data) || isStr(data.pickupInstructions, 240)) &&
+        isStr(data.logoUrl, 500) &&
+        isStr(data.coverPhotoUrl, 500) &&
+        isStr(data.businessPermitUrl, 500) &&
         isStringBetween(data.operatingHours, 2, 120) &&
         data.approvalStatus in ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED', 'INACTIVE'] &&
         data.isActive is bool &&
         data.isOpen is bool &&
         data.temporaryClosure is bool &&
-        isStringBetween(data.temporaryClosureReason, 0, 200) &&
+        isStr(data.temporaryClosureReason, 200) &&
         data.isFeatured is bool &&
         data.featuredActive is bool &&
         isNonNegNumber(data.featuredPriority, 999) &&
         isNonNegNumber(data.ratingAverage, 5) &&
         isNonNegNumber(data.ratingCount, 1000000) &&
-        isStringBetween(data.rejectionReason, 0, 300) &&
-        isStringBetween(data.additionalDocsNote, 0, 300) &&
+        isStr(data.rejectionReason, 300) &&
+        isStr(data.additionalDocsNote, 300) &&
         (!('approvedAt' in data) || data.approvedAt == null || data.approvedAt is timestamp) &&
-        (!('approvedByAdminUid' in data) || isStringBetween(data.approvedByAdminUid, 0, 128)) &&
+        (!('approvedByAdminUid' in data) || isStr(data.approvedByAdminUid, 128)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1386,7 +1372,6 @@ service cloud.firestore {
           'reviewedAt', 'createdAt', 'updatedAt'
         ]) &&
         data.applicationId == applicationId &&
-        isValidId(data.applicationId) &&
         isValidId(data.storeId) &&
         isValidId(data.ownerUid) &&
         isStringBetween(data.ownerName, 2, 100) &&
@@ -1400,18 +1385,18 @@ service cloud.firestore {
         isStringBetween(data.completeAddress, 4, 260) &&
         (!('latitude' in data) || data.latitude == null || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90)) &&
         (!('longitude' in data) || data.longitude == null || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180)) &&
-        (!('mapAddress' in data) || isStringBetween(data.mapAddress, 0, 240)) &&
-        isStringBetween(data.logoUrl, 0, 500) &&
-        isStringBetween(data.coverPhotoUrl, 0, 500) &&
-        isStringBetween(data.businessPermitUrl, 0, 500) &&
+        (!('mapAddress' in data) || isStr(data.mapAddress, 240)) &&
+        isStr(data.logoUrl, 500) &&
+        isStr(data.coverPhotoUrl, 500) &&
+        isStr(data.businessPermitUrl, 500) &&
         isStringBetween(data.operatingHours, 2, 120) &&
-        isStringBetween(data.specialties, 0, 240) &&
+        isStr(data.specialties, 240) &&
         data.status in ['PENDING', 'APPROVED', 'REJECTED', 'DOCS_REQUESTED'] &&
-        isStringBetween(data.rejectionReason, 0, 300) &&
-        isStringBetween(data.adminNotes, 0, 300) &&
-        isStringBetween(data.additionalDocsRequest, 0, 300) &&
-        isStringBetween(data.additionalDocsResponseNote, 0, 300) &&
-        isStringBetween(data.reviewedByAdminUid, 0, 128) &&
+        isStr(data.rejectionReason, 300) &&
+        isStr(data.adminNotes, 300) &&
+        isStr(data.additionalDocsRequest, 300) &&
+        isStr(data.additionalDocsResponseNote, 300) &&
+        isStr(data.reviewedByAdminUid, 128) &&
         (!('reviewedAt' in data) || data.reviewedAt == null || data.reviewedAt is timestamp) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -1433,7 +1418,7 @@ service cloud.firestore {
         isStringBetween(data.description, 4, 300) &&
         isPosNumber(data.price, 100000) &&
         isStringBetween(data.servingSize, 1, 60) &&
-        isStringBetween(data.imageUrl, 0, 500) &&
+        isStr(data.imageUrl, 500) &&
         data.isAvailable is bool &&
         data.isFeatured is bool &&
         isNonNegNumber(data.sortOrder, 10000) &&
@@ -1464,13 +1449,12 @@ service cloud.firestore {
           'rating', 'comment', 'createdAt', 'updatedAt'
         ]) &&
         data.reviewId == reviewId &&
-        isValidId(data.reviewId) &&
         isValidId(data.storeId) &&
         isValidId(data.customerId) &&
         isStringBetween(data.customerName, 1, 100) &&
-        isStringBetween(data.orderId, 0, 128) &&
+        isStr(data.orderId, 128) &&
         data.rating is number && data.rating >= 1 && data.rating <= 5 &&
-        isStringBetween(data.comment, 0, 400) &&
+        isStr(data.comment, 400) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1483,10 +1467,9 @@ service cloud.firestore {
           'isRead', 'createdAt', 'updatedAt'
         ]) &&
         data.notificationId == notifId &&
-        isValidId(data.notificationId) &&
         isValidId(data.recipientUid) &&
-        isStringBetween(data.storeId, 0, 128) &&
-        isStringBetween(data.storeName, 0, 100) &&
+        isStr(data.storeId, 128) &&
+        isStr(data.storeName, 100) &&
         data.type in [
           'new_order', 'order_cancelled', 'order_status', 'customer_message',
           'seller_message', 'store_status', 'admin_announcement',
@@ -1499,11 +1482,11 @@ service cloud.firestore {
         ] &&
         isStringBetween(data.title, 1, 140) &&
         isStringBetween(data.message, 1, 600) &&
-        isStringBetween(data.relatedOrderId, 0, 128) &&
-        isStringBetween(data.orderNumber, 0, 40) &&
-        (!('conversationId' in data) || isStringBetween(data.conversationId, 0, 128)) &&
-        (!('senderUid' in data) || isStringBetween(data.senderUid, 0, 128)) &&
-        (!('senderName' in data) || isStringBetween(data.senderName, 0, 100)) &&
+        isStr(data.relatedOrderId, 128) &&
+        isStr(data.orderNumber, 40) &&
+        (!('conversationId' in data) || isStr(data.conversationId, 128)) &&
+        (!('senderUid' in data) || isStr(data.senderUid, 128)) &&
+        (!('senderName' in data) || isStr(data.senderName, 100)) &&
         (!('senderRole' in data) || data.senderRole in ['', 'customer', 'seller', 'admin', 'rider']) &&
         (!('actionTarget' in data) || data.actionTarget in ['', 'seller', 'seller_messages', 'customer_messages', 'orders', 'wallet', 'featured_menu']) &&
         data.isRead is bool &&
@@ -1525,7 +1508,7 @@ service cloud.firestore {
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 1, 100) &&
         isStringBetween(data.sellerName, 1, 100) &&
-        isStringBetween(data.sellerEmail, 0, 160) &&
+        isStr(data.sellerEmail, 160) &&
         isNonNegNumber(data.availableBalance, 100000000) &&
         (!('topUpBalance' in data) || isNonNegNumber(data.topUpBalance, 100000000)) &&
         isNonNegNumber(data.pendingBalance, 100000000) &&
@@ -1535,8 +1518,8 @@ service cloud.firestore {
         (!('totalTopUps' in data) || isNonNegNumber(data.totalTopUps, 1000000000)) &&
         (!('totalPromoSpent' in data) || isNonNegNumber(data.totalPromoSpent, 1000000000)) &&
         data.walletStatus in ['active', 'suspended', 'inactive'] &&
-        isStringBetween(data.suspensionReason, 0, 300) &&
-        isStringBetween(data.lastTransactionId, 0, 128) &&
+        isStr(data.suspensionReason, 300) &&
+        isStr(data.lastTransactionId, 128) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1551,20 +1534,20 @@ service cloud.firestore {
         ]) &&
         data.sellerUid == sellerUid &&
         isValidId(data.storeId) &&
-        isStringBetween(data.storeName, 0, 100) &&
+        isStr(data.storeName, 100) &&
         data.defaultMethod in ['gcash', 'bank_transfer'] &&
-        isStringBetween(data.gcashNumber, 0, 24) &&
-        isStringBetween(data.gcashAccountName, 0, 100) &&
-        isStringBetween(data.bankName, 0, 80) &&
-        isStringBetween(data.bankAccountNumber, 0, 40) &&
-        isStringBetween(data.bankAccountName, 0, 100) &&
+        isStr(data.gcashNumber, 24) &&
+        isStr(data.gcashAccountName, 100) &&
+        isStr(data.bankName, 80) &&
+        isStr(data.bankAccountNumber, 40) &&
+        isStr(data.bankAccountName, 100) &&
         data.kycStatus in ['not_submitted', 'pending', 'verified', 'rejected'] &&
-        isStringBetween(data.kycDocumentType, 0, 60) &&
-        isStringBetween(data.kycDocumentUrl, 0, 500) &&
-        isStringBetween(data.kycRejectionReason, 0, 300) &&
+        isStr(data.kycDocumentType, 60) &&
+        isStr(data.kycDocumentUrl, 500) &&
+        isStr(data.kycRejectionReason, 300) &&
         (!('kycSubmittedAt' in data) || data.kycSubmittedAt == null || data.kycSubmittedAt is timestamp) &&
         (!('kycReviewedAt' in data) || data.kycReviewedAt == null || data.kycReviewedAt is timestamp) &&
-        isStringBetween(data.kycReviewedByAdminUid, 0, 128) &&
+        isStr(data.kycReviewedByAdminUid, 128) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1581,10 +1564,10 @@ service cloud.firestore {
         data.transactionId == txId &&
         isValidId(data.sellerUid) &&
         isValidId(data.storeId) &&
-        isStringBetween(data.storeName, 0, 100) &&
-        isStringBetween(data.orderId, 0, 128) &&
-        isStringBetween(data.orderNumber, 0, 40) &&
-        isStringBetween(data.withdrawalRequestId, 0, 128) &&
+        isStr(data.storeName, 100) &&
+        isStr(data.orderId, 128) &&
+        isStr(data.orderNumber, 40) &&
+        isStr(data.withdrawalRequestId, 128) &&
         data.type in [
           'order_earnings', 'commission_deduction', 'commission_refund',
           'withdrawal_reservation', 'withdrawal_refund', 'withdrawal_payment',
@@ -1606,12 +1589,12 @@ service cloud.firestore {
         ] &&
         isStringBetween(data.authorizedByUid, 1, 128) &&
         isStringBetween(data.description, 1, 300) &&
-        isStringBetween(data.payoutReference, 0, 120) &&
+        isStr(data.payoutReference, 120) &&
         (!('walletBucket' in data) || data.walletBucket in ['earning', 'topup']) &&
-        (!('sourceWallet' in data) || isStringBetween(data.sourceWallet, 0, 40)) &&
-        (!('destinationWallet' in data) || isStringBetween(data.destinationWallet, 0, 40)) &&
-        (!('cashInRequestId' in data) || isStringBetween(data.cashInRequestId, 0, 128)) &&
-        (!('idempotencyKey' in data) || isStringBetween(data.idempotencyKey, 0, 128)) &&
+        (!('sourceWallet' in data) || isStr(data.sourceWallet, 40)) &&
+        (!('destinationWallet' in data) || isStr(data.destinationWallet, 40)) &&
+        (!('cashInRequestId' in data) || isStr(data.cashInRequestId, 128)) &&
+        (!('idempotencyKey' in data) || isStr(data.idempotencyKey, 128)) &&
         data.createdAt is timestamp &&
         isNonNegNumber(data.createdAtMs, 9999999999999);
     }
@@ -1628,21 +1611,21 @@ service cloud.firestore {
         data.requestId == reqId &&
         isValidId(data.sellerUid) &&
         isStringBetween(data.sellerName, 1, 100) &&
-        isStringBetween(data.sellerEmail, 0, 160) &&
+        isStr(data.sellerEmail, 160) &&
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 1, 100) &&
         isPosNumber(data.requestedAmount, 10000000) &&
         data.withdrawalMethod in ['gcash', 'bank_transfer'] &&
         isStringBetween(data.accountNumber, 4, 40) &&
         isStringBetween(data.accountHolderName, 2, 100) &&
-        isStringBetween(data.bankName, 0, 80) &&
+        isStr(data.bankName, 80) &&
         data.kycStatusSnapshot in ['not_submitted', 'pending', 'verified', 'rejected'] &&
         data.status in ['pending', 'processing', 'paid', 'rejected'] &&
-        isStringBetween(data.payoutReference, 0, 120) &&
-        isStringBetween(data.rejectionReason, 0, 300) &&
-        isStringBetween(data.adminNote, 0, 300) &&
-        isStringBetween(data.processedByAdminUid, 0, 128) &&
-        isStringBetween(data.paidByAdminUid, 0, 128) &&
+        isStr(data.payoutReference, 120) &&
+        isStr(data.rejectionReason, 300) &&
+        isStr(data.adminNote, 300) &&
+        isStr(data.processedByAdminUid, 128) &&
+        isStr(data.paidByAdminUid, 128) &&
         (!('approvedAt' in data) || data.approvedAt == null || data.approvedAt is timestamp) &&
         (!('paidAt' in data) || data.paidAt == null || data.paidAt is timestamp) &&
         (!('rejectedAt' in data) || data.rejectedAt == null || data.rejectedAt is timestamp) &&
@@ -1733,7 +1716,6 @@ service cloud.firestore {
           'amount', 'previousBalance', 'newBalance', 'reason', 'createdAt', 'createdAtMs'
         ]) &&
         data.logId == logId &&
-        isValidId(data.logId) &&
         data.action in [
           'wallet_created', 'wallet_suspended', 'wallet_reactivated', 'remittance_settled',
           'withdrawal_approved', 'withdrawal_paid', 'withdrawal_rejected',
@@ -1744,9 +1726,9 @@ service cloud.firestore {
           'reconciliation_run', 'security_alert'
         ] &&
         isValidId(data.adminUid) &&
-        isStringBetween(data.sellerUid, 0, 128) &&
-        isStringBetween(data.storeId, 0, 128) &&
-        isStringBetween(data.relatedId, 0, 128) &&
+        isStr(data.sellerUid, 128) &&
+        isStr(data.storeId, 128) &&
+        isStr(data.relatedId, 128) &&
         data.amount is number && data.amount >= -10000000 && data.amount <= 10000000 &&
         isNonNegNumber(data.previousBalance, 100000000) &&
         isNonNegNumber(data.newBalance, 100000000) &&
@@ -1759,8 +1741,8 @@ service cloud.firestore {
       return data.settingId == 'default' &&
         isStringBetween(data.gcashAccountName, 2, 120) &&
         isStringBetween(data.gcashNumber, 7, 24) &&
-        isStringBetween(data.gcashQrImageUrl, 0, 1000) &&
-        isStringBetween(data.paymentInstructions, 0, 800) &&
+        isStr(data.gcashQrImageUrl, 1000) &&
+        isStr(data.paymentInstructions, 800) &&
         isPosNumber(data.minCashInAmount, 1000000) &&
         isPosNumber(data.maxCashInAmount, 10000000) &&
         data.maxCashInAmount >= data.minCashInAmount &&
@@ -1775,7 +1757,7 @@ service cloud.firestore {
         isStringBetween(data.referenceNumber, 4, 64) &&
         isValidId(data.sellerUid) &&
         isStringBetween(data.sellerName, 1, 100) &&
-        isStringBetween(data.sellerEmail, 0, 160) &&
+        isStr(data.sellerEmail, 160) &&
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 1, 100) &&
         isPosNumber(data.requestedAmount, 10000000) &&
@@ -1783,10 +1765,10 @@ service cloud.firestore {
         isStringBetween(data.paymentDate, 4, 40) &&
         isStringBetween(data.proofImageUrl, 4, 1000) &&
         data.status in ['pending_verification', 'approved', 'rejected'] &&
-        isStringBetween(data.rejectionReason, 0, 300) &&
-        isStringBetween(data.adminNote, 0, 300) &&
-        isStringBetween(data.verifiedByAdminUid, 0, 128) &&
-        isStringBetween(data.walletTransactionId, 0, 128) &&
+        isStr(data.rejectionReason, 300) &&
+        isStr(data.adminNote, 300) &&
+        isStr(data.verifiedByAdminUid, 128) &&
+        isStr(data.walletTransactionId, 128) &&
         isNonNegNumber(data.submittedAtMs, 9999999999999) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -1849,21 +1831,21 @@ service cloud.firestore {
         isValidId(data.productId) &&
         isStringBetween(data.dishName, 1, 120) &&
         isStringBetween(data.category, 1, 80) &&
-        isStringBetween(data.description, 0, 500) &&
+        isStr(data.description, 500) &&
         isNonNegNumber(data.price, 1000000) &&
-        isStringBetween(data.servingSize, 0, 80) &&
-        isStringBetween(data.imageUrl, 0, 2000) &&
+        isStr(data.servingSize, 80) &&
+        isStr(data.imageUrl, 2000) &&
         data.isAvailable is bool &&
         data.slotType in ['free', 'paid'] &&
         data.status in ['approved', 'suspended', 'removed'] &&
         isNonNegNumber(data.feePaid, 100000) &&
-        isStringBetween(data.paymentId, 0, 128) &&
-        isStringBetween(data.moderationReason, 0, 300) &&
-        isStringBetween(data.moderatedByAdminUid, 0, 128) &&
-        (!('activeSubscriptionId' in data) || isStringBetween(data.activeSubscriptionId, 0, 128)) &&
+        isStr(data.paymentId, 128) &&
+        isStr(data.moderationReason, 300) &&
+        isStr(data.moderatedByAdminUid, 128) &&
+        (!('activeSubscriptionId' in data) || isStr(data.activeSubscriptionId, 128)) &&
         (!('planKey' in data) || data.planKey in ['', '1d', '3d', '7d', '14d', '15d', '30d']) &&
         (!('durationDays' in data) || isNonNegInt(data.durationDays, 365)) &&
-        (!('planLabel' in data) || isStringBetween(data.planLabel, 0, 60)) &&
+        (!('planLabel' in data) || isStr(data.planLabel, 60)) &&
         (!('purchasedAtMs' in data) || isNonNegNumber(data.purchasedAtMs, 9999999999999)) &&
         (!('activatedAtMs' in data) || isNonNegNumber(data.activatedAtMs, 9999999999999)) &&
         (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp) &&
@@ -1901,7 +1883,7 @@ service cloud.firestore {
         data.walletTransactionId == data.paymentId &&
         isStringBetween(data.idempotencyKey, 1, 128) &&
         data.isRenewal is bool &&
-        isStringBetween(data.previousSubscriptionId, 0, 128) &&
+        isStr(data.previousSubscriptionId, 128) &&
         data.purchasedAt is timestamp &&
         data.activatedAt is timestamp &&
         data.expiresAt is timestamp &&
@@ -1927,7 +1909,7 @@ service cloud.firestore {
         data.paymentId == paymentId &&
         data.walletTransactionId == paymentId &&
         isValidId(data.featuredId) &&
-        (!('subscriptionId' in data) || isStringBetween(data.subscriptionId, 0, 128)) &&
+        (!('subscriptionId' in data) || isStr(data.subscriptionId, 128)) &&
         isValidId(data.sellerUid) &&
         isStringBetween(data.sellerName, 1, 100) &&
         isValidId(data.storeId) &&
@@ -1936,9 +1918,9 @@ service cloud.firestore {
         isStringBetween(data.dishName, 1, 120) &&
         (!('planKey' in data) || data.planKey in ['', '1d', '3d', '7d', '14d', '15d', '30d']) &&
         (!('durationDays' in data) || isNonNegInt(data.durationDays, 365)) &&
-        (!('planLabel' in data) || isStringBetween(data.planLabel, 0, 60)) &&
+        (!('planLabel' in data) || isStr(data.planLabel, 60)) &&
         (!('paymentType' in data) || data.paymentType in ['initial', 'renewal']) &&
-        (!('idempotencyKey' in data) || isStringBetween(data.idempotencyKey, 0, 128)) &&
+        (!('idempotencyKey' in data) || isStr(data.idempotencyKey, 128)) &&
         isPosNumber(data.amount, 100000) &&
         isNonNegNumber(data.previousBalance, 100000000) &&
         isNonNegNumber(data.newBalance, 100000000) &&
@@ -1955,14 +1937,13 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         data.sellerUid == sellerUid &&
-        isValidId(data.sellerUid) &&
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 1, 100) &&
         isStringBetween(data.sellerName, 1, 100) &&
         data.commissionEnabled is bool &&
         data.useDefaultRate is bool &&
         isNonNegNumber(data.customCommissionRatePercent, 50) &&
-        isStringBetween(data.notes, 0, 240) &&
+        isStr(data.notes, 240) &&
         isStringBetween(data.updatedByAdminUid, 1, 128) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -1982,7 +1963,7 @@ service cloud.firestore {
         isValidId(data.sellerUid) &&
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 1, 100) &&
-        isStringBetween(data.sellerName, 0, 100) &&
+        isStr(data.sellerName, 100) &&
         data.entryType in ['deduction', 'reversal'] &&
         isNonNegNumber(data.grossFoodSubtotal, 10000000) &&
         isNonNegNumber(data.deliveryFeeExcluded, 100000) &&
@@ -1990,7 +1971,7 @@ service cloud.firestore {
         data.commissionAmount is number && data.commissionAmount >= -10000000 && data.commissionAmount <= 10000000 &&
         data.sellerNetEarnings is number && data.sellerNetEarnings >= -10000000 && data.sellerNetEarnings <= 10000000 &&
         data.status in ['paid', 'pending', 'reversed'] &&
-        isStringBetween(data.walletTransactionId, 0, 128) &&
+        isStr(data.walletTransactionId, 128) &&
         data.authorizedSource in [
           'rider_cod_collection', 'rider_remittance_reconciliation',
           'admin_withdrawal_approval', 'admin_withdrawal_payment',
@@ -2009,15 +1990,14 @@ service cloud.firestore {
           'customerName', 'senderRole', 'messageText', 'relatedOrderId', 'isRead', 'createdAt'
         ]) &&
         data.messageId == msgId &&
-        isValidId(data.messageId) &&
         isValidId(data.storeId) &&
-        isStringBetween(data.storeName, 0, 100) &&
+        isStr(data.storeName, 100) &&
         isValidId(data.storeOwnerUid) &&
         isValidId(data.customerId) &&
         isStringBetween(data.customerName, 1, 100) &&
         data.senderRole in ['customer', 'seller'] &&
         isStringBetween(data.messageText, 1, 1000) &&
-        isStringBetween(data.relatedOrderId, 0, 128) &&
+        isStr(data.relatedOrderId, 128) &&
         data.isRead is bool &&
         data.createdAt is timestamp;
     }
@@ -2050,22 +2030,21 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ]) &&
         data.conversationId == convId &&
-        isValidId(data.conversationId) &&
         isValidId(data.storeId) &&
         isStringBetween(data.storeName, 1, 100) &&
-        isStringBetween(data.storeLogoUrl, 0, 500) &&
+        isStr(data.storeLogoUrl, 500) &&
         isValidId(data.storeOwnerUid) &&
         isValidId(data.customerId) &&
         data.customerId != data.storeOwnerUid &&
         isStringBetween(data.customerName, 1, 100) &&
-        isStringBetween(data.customerPhotoUrl, 0, 500) &&
-        isStringBetween(data.lastMessage, 0, 500) &&
+        isStr(data.customerPhotoUrl, 500) &&
+        isStr(data.lastMessage, 500) &&
         isValidId(data.lastMessageSenderUid) &&
         data.lastMessageSenderRole in ['customer', 'seller'] &&
         data.lastMessageAt is timestamp &&
         isNonNegInt(data.unreadCustomerCount, 10000) &&
         isNonNegInt(data.unreadSellerCount, 10000) &&
-        isStringBetween(data.relatedOrderId, 0, 128) &&
+        isStr(data.relatedOrderId, 128) &&
         data.status in ['open', 'archived'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -2079,7 +2058,6 @@ service cloud.firestore {
           'deliveredAtMs', 'readAtMs', 'createdAt'
         ]) &&
         data.messageId == msgId &&
-        isValidId(data.messageId) &&
         isValidId(data.conversationId) &&
         isValidId(data.storeId) &&
         isValidId(data.storeOwnerUid) &&
@@ -2092,7 +2070,7 @@ service cloud.firestore {
         isStringBetween(data.senderName, 1, 100) &&
         isStringBetween(data.content, 1, 1000) &&
         data.topic in ['general', 'availability', 'ingredients', 'order', 'menu'] &&
-        isStringBetween(data.relatedOrderId, 0, 128) &&
+        isStr(data.relatedOrderId, 128) &&
         data.deliveryStatus in ['sent', 'delivered', 'read'] &&
         data.isRead is bool &&
         isNonNegInt(data.deliveredAtMs, 9999999999999) &&
@@ -2107,7 +2085,6 @@ service cloud.firestore {
           'lastReadAtMs', 'joinedAt', 'updatedAt'
         ]) &&
         data.participantId == partId &&
-        isValidId(data.participantId) &&
         isValidId(data.conversationId) &&
         isValidId(data.storeId) &&
         isValidId(data.storeOwnerUid) &&
@@ -2120,7 +2097,7 @@ service cloud.firestore {
           (data.role == 'seller' && data.userUid == data.storeOwnerUid)
         ) &&
         isStringBetween(data.displayName, 1, 100) &&
-        isStringBetween(data.avatarUrl, 0, 500) &&
+        isStr(data.avatarUrl, 500) &&
         isNonNegInt(data.unreadCount, 10000) &&
         isNonNegInt(data.lastReadAtMs, 9999999999999) &&
         data.joinedAt is timestamp &&
@@ -2152,6 +2129,65 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isZeroBalanceWallet(data) {
+      return data.availableBalance == 0 &&
+        (!('topUpBalance' in data) || data.topUpBalance == 0) &&
+        data.pendingBalance == 0 &&
+        data.totalEarnings == 0 &&
+        data.totalWithdrawals == 0 &&
+        data.totalCommissionPaid == 0 &&
+        (!('totalTopUps' in data) || data.totalTopUps == 0) &&
+        (!('totalPromoSpent' in data) || data.totalPromoSpent == 0);
+    }
+
+    function isValidPlatformLaunchSettings(data, settingId) {
+      return settingId == 'launch' &&
+        data.keys().hasOnly([
+          'settingId', 'mode', 'announcementTitle', 'announcementSubtitle',
+          'targetLaunchLabel', 'updatedByAdminUid', 'updatedByEmail',
+          'updatedAtMs', 'createdAt', 'updatedAt'
+        ]) &&
+        data.settingId == settingId &&
+        data.mode in ['pre_launch', 'official_launch'] &&
+        isStringBetween(data.announcementTitle, 1, 140) &&
+        isStringBetween(data.announcementSubtitle, 1, 320) &&
+        isStringBetween(data.targetLaunchLabel, 1, 60) &&
+        isValidId(data.updatedByAdminUid) &&
+        isStringBetween(data.updatedByEmail, 3, 160) &&
+        isNonNegInt(data.updatedAtMs, 9999999999999) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRiderApplication(data, applicationId) {
+      return data.keys().hasOnly([
+          'applicationId', 'applicantUid', 'email', 'fullName', 'phone',
+          'barangay', 'completeAddress', 'vehicleType', 'plateNumber',
+          'driversLicenseUrl', 'notes', 'status', 'assignedRiderId',
+          'rejectionReason', 'adminNotes', 'reviewedByAdminUid',
+          'reviewedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.applicationId == applicationId &&
+        isValidId(data.applicantUid) &&
+        isStringBetween(data.email, 5, 160) &&
+        isStringBetween(data.fullName, 2, 100) &&
+        isStringBetween(data.phone, 7, 30) &&
+        isStringBetween(data.barangay, 2, 80) &&
+        isStringBetween(data.completeAddress, 5, 220) &&
+        isStringBetween(data.vehicleType, 2, 60) &&
+        isStringBetween(data.plateNumber, 2, 40) &&
+        (!('driversLicenseUrl' in data) || isStr(data.driversLicenseUrl, 2000)) &&
+        (!('notes' in data) || isStr(data.notes, 300)) &&
+        data.status in ['PENDING', 'APPROVED', 'REJECTED'] &&
+        (!('assignedRiderId' in data) || isStr(data.assignedRiderId, 40)) &&
+        (!('rejectionReason' in data) || isStr(data.rejectionReason, 240)) &&
+        (!('adminNotes' in data) || isStr(data.adminNotes, 240)) &&
+        (!('reviewedByAdminUid' in data) || isStr(data.reviewedByAdminUid, 128)) &&
+        (!('reviewedAt' in data) || data.reviewedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // === Collection Rules ===
 
     // 1. Admins directory
@@ -2159,7 +2195,6 @@ service cloud.firestore {
       allow get: if isValidId(uid) && (isOwner(uid) || isBootstrappedAdmin());
       allow list: if isBootstrappedAdmin();
       allow create, update: if isBootstrappedAdmin() && isValidId(uid) &&
-        incoming().keys().hasAll(['uid', 'email', 'createdAt']) &&
         incoming().keys().hasOnly(['uid', 'email', 'createdAt']) &&
         incoming().uid == uid &&
         isStringBetween(incoming().email, 5, 160) &&
@@ -2171,69 +2206,79 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isBootstrappedAdmin();
-      allow create: if isValidId(userId) && isOwner(userId) &&
+      allow create, update: if isVerifiedSignedIn() &&
+        isValidId(userId) &&
         isValidUserProfile(incoming(), userId) &&
-        (!('role' in incoming()) || incoming().role == 'customer') &&
-        (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
-        (!('sellerStatus' in incoming()) || incoming().sellerStatus == '') &&
-        (!('storeId' in incoming()) || incoming().storeId == '') &&
-        (
-          (hasCustomerEmailSignedIn() && incoming().email.lower() == request.auth.token.email.lower()) ||
-          (isLegacyPhoneSignedIn() && incoming().email == '' && incoming().mobileNumber == request.auth.token.phone_number) ||
-          (isFacebookCustomerSignedIn() && incoming().email == '')
-        ) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(userId) && isValidUserProfile(incoming(), userId) && (
-        isAdmin() ||
-        (
-          isOwner(userId) &&
-          incoming().uid == existing().uid &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          (
-            incoming().email == existing().email ||
-            (hasCustomerEmailSignedIn() && incoming().email.lower() == request.auth.token.email.lower())
-          ) &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'displayName', 'mobileNumber', 'email', 'photoURL', 'defaultAddressId',
-            'welcome_message_shown', 'updatedAt'
-          ]) &&
-          (
-            !('welcome_message_shown' in incoming()) ||
-            !('welcome_message_shown' in existing()) ||
-            existing().welcome_message_shown == false ||
-            incoming().welcome_message_shown == true
-          )
-        )
-      );
+        incoming().updatedAt == request.time && (
+          resource == null
+            ? (
+                request.auth.uid == userId &&
+                (!('role' in incoming()) || incoming().role == 'customer') &&
+                (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
+                (!('sellerStatus' in incoming()) || incoming().sellerStatus == '') &&
+                (!('storeId' in incoming()) || incoming().storeId == '') &&
+                (
+                  (hasCustomerEmailSignedIn() && incoming().email.lower() == request.auth.token.email.lower()) ||
+                  (isLegacyPhoneSignedIn() && incoming().email == '' && incoming().mobileNumber == request.auth.token.phone_number) ||
+                  (isFacebookCustomerSignedIn() && incoming().email == '')
+                ) &&
+                incoming().createdAt == request.time
+              )
+            : (
+                isAdmin() ||
+                (
+                  request.auth.uid == userId &&
+                  incoming().uid == existing().uid &&
+                  incoming().createdAt == existing().createdAt &&
+                  (
+                    incoming().email == existing().email ||
+                    (hasCustomerEmailSignedIn() && incoming().email.lower() == request.auth.token.email.lower())
+                  ) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly([
+                    'displayName', 'mobileNumber', 'email', 'photoURL', 'defaultAddressId',
+                    'welcome_message_shown', 'updatedAt'
+                  ]) &&
+                  (
+                    !('welcome_message_shown' in incoming()) ||
+                    !('welcome_message_shown' in existing()) ||
+                    existing().welcome_message_shown == false ||
+                    incoming().welcome_message_shown == true
+                  )
+                )
+              )
+        );
       allow delete: if false;
 
       // Saved Delivery Addresses subcollection
       match /addresses/{addressId} {
         allow get: if isValidId(userId) && isValidId(addressId) && (isOwner(userId) || isAdmin());
         allow list: if isValidId(userId) && (isOwner(userId) || isBootstrappedAdmin());
-        allow create: if isValidId(userId) && isValidId(addressId) && isOwner(userId) &&
+        allow create, update: if isValidId(userId) &&
+          isValidId(addressId) &&
           isValidDeliveryAddress(incoming(), userId, addressId) &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time &&
-          exists(/databases/$(database)/documents/users/$(userId));
-        allow update: if isValidId(userId) && isValidId(addressId) && isValidDeliveryAddress(incoming(), userId, addressId) && (
-          isAdmin() ||
-          (
-            isOwner(userId) &&
-            incoming().id == existing().id &&
-            incoming().userId == existing().userId &&
-            incoming().createdAt == existing().createdAt &&
-            incoming().updatedAt == request.time &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'label', 'fullName', 'mobileNumber', 'province', 'city',
-              'barangay', 'streetAddress', 'houseNumber', 'landmark', 'instructions',
-              'latitude', 'longitude', 'mapAddress', 'locationConfirmed', 'locationUpdatedAt',
-              'isDefault', 'updatedAt'
-            ])
-          )
-        );
+          incoming().updatedAt == request.time && (
+            resource == null
+              ? (
+                  isOwner(userId) &&
+                  incoming().createdAt == request.time &&
+                  exists(/databases/$(database)/documents/users/$(userId))
+                )
+              : (
+                  isAdmin() ||
+                  (
+                    isOwner(userId) &&
+                    incoming().id == existing().id &&
+                    incoming().userId == existing().userId &&
+                    incoming().createdAt == existing().createdAt &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'label', 'fullName', 'mobileNumber', 'province', 'city',
+                      'barangay', 'streetAddress', 'houseNumber', 'landmark', 'instructions',
+                      'latitude', 'longitude', 'mapAddress', 'locationConfirmed', 'locationUpdatedAt',
+                      'isDefault', 'updatedAt'
+                    ])
+                  )
+                )
+          );
         allow delete: if isValidId(userId) && isValidId(addressId) && (isOwner(userId) || isAdmin());
       }
     }
@@ -2271,48 +2316,49 @@ service cloud.firestore {
         (hasCustomerEmailSignedIn() && riderId == emailToId(request.auth.token.email))
       );
       allow list: if isBootstrappedAdmin();
-      allow create: if isAdmin() && isValidId(riderId) &&
+      allow create, update: if isValidId(riderId) &&
         isValidRider(incoming(), riderId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(riderId) && isValidRider(incoming(), riderId) && (
-        (
-          isAdmin() &&
-          incoming().id == existing().id &&
-          incoming().email == existing().email &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'riderId', 'fullName', 'phone', 'mobileNumber', 'profileImage',
-            'vehicleType', 'plateNumber', 'role',
-            'isActive', 'accountStatus', 'isAvailable', 'availability',
-            'uid', 'authUid', 'updatedAt'
-          ])
-        ) ||
-        (
-          hasCustomerEmailSignedIn() &&
-          riderId == emailToId(request.auth.token.email) &&
-          existing().isActive == true &&
-          (!('accountStatus' in existing()) || existing().accountStatus == 'active') &&
-          (existing().uid == '' || existing().uid == request.auth.uid) &&
-          incoming().id == existing().id &&
-          incoming().email == existing().email &&
-          incoming().fullName == existing().fullName &&
-          incoming().vehicleType == existing().vehicleType &&
-          incoming().plateNumber == existing().plateNumber &&
-          incoming().isActive == existing().isActive &&
-          (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
-          (!('role' in incoming()) || incoming().role == 'rider') &&
-          (!('riderId' in existing()) || incoming().riderId == existing().riderId) &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          (incoming().uid == '' || incoming().uid == request.auth.uid) &&
-          (!('authUid' in incoming()) || incoming().authUid == '' || incoming().authUid == request.auth.uid) &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'uid', 'authUid', 'isAvailable', 'availability', 'phone', 'mobileNumber', 'profileImage', 'updatedAt'
-          ])
-        )
-      );
+        incoming().updatedAt == request.time && (
+          isAdmin()
+            ? (
+                resource == null
+                  ? incoming().createdAt == request.time
+                  : (
+                      incoming().id == existing().id &&
+                      incoming().email == existing().email &&
+                      incoming().createdAt == existing().createdAt &&
+                      incoming().diff(existing()).affectedKeys().hasOnly([
+                        'riderId', 'fullName', 'phone', 'mobileNumber', 'profileImage',
+                        'vehicleType', 'plateNumber', 'role',
+                        'isActive', 'accountStatus', 'isAvailable', 'availability',
+                        'uid', 'authUid', 'updatedAt'
+                      ])
+                    )
+              )
+            : (
+                resource != null &&
+                hasCustomerEmailSignedIn() &&
+                riderId == emailToId(request.auth.token.email) &&
+                existing().isActive == true &&
+                (!('accountStatus' in existing()) || existing().accountStatus == 'active') &&
+                (existing().uid == '' || existing().uid == request.auth.uid) &&
+                incoming().id == existing().id &&
+                incoming().email == existing().email &&
+                incoming().fullName == existing().fullName &&
+                incoming().vehicleType == existing().vehicleType &&
+                incoming().plateNumber == existing().plateNumber &&
+                incoming().isActive == existing().isActive &&
+                (!('accountStatus' in incoming()) || incoming().accountStatus == 'active') &&
+                (!('role' in incoming()) || incoming().role == 'rider') &&
+                (!('riderId' in existing()) || incoming().riderId == existing().riderId) &&
+                incoming().createdAt == existing().createdAt &&
+                (incoming().uid == '' || incoming().uid == request.auth.uid) &&
+                (!('authUid' in incoming()) || incoming().authUid == '' || incoming().authUid == request.auth.uid) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'uid', 'authUid', 'isAvailable', 'availability', 'phone', 'mobileNumber', 'profileImage', 'updatedAt'
+                ])
+              )
+        );
       allow delete: if isAdmin() && isValidId(riderId);
     }
 
@@ -2322,7 +2368,7 @@ service cloud.firestore {
         isAdmin() ||
         existing().customerId == request.auth.uid ||
         ('storeOwnerUid' in existing() && existing().storeOwnerUid == request.auth.uid && 'storeId' in existing() && isApprovedActiveStoreOwner(existing().storeId)) ||
-        (hasCustomerEmailSignedIn() && existing().riderId != '' && existing().riderId == emailToId(request.auth.token.email) && isActiveRider())
+        (existing().riderId != '' && existing().riderId == emailToId(request.auth.token.email) && isActiveRider())
       );
 
       // Pillar 8: Secure List Queries (No get()/exists() in allow list)
@@ -2333,50 +2379,47 @@ service cloud.firestore {
         (hasCustomerEmailSignedIn() && resource.data.riderId != '' && resource.data.riderId == emailToId(request.auth.token.email))
       );
 
-      allow create: if isVerifiedSignedIn() && isValidId(orderId) && (
-        isValidCustomerOrderCreate(orderId) ||
-        (
-          isAdmin() &&
-          incoming().id == orderId &&
-          isValidId(incoming().customerId) &&
-          incoming().status in [
-            'placed', 'confirmed', 'preparing', 'ready_for_delivery',
-            'rider_assigned', 'out_for_delivery', 'delivered', 'cancelled'
-          ] &&
-          incoming().paymentStatus in ['pending_collection', 'collected'] &&
-          incoming().createdAt is timestamp &&
-          incoming().updatedAt == request.time
-        )
-      );
-
-      allow update: if isVerifiedSignedIn() &&
+      allow create, update: if isOfficialLaunchMode() &&
+        isVerifiedSignedIn() &&
         isValidId(orderId) &&
-        isImmutableOrderPreserved() &&
         incoming().updatedAt == request.time && (
-          // Tier 1: Admin workflow management, rider assignment, issue resolution & COD reconciliation
-          (
-            isAdmin() &&
-            incoming().status in [
-              'placed', 'confirmed', 'preparing', 'ready_for_delivery',
-              'rider_assigned', 'out_for_delivery', 'delivered', 'cancelled'
-            ] &&
-            incoming().paymentStatus in ['pending_collection', 'collected'] &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'orderId', 'customerName', 'customerPhone', 'barangay',
-              'status', 'orderStatus', 'riderDeliveryStage',
-              'riderId', 'assignedRiderId', 'riderName', 'riderPhone', 'riderAcknowledged',
-              'paymentStatus', 'codCollectedAtMs', 'codCollectedBy',
-              'codCollectedAmount', 'codCollectionStatus', 'codReconciliationStatus', 'codReconciliationNote',
-              'deliveryIssueReason', 'deliveryIssueNote', 'deliveryIssueReportedAtMs',
-              'deliveryIssueReportedBy', 'deliveryIssueResolved',
-              'cancelReason', 'statusHistory', 'updatedAt',
-              'confirmedAt', 'preparingAt', 'readyForDeliveryAt',
-              'pickedUpAt', 'deliveredAt', 'cancelledAt'
-            ])
-          ) ||
+          isAdmin()
+            ? (
+                incoming().status in [
+                  'placed', 'confirmed', 'preparing', 'ready_for_delivery',
+                  'rider_assigned', 'out_for_delivery', 'delivered', 'cancelled'
+                ] &&
+                incoming().paymentStatus in ['pending_collection', 'collected'] && (
+                  resource == null
+                    ? (
+                        incoming().id == orderId &&
+                        isValidId(incoming().customerId) &&
+                        incoming().createdAt is timestamp
+                      )
+                    : (
+                        isImmutableOrderPreserved(incoming(), existing()) &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'orderId', 'customerName', 'customerPhone', 'barangay',
+                          'status', 'orderStatus', 'riderDeliveryStage',
+                          'riderId', 'assignedRiderId', 'riderName', 'riderPhone', 'riderAcknowledged',
+                          'paymentStatus', 'codCollectedAtMs', 'codCollectedBy',
+                          'codCollectedAmount', 'codCollectionStatus', 'codReconciliationStatus', 'codReconciliationNote',
+                          'deliveryIssueReason', 'deliveryIssueNote', 'deliveryIssueReportedAtMs',
+                          'deliveryIssueReportedBy', 'deliveryIssueResolved',
+                          'cancelReason', 'statusHistory', 'updatedAt',
+                          'confirmedAt', 'preparingAt', 'readyForDeliveryAt',
+                          'pickedUpAt', 'deliveredAt', 'cancelledAt'
+                        ])
+                      )
+                )
+              )
+            : (
+                resource == null
+                  ? isValidCustomerOrderCreate(orderId)
+                  : (
+                      isImmutableOrderPreserved(incoming(), existing()) && (
           // Tier 2: Assigned active rider — exact permitted delivery state transitions
           (
-            hasCustomerEmailSignedIn() &&
             existing().riderId != '' &&
             existing().riderId == emailToId(request.auth.token.email) &&
             isActiveRider() && (
@@ -2443,7 +2486,7 @@ service cloud.firestore {
                 existing().status in ['confirmed', 'preparing', 'ready_for_delivery', 'rider_assigned', 'out_for_delivery'] &&
                 incoming().status == existing().status &&
                 incoming().deliveryIssueReason in ['customer_unavailable', 'incorrect_address', 'reschedule_requested', 'other'] &&
-                isStringBetween(incoming().deliveryIssueNote, 0, 240) &&
+                isStr(incoming().deliveryIssueNote, 240) &&
                 incoming().deliveryIssueReportedAtMs is number &&
                 incoming().deliveryIssueReportedAtMs > 0 &&
                 incoming().deliveryIssueReportedBy == request.auth.uid &&
@@ -2522,6 +2565,9 @@ service cloud.firestore {
               )
             )
           )
+                      )
+                    )
+              )
         );
 
       // Financial audit trail: orders cannot be deleted
@@ -2535,63 +2581,65 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.customerId == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
+      allow create, update: if isVerifiedSignedIn() &&
         isValidId(conversationId) &&
         isValidConversation(incoming(), conversationId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        incoming().lastMessageTimestamp == request.time && (
-          (
-            isOwner(conversationId) &&
-            (
-              (hasCustomerEmailSignedIn() && incoming().customerEmail.lower() == request.auth.token.email.lower()) ||
-              ((isLegacyPhoneSignedIn() || isFacebookCustomerSignedIn()) && incoming().customerEmail == '')
-            ) &&
-            incoming().lastSenderRole == 'customer' &&
-            incoming().unreadCustomerCount == 0 &&
-            incoming().unreadAdminCount == 1 &&
-            incoming().conversationStatus == 'open'
-          ) ||
-          isAdmin()
-        );
-      allow update: if isVerifiedSignedIn() &&
-        isValidId(conversationId) &&
-        isValidConversation(incoming(), conversationId) &&
-        incoming().conversationId == existing().conversationId &&
-        incoming().customerId == existing().customerId &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          // Tier 1: Admin updating conversation on reply, read receipt, or status change
-          (
-            isAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'customerName', 'customerMobile', 'customerEmail',
-              'lastMessage', 'lastMessageTimestamp', 'lastSenderRole',
-              'unreadCustomerCount', 'unreadAdminCount', 'conversationStatus', 'updatedAt'
-            ])
-          ) ||
-          // Tier 2a: Customer sending a new message
-          (
-            isOwner(conversationId) &&
-            incoming().customerEmail == existing().customerEmail &&
-            incoming().lastSenderRole == 'customer' &&
-            incoming().lastMessageTimestamp == request.time &&
-            incoming().unreadAdminCount >= existing().unreadAdminCount &&
-            incoming().unreadAdminCount <= existing().unreadAdminCount + 1 &&
-            incoming().conversationStatus == 'open' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'customerName', 'customerMobile', 'lastMessage',
-              'lastMessageTimestamp', 'lastSenderRole',
-              'unreadAdminCount', 'conversationStatus', 'updatedAt'
-            ])
-          ) ||
-          // Tier 2b: Customer marking admin replies as read
-          (
-            isOwner(conversationId) &&
-            incoming().customerEmail == existing().customerEmail &&
-            incoming().unreadCustomerCount == 0 &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['unreadCustomerCount', 'updatedAt'])
-          )
+          isAdmin()
+            ? (
+                resource == null
+                  ? (incoming().createdAt == request.time && incoming().lastMessageTimestamp == request.time)
+                  : (
+                      incoming().conversationId == existing().conversationId &&
+                      incoming().customerId == existing().customerId &&
+                      incoming().createdAt == existing().createdAt &&
+                      incoming().diff(existing()).affectedKeys().hasOnly([
+                        'customerName', 'customerMobile', 'customerEmail',
+                        'lastMessage', 'lastMessageTimestamp', 'lastSenderRole',
+                        'unreadCustomerCount', 'unreadAdminCount', 'conversationStatus', 'updatedAt'
+                      ])
+                    )
+              )
+            : (
+                request.auth.uid == conversationId && (
+                  resource == null
+                    ? (
+                        incoming().createdAt == request.time &&
+                        incoming().lastMessageTimestamp == request.time &&
+                        (
+                          (hasCustomerEmailSignedIn() && incoming().customerEmail.lower() == request.auth.token.email.lower()) ||
+                          ((isLegacyPhoneSignedIn() || isFacebookCustomerSignedIn()) && incoming().customerEmail == '')
+                        ) &&
+                        incoming().lastSenderRole == 'customer' &&
+                        incoming().unreadCustomerCount == 0 &&
+                        incoming().unreadAdminCount == 1 &&
+                        incoming().conversationStatus == 'open'
+                      )
+                    : (
+                        incoming().conversationId == existing().conversationId &&
+                        incoming().customerId == existing().customerId &&
+                        incoming().createdAt == existing().createdAt &&
+                        incoming().customerEmail == existing().customerEmail && (
+                          (
+                            incoming().lastSenderRole == 'customer' &&
+                            incoming().lastMessageTimestamp == request.time &&
+                            incoming().unreadAdminCount >= existing().unreadAdminCount &&
+                            incoming().unreadAdminCount <= existing().unreadAdminCount + 1 &&
+                            incoming().conversationStatus == 'open' &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'customerName', 'customerMobile', 'lastMessage',
+                              'lastMessageTimestamp', 'lastSenderRole',
+                              'unreadAdminCount', 'conversationStatus', 'updatedAt'
+                            ])
+                          ) ||
+                          (
+                            incoming().unreadCustomerCount == 0 &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['unreadCustomerCount', 'updatedAt'])
+                          )
+                        )
+                      )
+                )
+              )
         );
       allow delete: if false;
     }
@@ -2606,42 +2654,43 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.customerId == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
+      allow create, update: if isVerifiedSignedIn() &&
         isValidId(messageId) &&
-        isValidCustomerMessage(incoming(), messageId) &&
-        incoming().timestamp == request.time &&
-        incoming().readStatus == 'unread' &&
-        existsAfter(/databases/$(database)/documents/CONVERSATIONS/$(incoming().conversationId)) && (
-          // Tier 1: Admin sending reply or direct announcement
-          (
-            isAdmin() &&
-            incoming().senderRole == 'admin' &&
-            incoming().adminId == request.auth.uid
-          ) ||
-          // Tier 2: Customer sending message in their own private conversation
-          (
-            incoming().senderRole == 'customer' &&
-            incoming().customerId == request.auth.uid &&
-            incoming().conversationId == request.auth.uid &&
-            incoming().adminId == ''
-          )
-        );
-      allow update: if isVerifiedSignedIn() &&
-        isValidId(messageId) &&
-        isValidCustomerMessage(incoming(), messageId) &&
-        incoming().conversationId == existing().conversationId &&
-        incoming().customerId == existing().customerId &&
-        incoming().adminId == existing().adminId &&
-        incoming().messageId == existing().messageId &&
-        incoming().senderRole == existing().senderRole &&
-        incoming().messageText == existing().messageText &&
-        incoming().messageCategory == existing().messageCategory &&
-        incoming().relatedOrderId == existing().relatedOrderId &&
-        incoming().timestamp == existing().timestamp &&
-        incoming().readStatus == 'read' &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['readStatus']) && (
-          (isAdmin() && existing().senderRole == 'customer') ||
-          (existing().customerId == request.auth.uid && existing().senderRole == 'admin')
+        isValidCustomerMessage(incoming(), messageId) && (
+          resource == null
+            ? (
+                incoming().timestamp == request.time &&
+                incoming().readStatus == 'unread' &&
+                existsAfter(/databases/$(database)/documents/CONVERSATIONS/$(incoming().conversationId)) && (
+                  (
+                    incoming().senderRole == 'customer' &&
+                    incoming().customerId == request.auth.uid &&
+                    incoming().conversationId == request.auth.uid &&
+                    incoming().adminId == ''
+                  ) ||
+                  (
+                    incoming().senderRole == 'admin' &&
+                    incoming().adminId == request.auth.uid &&
+                    isAdmin()
+                  )
+                )
+              )
+            : (
+                incoming().conversationId == existing().conversationId &&
+                incoming().customerId == existing().customerId &&
+                incoming().adminId == existing().adminId &&
+                incoming().messageId == existing().messageId &&
+                incoming().senderRole == existing().senderRole &&
+                incoming().messageText == existing().messageText &&
+                incoming().messageCategory == existing().messageCategory &&
+                incoming().relatedOrderId == existing().relatedOrderId &&
+                incoming().timestamp == existing().timestamp &&
+                incoming().readStatus == 'read' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['readStatus']) && (
+                  (existing().customerId == request.auth.uid && existing().senderRole == 'admin') ||
+                  (existing().senderRole == 'customer' && isAdmin())
+                )
+              )
         );
       allow delete: if false;
     }
@@ -2656,54 +2705,51 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.customerId == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
+      allow create, update: if isVerifiedSignedIn() &&
         isValidId(notificationId) &&
-        isValidNotification(incoming(), notificationId) &&
-        incoming().createdAt == request.time &&
-        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
-        incoming().isRead == false && (
-          // Tier 1: Admin can issue any notification type
-          isAdmin() ||
-          // Tier 2a: Customer can ONLY record their own initial Order Placed receipt or account alert
-          // (prevents customers from forging Confirmed / Preparing / Delivered status notifications)
-          (
-            incoming().customerId == request.auth.uid &&
-            (
-              incoming().notificationType == 'account' ||
-              (
-                incoming().notificationType == 'order' &&
-                incoming().orderStatus == 'placed'
-              )
-            )
-          ) ||
-          // Tier 2b: Active assigned rider notifying customer of permitted delivery transitions
-          (
-            incoming().notificationType == 'order' &&
-            isActiveRider() &&
-            isValidId(incoming().relatedOrderId) &&
-            isAssignedRiderOrderFor(incoming().relatedOrderId, 'customerId', incoming().customerId) &&
-            (!('orderStatus' in incoming()) || incoming().orderStatus in ['ready_for_delivery', 'out_for_delivery', 'delivered'])
-          ) ||
-          // Tier 2c: Approved active Store Seller notifying customer of their own store order preparation updates
-          (
-            incoming().notificationType == 'order' &&
-            incoming().relatedOrderId != '' &&
-            isValidId(incoming().relatedOrderId) &&
-            exists(/databases/$(database)/documents/orders/$(incoming().relatedOrderId)) &&
-            isOrderOwnedBySellerForCustomer(
-              get(/databases/$(database)/documents/orders/$(incoming().relatedOrderId)).data,
-              incoming().customerId
-            ) &&
-            (!('orderStatus' in incoming()) || incoming().orderStatus in ['confirmed', 'preparing', 'ready_for_delivery', 'cancelled'])
-          )
-        );
-      allow update: if isVerifiedSignedIn() &&
-        isValidId(notificationId) &&
-        incoming().isRead is bool &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt']) &&
         (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) && (
+          resource == null
+            ? (
+                isValidNotification(incoming(), notificationId) &&
+                incoming().createdAt == request.time &&
+                incoming().isRead == false
+              )
+            : (
+                incoming().isRead is bool &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt'])
+              )
+        ) && (
           isAdmin() ||
-          existing().customerId == request.auth.uid
+          (
+            resource == null
+              ? (
+                  (
+                    incoming().customerId == request.auth.uid && (
+                      incoming().notificationType == 'account' ||
+                      (incoming().notificationType == 'order' && incoming().orderStatus == 'placed')
+                    )
+                  ) ||
+                  (
+                    incoming().notificationType == 'order' &&
+                    isValidId(incoming().relatedOrderId) && (
+                      (
+                        isActiveRider() &&
+                        isAssignedRiderOrderFor(incoming().relatedOrderId, 'customerId', incoming().customerId) &&
+                        (!('orderStatus' in incoming()) || incoming().orderStatus in ['ready_for_delivery', 'out_for_delivery', 'delivered'])
+                      ) ||
+                      (
+                        exists(/databases/$(database)/documents/orders/$(incoming().relatedOrderId)) &&
+                        isOrderOwnedBySellerForCustomer(
+                          get(/databases/$(database)/documents/orders/$(incoming().relatedOrderId)).data,
+                          incoming().customerId
+                        ) &&
+                        (!('orderStatus' in incoming()) || incoming().orderStatus in ['confirmed', 'preparing', 'ready_for_delivery', 'cancelled'])
+                      )
+                    )
+                  )
+                )
+              : existing().customerId == request.auth.uid
+          )
         );
       allow delete: if isValidId(notificationId) && isVerifiedSignedIn() && (
         isAdmin() ||
@@ -2751,20 +2797,20 @@ service cloud.firestore {
     match /CUSTOMER_NOTIFICATION_SETTINGS/{customerId} {
       allow get: if isValidId(customerId) && (isOwner(customerId) || isAdmin());
       allow list: if isBootstrappedAdmin();
-      allow create: if isValidId(customerId) &&
+      allow create, update: if isValidId(customerId) &&
         isValidNotificationSettings(incoming(), customerId) &&
         incoming().updatedAt == request.time &&
-        (isOwner(customerId) || isAdmin());
-      allow update: if isValidId(customerId) &&
-        isValidNotificationSettings(incoming(), customerId) &&
-        incoming().customerId == existing().customerId &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'orderNotifications', 'messageNotifications',
-          'promotionalNotifications', 'generalAnnouncements',
-          'pushEnabled', 'pushPlatform', 'fcmToken', 'updatedAt'
-        ]) &&
-        (isOwner(customerId) || isAdmin());
+        (isOwner(customerId) || isAdmin()) && (
+          resource == null ||
+          (
+            incoming().customerId == existing().customerId &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'orderNotifications', 'messageNotifications',
+              'promotionalNotifications', 'generalAnnouncements',
+              'pushEnabled', 'pushPlatform', 'fcmToken', 'updatedAt'
+            ])
+          )
+        );
       allow delete: if false;
     }
 
@@ -2797,7 +2843,7 @@ service cloud.firestore {
     // 14. Shared Dish & Marketplace Media Assets (Public single-doc get, Admin or Verified Owner create)
     match /mediaAssets/{assetId} {
       allow get: if isValidId(assetId);
-      allow list: if false;
+      allow list, update: if false;
       allow create: if isValidId(assetId) &&
         isValidMediaAsset(incoming(), assetId) &&
         incoming().createdAt == request.time &&
@@ -2805,7 +2851,6 @@ service cloud.firestore {
           isAdmin() ||
           (isVerifiedSignedIn() && 'ownerUid' in incoming() && incoming().ownerUid == request.auth.uid)
         );
-      allow update: if false;
       allow delete: if isValidId(assetId) && (
         isAdmin() ||
         (isVerifiedSignedIn() && 'ownerUid' in existing() && existing().ownerUid == request.auth.uid)
@@ -2816,42 +2861,40 @@ service cloud.firestore {
     match /rider_notifications/{notificationId} {
       allow get: if isValidId(notificationId) && isVerifiedSignedIn() && (
         isAdmin() ||
-        (hasCustomerEmailSignedIn() && existing().riderDocId == emailToId(request.auth.token.email) && isActiveRider())
+        (existing().riderDocId == emailToId(request.auth.token.email) && isActiveRider())
       );
       allow list: if isVerifiedSignedIn() && (
         isBootstrappedAdmin() ||
         (hasCustomerEmailSignedIn() && resource.data.riderDocId == emailToId(request.auth.token.email))
       );
-      allow create: if isAdmin() &&
-        isValidId(notificationId) &&
+      allow create, update: if isValidId(notificationId) &&
         isValidRiderNotification(incoming(), notificationId) &&
-        incoming().isRead == false &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(notificationId) &&
-        isValidRiderNotification(incoming(), notificationId) &&
-        incoming().notificationId == existing().notificationId &&
-        incoming().riderDocId == existing().riderDocId &&
-        incoming().riderId == existing().riderId &&
-        incoming().riderAuthUid == existing().riderAuthUid &&
-        incoming().type == existing().type &&
-        incoming().title == existing().title &&
-        incoming().message == existing().message &&
-        incoming().relatedOrderId == existing().relatedOrderId &&
-        incoming().orderNumber == existing().orderNumber &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            hasCustomerEmailSignedIn() &&
-            existing().riderDocId == emailToId(request.auth.token.email) &&
-            isActiveRider() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt'])
-          )
+          resource == null
+            ? (isAdmin() && incoming().isRead == false && incoming().createdAt == request.time)
+            : (
+                incoming().notificationId == existing().notificationId &&
+                incoming().riderDocId == existing().riderDocId &&
+                incoming().riderId == existing().riderId &&
+                incoming().riderAuthUid == existing().riderAuthUid &&
+                incoming().type == existing().type &&
+                incoming().title == existing().title &&
+                incoming().message == existing().message &&
+                incoming().relatedOrderId == existing().relatedOrderId &&
+                incoming().orderNumber == existing().orderNumber &&
+                incoming().createdAt == existing().createdAt && (
+                  isAdmin() ||
+                  (
+                    existing().riderDocId == emailToId(request.auth.token.email) &&
+                    isActiveRider() &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt'])
+                  )
+                )
+              )
         );
       allow delete: if isValidId(notificationId) && isVerifiedSignedIn() && (
         isAdmin() ||
-        (hasCustomerEmailSignedIn() && existing().riderDocId == emailToId(request.auth.token.email) && isActiveRider())
+        (existing().riderDocId == emailToId(request.auth.token.email) && isActiveRider())
       );
     }
 
@@ -2859,46 +2902,49 @@ service cloud.firestore {
     match /rider_cod_collections/{collectionId} {
       allow get: if isValidId(collectionId) && isVerifiedSignedIn() && (
         isAdmin() ||
-        (hasCustomerEmailSignedIn() && existing().riderDocId == emailToId(request.auth.token.email) && isActiveRider())
+        (existing().riderDocId == emailToId(request.auth.token.email) && isActiveRider())
       );
       allow list: if isVerifiedSignedIn() && (
         isBootstrappedAdmin() ||
         (hasCustomerEmailSignedIn() && resource.data.riderDocId == emailToId(request.auth.token.email))
       );
-      allow create: if isValidId(collectionId) &&
-        isValidRiderCodCollection(incoming(), collectionId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        incoming().collectedAt == request.time && (
-          isAdmin() ||
-          (
-            hasCustomerEmailSignedIn() &&
-            isActiveRider() &&
-            incoming().riderDocId == emailToId(request.auth.token.email) &&
-            incoming().riderAuthUid == request.auth.uid &&
-            incoming().collectionStatus == 'collected' &&
-            incoming().reconciliationStatus == 'pending_verification' &&
-            (!('walletSettled' in incoming()) || incoming().walletSettled is bool) &&
-            exists(/databases/$(database)/documents/orders/$(collectionId)) &&
-            isDeliveredOrderForActiveRider(get(/databases/$(database)/documents/orders/$(collectionId)).data)
-          )
-        );
-      allow update: if isAdmin() &&
+      allow create, update: if isOfficialLaunchMode() &&
         isValidId(collectionId) &&
         isValidRiderCodCollection(incoming(), collectionId) &&
-        incoming().collectionId == existing().collectionId &&
-        incoming().orderId == existing().orderId &&
-        incoming().riderDocId == existing().riderDocId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'collectedAmount', 'collectionStatus', 'reconciliationStatus',
-          'reconciliationNote', 'verifiedAt', 'verifiedByAdminUid',
-          'storeId', 'storeName', 'sellerUid', 'paymentMethod', 'foodSubtotal',
-          'walletSettled', 'walletSettledAtMs', 'commissionRatePercent',
-          'commissionAmount', 'netSellerAmount', 'sellerAllocations',
-          'updatedAt'
-        ]);
+        incoming().updatedAt == request.time && (
+          isAdmin()
+            ? (
+                resource == null
+                  ? (incoming().createdAt == request.time && incoming().collectedAt == request.time)
+                  : (
+                      incoming().collectionId == existing().collectionId &&
+                      incoming().orderId == existing().orderId &&
+                      incoming().riderDocId == existing().riderDocId &&
+                      incoming().createdAt == existing().createdAt &&
+                      incoming().diff(existing()).affectedKeys().hasOnly([
+                        'collectedAmount', 'collectionStatus', 'reconciliationStatus',
+                        'reconciliationNote', 'verifiedAt', 'verifiedByAdminUid',
+                        'storeId', 'storeName', 'sellerUid', 'paymentMethod', 'foodSubtotal',
+                        'walletSettled', 'walletSettledAtMs', 'commissionRatePercent',
+                        'commissionAmount', 'netSellerAmount', 'sellerAllocations',
+                        'updatedAt'
+                      ])
+                    )
+              )
+            : (
+                resource == null &&
+                incoming().createdAt == request.time &&
+                incoming().collectedAt == request.time &&
+                isActiveRider() &&
+                incoming().riderDocId == emailToId(request.auth.token.email) &&
+                incoming().riderAuthUid == request.auth.uid &&
+                incoming().collectionStatus == 'collected' &&
+                incoming().reconciliationStatus == 'pending_verification' &&
+                (!('walletSettled' in incoming()) || incoming().walletSettled is bool) &&
+                exists(/databases/$(database)/documents/orders/$(collectionId)) &&
+                isDeliveredOrderForActiveRider(get(/databases/$(database)/documents/orders/$(collectionId)).data)
+              )
+        );
       allow delete: if isAdmin() && isValidId(collectionId);
     }
 
@@ -2909,23 +2955,25 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.adminUid == request.auth.uid
       );
-      allow create: if isAdmin() &&
+      allow create, update: if isAdmin() &&
         isValidId(tokenId) &&
         isValidAdminFcmToken(incoming(), tokenId) &&
-        incoming().adminUid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
-        isValidId(tokenId) &&
-        isValidAdminFcmToken(incoming(), tokenId) &&
-        incoming().tokenId == existing().tokenId &&
-        incoming().adminUid == existing().adminUid &&
-        existing().adminUid == request.auth.uid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'token', 'platform', 'deviceLabel', 'appPackage', 'isActive', 'updatedAt'
-        ]);
+        incoming().updatedAt == request.time && (
+          resource == null
+            ? (
+                incoming().adminUid == request.auth.uid &&
+                incoming().createdAt == request.time
+              )
+            : (
+                incoming().tokenId == existing().tokenId &&
+                incoming().adminUid == existing().adminUid &&
+                existing().adminUid == request.auth.uid &&
+                incoming().createdAt == existing().createdAt &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'token', 'platform', 'deviceLabel', 'appPackage', 'isActive', 'updatedAt'
+                ])
+              )
+        );
       allow delete: if isAdmin() && isValidId(tokenId) && (
         isBootstrappedAdmin() ||
         existing().adminUid == request.auth.uid
@@ -2936,75 +2984,91 @@ service cloud.firestore {
     match /admin_notifications/{notificationId} {
       allow get: if isValidId(notificationId) && isAdmin();
       allow list: if isBootstrappedAdmin();
-      allow create: if isAdmin() &&
+      allow create, update: if isAdmin() &&
         isValidId(notificationId) &&
         isValidAdminNotification(incoming(), notificationId) &&
-        incoming().isRead == false &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
-        isValidId(notificationId) &&
-        isValidAdminNotification(incoming(), notificationId) &&
-        incoming().notificationId == existing().notificationId &&
-        incoming().dedupeKey == existing().dedupeKey &&
-        incoming().category == existing().category &&
-        incoming().title == existing().title &&
-        incoming().message == existing().message &&
-        incoming().customerName == existing().customerName &&
-        incoming().customerId == existing().customerId &&
-        incoming().orderId == existing().orderId &&
-        incoming().orderNumber == existing().orderNumber &&
-        incoming().riderName == existing().riderName &&
-        incoming().previousStatus == existing().previousStatus &&
-        incoming().newStatus == existing().newStatus &&
-        incoming().totalAmount == existing().totalAmount &&
-        incoming().actionTarget == existing().actionTarget &&
-        incoming().source == existing().source &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt']);
+        incoming().updatedAt == request.time && (
+          resource == null
+            ? (
+                incoming().isRead == false &&
+                incoming().createdAt == request.time
+              )
+            : (
+                incoming().notificationId == existing().notificationId &&
+                incoming().dedupeKey == existing().dedupeKey &&
+                incoming().category == existing().category &&
+                incoming().title == existing().title &&
+                incoming().message == existing().message &&
+                incoming().customerName == existing().customerName &&
+                incoming().customerId == existing().customerId &&
+                incoming().orderId == existing().orderId &&
+                incoming().orderNumber == existing().orderNumber &&
+                incoming().riderName == existing().riderName &&
+                incoming().previousStatus == existing().previousStatus &&
+                incoming().newStatus == existing().newStatus &&
+                incoming().totalAmount == existing().totalAmount &&
+                incoming().actionTarget == existing().actionTarget &&
+                incoming().source == existing().source &&
+                incoming().createdAt == existing().createdAt &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt'])
+              )
+        );
       allow delete: if isAdmin() && isValidId(notificationId);
     }
 
     // 19. Atomic Receipt Number Counter (Admin-Only Monotonic Increment, No Reset/Delete)
     match /receipt_counters/{counterId} {
       allow get: if isValidId(counterId) && isAdmin();
-      allow list: if false;
-      allow create: if isAdmin() &&
+      allow list, delete: if false;
+      allow create, update: if isOfficialLaunchMode() &&
+        isAdmin() &&
         isValidId(counterId) &&
         isValidReceiptCounter(incoming(), counterId) &&
-        incoming().lastSequence == 1 &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
-        isValidId(counterId) &&
-        isValidReceiptCounter(incoming(), counterId) &&
-        incoming().counterId == existing().counterId &&
-        incoming().lastSequence == existing().lastSequence + 1 &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['lastSequence', 'updatedAt']);
-      allow delete: if false;
+        (resource == null
+          ? incoming().lastSequence == 1
+          : (
+              incoming().counterId == existing().counterId &&
+              incoming().lastSequence == existing().lastSequence + 1 &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['lastSequence', 'updatedAt'])
+            )
+        );
     }
 
     // 20. Permanent Order Receipts (Admin-Only, Linked 1-to-1 to Real Firebase Orders, Immutable Number & Totals)
     match /receipts/{receiptId} {
       allow get: if isValidId(receiptId) && isAdmin();
       allow list: if isBootstrappedAdmin();
-      allow create: if isAdmin() &&
+      allow create, update: if isAdmin() &&
         isValidId(receiptId) &&
-        isValidOrderReceipt(incoming(), receiptId) &&
-        incoming().issuedByAdminUid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
-        isValidId(receiptId) &&
-        incoming().paymentStatus in ['pending_collection', 'collected'] &&
-        isStringBetween(incoming().orderStatus, 2, 40) &&
-        isNonNegNumber(incoming().printCount, 100000) &&
-        isNonNegNumber(incoming().lastPrintedAtMs, 9999999999999) &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'paymentStatus', 'orderStatus', 'printCount', 'lastPrintedAtMs', 'updatedAt'
-        ]);
+        incoming().updatedAt == request.time && (
+          isOfficialLaunchMode()
+            ? (
+                resource == null
+                  ? (
+                      isValidOrderReceipt(incoming(), receiptId) &&
+                      incoming().issuedByAdminUid == request.auth.uid &&
+                      incoming().createdAt == request.time
+                    )
+                  : (
+                      incoming().paymentStatus in ['pending_collection', 'collected'] &&
+                      isStringBetween(incoming().orderStatus, 2, 40) &&
+                      isNonNegNumber(incoming().printCount, 100000) &&
+                      isNonNegNumber(incoming().lastPrintedAtMs, 9999999999999) &&
+                      incoming().diff(existing()).affectedKeys().hasOnly([
+                        'paymentStatus', 'orderStatus', 'printCount', 'lastPrintedAtMs', 'updatedAt'
+                      ])
+                    )
+              )
+            : (
+                resource != null &&
+                incoming().paymentStatus == existing().paymentStatus &&
+                incoming().orderStatus == existing().orderStatus &&
+                isNonNegNumber(incoming().printCount, 100000) &&
+                isNonNegNumber(incoming().lastPrintedAtMs, 9999999999999) &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['printCount', 'lastPrintedAtMs', 'updatedAt'])
+              )
+        );
       allow delete: if false;
     }
 
@@ -3018,23 +3082,25 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.customerId == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
+      allow create, update: if isVerifiedSignedIn() &&
         isValidId(tokenId) &&
         isValidCustomerFcmToken(incoming(), tokenId) &&
-        incoming().customerId == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isVerifiedSignedIn() &&
-        isValidId(tokenId) &&
-        isValidCustomerFcmToken(incoming(), tokenId) &&
-        incoming().tokenId == existing().tokenId &&
-        incoming().customerId == existing().customerId &&
-        existing().customerId == request.auth.uid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'token', 'platform', 'deviceLabel', 'appPackage', 'isActive', 'updatedAt'
-        ]);
+        incoming().updatedAt == request.time && (
+          resource == null
+            ? (
+                incoming().customerId == request.auth.uid &&
+                incoming().createdAt == request.time
+              )
+            : (
+                incoming().tokenId == existing().tokenId &&
+                incoming().customerId == existing().customerId &&
+                existing().customerId == request.auth.uid &&
+                incoming().createdAt == existing().createdAt &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'token', 'platform', 'deviceLabel', 'appPackage', 'isActive', 'updatedAt'
+                ])
+              )
+        );
       allow delete: if isVerifiedSignedIn() && isValidId(tokenId) && (
         isAdmin() ||
         existing().customerId == request.auth.uid
@@ -3051,31 +3117,15 @@ service cloud.firestore {
       allow list: if isBootstrappedAdmin() ||
         (resource.data.approvalStatus == 'APPROVED' && resource.data.isActive == true) ||
         (isVerifiedSignedIn() && resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedSignedIn() &&
-        isValidId(storeId) &&
+      allow create, update: if isValidId(storeId) &&
         isValidMarketplaceStore(incoming(), storeId) &&
-        incoming().ownerUid == request.auth.uid &&
-        incoming().approvalStatus == 'PENDING' &&
-        incoming().isActive == false &&
-        incoming().isOpen == false &&
-        incoming().temporaryClosure == false &&
-        incoming().isFeatured == false &&
-        incoming().featuredActive == false &&
-        incoming().ratingAverage == 0 &&
-        incoming().ratingCount == 0 &&
-        incoming().rejectionReason == '' &&
-        incoming().approvedByAdminUid == '' &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(storeId) &&
-        isValidMarketplaceStore(incoming(), storeId) &&
-        incoming().storeId == existing().storeId &&
-        incoming().ownerUid == existing().ownerUid &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          // Tier 1: Admin full governance (approve, reject, suspend, deactivate, reactivate, feature, edit)
           (
+            resource != null &&
             isAdmin() &&
+            incoming().storeId == existing().storeId &&
+            incoming().ownerUid == existing().ownerUid &&
+            incoming().createdAt == existing().createdAt &&
             (
               (incoming().approvalStatus == 'APPROVED' && incoming().isActive == true) ||
               (incoming().isFeatured == false && incoming().featuredActive == false)
@@ -3092,49 +3142,68 @@ service cloud.firestore {
               'updatedAt'
             ])
           ) ||
-          // Tier 2a: Approved active store owner editing their own storefront & open/closure status ONLY
           (
-            isVerifiedSignedIn() &&
-            existing().ownerUid == request.auth.uid &&
-            existing().approvalStatus == 'APPROVED' &&
-            existing().isActive == true &&
-            incoming().approvalStatus == existing().approvalStatus &&
-            incoming().isActive == existing().isActive &&
-            incoming().isFeatured == existing().isFeatured &&
-            incoming().featuredActive == existing().featuredActive &&
-            incoming().featuredPriority == existing().featuredPriority &&
-            incoming().ratingAverage == existing().ratingAverage &&
-            incoming().ratingCount == existing().ratingCount &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'name', 'description', 'category', 'specialties',
-              'barangay', 'streetAddress', 'completeAddress',
-              'latitude', 'longitude', 'mapAddress', 'pickupInstructions',
-              'ownerPhone', 'logoUrl', 'coverPhotoUrl', 'operatingHours',
-              'isOpen', 'temporaryClosure', 'temporaryClosureReason',
-              'updatedAt'
-            ])
-          ) ||
-          // Tier 2b: Pending store owner uploading requested business permit document
-          (
-            isVerifiedSignedIn() &&
-            existing().ownerUid == request.auth.uid &&
-            existing().approvalStatus == 'PENDING' &&
-            incoming().approvalStatus == 'PENDING' &&
-            incoming().isActive == false &&
-            incoming().isFeatured == false &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['businessPermitUrl', 'updatedAt'])
-          ) ||
-          // Tier 3: Customer submitting/updating their own review atomically updates store rating summary
-          (
-            isVerifiedSignedIn() &&
-            existing().approvalStatus == 'APPROVED' &&
-            existing().isActive == true &&
-            existsAfter(/databases/$(database)/documents/storeReviews/$('rev_' + storeId + '_' + request.auth.uid)) &&
-            incoming().ratingCount >= existing().ratingCount &&
-            incoming().ratingCount <= existing().ratingCount + 1 &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'ratingAverage', 'ratingCount', 'updatedAt'
-            ])
+            isVerifiedSignedIn() && (
+              resource == null
+                ? (
+                    incoming().ownerUid == request.auth.uid &&
+                    incoming().approvalStatus == 'PENDING' &&
+                    incoming().isActive == false &&
+                    incoming().isOpen == false &&
+                    incoming().temporaryClosure == false &&
+                    incoming().isFeatured == false &&
+                    incoming().featuredActive == false &&
+                    incoming().ratingAverage == 0 &&
+                    incoming().ratingCount == 0 &&
+                    incoming().rejectionReason == '' &&
+                    incoming().approvedByAdminUid == '' &&
+                    incoming().createdAt == request.time
+                  )
+                : (
+                    incoming().storeId == existing().storeId &&
+                    incoming().ownerUid == existing().ownerUid &&
+                    incoming().createdAt == existing().createdAt && (
+                      (
+                        existing().ownerUid == request.auth.uid &&
+                        existing().approvalStatus == 'APPROVED' &&
+                        existing().isActive == true &&
+                        incoming().approvalStatus == existing().approvalStatus &&
+                        incoming().isActive == existing().isActive &&
+                        incoming().isFeatured == existing().isFeatured &&
+                        incoming().featuredActive == existing().featuredActive &&
+                        incoming().featuredPriority == existing().featuredPriority &&
+                        incoming().ratingAverage == existing().ratingAverage &&
+                        incoming().ratingCount == existing().ratingCount &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'name', 'description', 'category', 'specialties',
+                          'barangay', 'streetAddress', 'completeAddress',
+                          'latitude', 'longitude', 'mapAddress', 'pickupInstructions',
+                          'ownerPhone', 'logoUrl', 'coverPhotoUrl', 'operatingHours',
+                          'isOpen', 'temporaryClosure', 'temporaryClosureReason',
+                          'updatedAt'
+                        ])
+                      ) ||
+                      (
+                        existing().ownerUid == request.auth.uid &&
+                        existing().approvalStatus == 'PENDING' &&
+                        incoming().approvalStatus == 'PENDING' &&
+                        incoming().isActive == false &&
+                        incoming().isFeatured == false &&
+                        incoming().diff(existing()).affectedKeys().hasOnly(['businessPermitUrl', 'updatedAt'])
+                      ) ||
+                      (
+                        existing().approvalStatus == 'APPROVED' &&
+                        existing().isActive == true &&
+                        existsAfter(/databases/$(database)/documents/storeReviews/$('rev_' + storeId + '_' + request.auth.uid)) &&
+                        incoming().ratingCount >= existing().ratingCount &&
+                        incoming().ratingCount <= existing().ratingCount + 1 &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'ratingAverage', 'ratingCount', 'updatedAt'
+                        ])
+                      )
+                    )
+                  )
+            )
           )
         );
       allow delete: if isAdmin() && isValidId(storeId);
@@ -3150,38 +3219,39 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.ownerUid == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
-        isValidId(applicationId) &&
-        isValidStoreApplication(incoming(), applicationId) &&
-        incoming().ownerUid == request.auth.uid &&
-        incoming().status == 'PENDING' &&
-        incoming().rejectionReason == '' &&
-        incoming().adminNotes == '' &&
-        incoming().additionalDocsRequest == '' &&
-        incoming().reviewedByAdminUid == '' &&
-        existsAfter(/databases/$(database)/documents/stores/$(incoming().storeId)) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(applicationId) &&
+      allow create, update: if isValidId(applicationId) &&
         isValidStoreApplication(incoming(), applicationId) &&
         incoming().updatedAt == request.time && (
-          // Tier 1: Admin reviewing application
           (
+            resource != null &&
             isAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'rejectionReason', 'adminNotes', 'additionalDocsRequest',
               'reviewedByAdminUid', 'reviewedAt', 'updatedAt'
             ])
           ) ||
-          // Tier 2: Applicant submitting additional requested documents
           (
-            isVerifiedSignedIn() &&
-            existing().ownerUid == request.auth.uid &&
-            existing().status == 'DOCS_REQUESTED' &&
-            incoming().status == 'PENDING' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'businessPermitUrl', 'additionalDocsResponseNote', 'status', 'updatedAt'
-            ])
+            isVerifiedSignedIn() && (
+              resource == null
+                ? (
+                    incoming().ownerUid == request.auth.uid &&
+                    incoming().status == 'PENDING' &&
+                    incoming().rejectionReason == '' &&
+                    incoming().adminNotes == '' &&
+                    incoming().additionalDocsRequest == '' &&
+                    incoming().reviewedByAdminUid == '' &&
+                    existsAfter(/databases/$(database)/documents/stores/$(incoming().storeId)) &&
+                    incoming().createdAt == request.time
+                  )
+                : (
+                    existing().ownerUid == request.auth.uid &&
+                    existing().status == 'DOCS_REQUESTED' &&
+                    incoming().status == 'PENDING' &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'businessPermitUrl', 'additionalDocsResponseNote', 'status', 'updatedAt'
+                    ])
+                  )
+            )
           )
         );
       allow delete: if false;
@@ -3191,30 +3261,23 @@ service cloud.firestore {
     match /products/{productId} {
       allow get: if isValidId(productId);
       allow list: if true;
-      allow create: if isValidId(productId) &&
+      allow create, update: if isValidId(productId) &&
         isValidVendorProduct(incoming(), productId) &&
-        incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
           (
-            incoming().ownerUid == request.auth.uid &&
-            isApprovedActiveStoreOwner(incoming().storeId)
+            (resource == null ? incoming().ownerUid : existing().ownerUid) == request.auth.uid &&
+            isApprovedActiveStoreOwner(resource == null ? incoming().storeId : existing().storeId)
           )
+        ) && (
+          resource == null
+            ? incoming().createdAt == request.time
+            : incoming().diff(existing()).affectedKeys().hasOnly([
+                'storeName', 'name', 'category', 'description', 'price', 'servingSize',
+                'imageUrl', 'isAvailable', 'isFeatured', 'sortOrder',
+                'customizationEnabled', 'customizationGroups', 'updatedAt'
+              ])
         );
-      allow update: if isValidId(productId) &&
-        isValidVendorProduct(incoming(), productId) &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            existing().ownerUid == request.auth.uid &&
-            isApprovedActiveStoreOwner(existing().storeId)
-          )
-        ) &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'storeName', 'name', 'category', 'description', 'price', 'servingSize',
-          'imageUrl', 'isAvailable', 'isFeatured', 'sortOrder',
-          'customizationEnabled', 'customizationGroups', 'updatedAt'
-        ]);
       allow delete: if isValidId(productId) && (
         isAdmin() ||
         (
@@ -3228,28 +3291,21 @@ service cloud.firestore {
     match /categories/{categoryId} {
       allow get: if isValidId(categoryId);
       allow list: if true;
-      allow create: if isValidId(categoryId) &&
+      allow create, update: if isValidId(categoryId) &&
         isValidVendorCategory(incoming(), categoryId) &&
-        incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
           (
-            incoming().ownerUid == request.auth.uid &&
-            isApprovedActiveStoreOwner(incoming().storeId)
+            (resource == null ? incoming().ownerUid : existing().ownerUid) == request.auth.uid &&
+            isApprovedActiveStoreOwner(resource == null ? incoming().storeId : existing().storeId)
           )
+        ) && (
+          resource == null
+            ? incoming().createdAt == request.time
+            : incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'sortOrder', 'isActive', 'updatedAt'
+              ])
         );
-      allow update: if isValidId(categoryId) &&
-        isValidVendorCategory(incoming(), categoryId) &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            existing().ownerUid == request.auth.uid &&
-            isApprovedActiveStoreOwner(existing().storeId)
-          )
-        ) &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'sortOrder', 'isActive', 'updatedAt'
-        ]);
       allow delete: if isValidId(categoryId) && (
         isAdmin() ||
         (
@@ -3263,22 +3319,24 @@ service cloud.firestore {
     match /storeReviews/{reviewId} {
       allow get: if isValidId(reviewId);
       allow list: if true;
-      allow create: if isVerifiedSignedIn() &&
+      allow create, update: if isVerifiedSignedIn() &&
         isValidId(reviewId) &&
         isValidStoreReview(incoming(), reviewId) &&
-        incoming().customerId == request.auth.uid &&
-        exists(/databases/$(database)/documents/stores/$(incoming().storeId)) &&
-        get(/databases/$(database)/documents/stores/$(incoming().storeId)).data.approvalStatus == 'APPROVED' &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isVerifiedSignedIn() &&
-        isValidId(reviewId) &&
-        isValidStoreReview(incoming(), reviewId) &&
-        existing().customerId == request.auth.uid &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'customerName', 'rating', 'comment', 'updatedAt'
-        ]);
+        incoming().updatedAt == request.time && (
+          resource == null
+            ? (
+                incoming().customerId == request.auth.uid &&
+                exists(/databases/$(database)/documents/stores/$(incoming().storeId)) &&
+                get(/databases/$(database)/documents/stores/$(incoming().storeId)).data.approvalStatus == 'APPROVED' &&
+                incoming().createdAt == request.time
+              )
+            : (
+                existing().customerId == request.auth.uid &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'customerName', 'rating', 'comment', 'updatedAt'
+                ])
+              )
+        );
       allow delete: if isValidId(reviewId) && isVerifiedSignedIn() && (
         isAdmin() ||
         existing().customerId == request.auth.uid
@@ -3295,60 +3353,70 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.recipientUid == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
+      allow create, update: if isVerifiedSignedIn() &&
         isValidId(notificationId) &&
-        isValidSellerNotification(incoming(), notificationId) &&
-        incoming().isRead == false &&
-        incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
+          resource == null
+            ? (
+                isValidSellerNotification(incoming(), notificationId) &&
+                incoming().isRead == false &&
+                incoming().createdAt == request.time
+              )
+            : (
+                incoming().isRead is bool &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt'])
+              )
+        ) && (
           isAdmin() ||
           (
-            incoming().type in ['new_order', 'order_cancelled', 'customer_message'] &&
-            incoming().recipientUid != request.auth.uid &&
-            isApprovedActiveStoreForOwner(incoming().storeId, incoming().recipientUid)
-          ) ||
-          (
-            incoming().type == 'seller_message' &&
-            incoming().recipientUid != request.auth.uid &&
-            'conversationId' in incoming() &&
-            isValidId(incoming().conversationId) &&
-            isApprovedActiveStoreForOwner(incoming().storeId, request.auth.uid) &&
-            isConversationAfterMatch(incoming().conversationId, incoming().storeId, incoming().recipientUid)
-          ) ||
-          (
-            incoming().type == 'withdrawal_submitted' &&
-            incoming().recipientUid == request.auth.uid &&
-            isApprovedActiveStoreForOwner(incoming().storeId, request.auth.uid)
-          ) ||
-          (
-            incoming().type == 'wallet_earnings' &&
-            incoming().relatedOrderId != '' &&
-            isValidDeliveredCollectedOrderForRider(incoming().relatedOrderId) &&
-            exists(/databases/$(database)/documents/walletTransactions/$('earn_' + incoming().relatedOrderId + '_' + incoming().recipientUid))
-          ) ||
-          (
-            incoming().type in [
-              'featured_activated', 'featured_expiring_24h', 'featured_expiring_1h',
-              'featured_expired', 'featured_renewed',
-              'cashin_submitted', 'wallet_transfer_completed'
-            ] &&
-            incoming().recipientUid == request.auth.uid &&
-            isApprovedActiveStoreOwner(incoming().storeId)
-          ) ||
-          (
-            incoming().type == 'order_status' &&
-            isActiveRider() &&
-            isValidId(incoming().relatedOrderId) &&
-            isAssignedRiderOrderFor(incoming().relatedOrderId, 'storeOwnerUid', incoming().recipientUid)
+            resource == null
+              ? (
+                  (
+                    incoming().recipientUid != request.auth.uid &&
+                    isApprovedActiveStoreForOwner(incoming().storeId, incoming().recipientUid) && (
+                      incoming().type == 'customer_message' ||
+                      (isOfficialLaunchMode() && incoming().type in ['new_order', 'order_cancelled'])
+                    )
+                  ) ||
+                  (
+                    isApprovedActiveStoreForOwner(incoming().storeId, request.auth.uid) && (
+                      (
+                        incoming().type == 'seller_message' &&
+                        incoming().recipientUid != request.auth.uid &&
+                        'conversationId' in incoming() &&
+                        isValidId(incoming().conversationId) &&
+                        isConversationAfterMatch(incoming().conversationId, incoming().storeId, incoming().recipientUid)
+                      ) ||
+                      (
+                        isOfficialLaunchMode() &&
+                        incoming().recipientUid == request.auth.uid &&
+                        incoming().type in [
+                          'withdrawal_submitted', 'featured_activated', 'featured_expiring_24h',
+                          'featured_expiring_1h', 'featured_expired', 'featured_renewed',
+                          'cashin_submitted', 'wallet_transfer_completed'
+                        ]
+                      )
+                    )
+                  ) ||
+                  (
+                    isOfficialLaunchMode() && (
+                      (
+                        incoming().type == 'wallet_earnings' &&
+                        incoming().relatedOrderId != '' &&
+                        isValidDeliveredCollectedOrderForRider(incoming().relatedOrderId) &&
+                        exists(/databases/$(database)/documents/walletTransactions/$('earn_' + incoming().relatedOrderId + '_' + incoming().recipientUid))
+                      ) ||
+                      (
+                        incoming().type == 'order_status' &&
+                        isActiveRider() &&
+                        isValidId(incoming().relatedOrderId) &&
+                        isAssignedRiderOrderFor(incoming().relatedOrderId, 'storeOwnerUid', incoming().recipientUid)
+                      )
+                    )
+                  )
+                )
+              : existing().recipientUid == request.auth.uid
           )
-        );
-      allow update: if isVerifiedSignedIn() &&
-        isValidId(notificationId) &&
-        incoming().isRead is bool &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt']) && (
-          isAdmin() ||
-          existing().recipientUid == request.auth.uid
         );
       allow delete: if isValidId(notificationId) && isVerifiedSignedIn() && (
         isAdmin() ||
@@ -3368,28 +3436,39 @@ service cloud.firestore {
         resource.data.customerId == request.auth.uid ||
         resource.data.storeOwnerUid == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
-        isValidId(messageId) &&
-        isValidStoreCustomerMessage(incoming(), messageId) &&
-        incoming().createdAt == request.time &&
-        exists(/databases/$(database)/documents/stores/$(incoming().storeId)) &&
-        get(/databases/$(database)/documents/stores/$(incoming().storeId)).data.ownerUid == incoming().storeOwnerUid && (
+      allow create, update: if isValidId(messageId) &&
+        isValidStoreCustomerMessage(incoming(), messageId) && (
           (
-            incoming().senderRole == 'customer' &&
-            incoming().customerId == request.auth.uid
+            resource != null &&
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['isRead'])
           ) ||
           (
-            incoming().senderRole == 'seller' &&
-            incoming().storeOwnerUid == request.auth.uid &&
-            isApprovedActiveStoreOwner(incoming().storeId)
+            isVerifiedSignedIn() && (
+              resource == null
+                ? (
+                    incoming().createdAt == request.time &&
+                    exists(/databases/$(database)/documents/stores/$(incoming().storeId)) &&
+                    get(/databases/$(database)/documents/stores/$(incoming().storeId)).data.ownerUid == incoming().storeOwnerUid && (
+                      (
+                        incoming().senderRole == 'customer' &&
+                        incoming().customerId == request.auth.uid
+                      ) ||
+                      (
+                        incoming().senderRole == 'seller' &&
+                        incoming().storeOwnerUid == request.auth.uid &&
+                        isApprovedActiveStoreOwner(incoming().storeId)
+                      )
+                    )
+                  )
+                : (
+                    incoming().diff(existing()).affectedKeys().hasOnly(['isRead']) && (
+                      (existing().senderRole == 'customer' && existing().storeOwnerUid == request.auth.uid) ||
+                      (existing().senderRole == 'seller' && existing().customerId == request.auth.uid)
+                    )
+                  )
+            )
           )
-        );
-      allow update: if isValidId(messageId) &&
-        isValidStoreCustomerMessage(incoming(), messageId) &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['isRead']) && (
-          isAdmin() ||
-          (isVerifiedSignedIn() && existing().senderRole == 'customer' && existing().storeOwnerUid == request.auth.uid) ||
-          (isVerifiedSignedIn() && existing().senderRole == 'seller' && existing().customerId == request.auth.uid)
         );
       allow delete: if false;
     }
@@ -3406,88 +3485,95 @@ service cloud.firestore {
         resource.data.customerId == request.auth.uid ||
         resource.data.storeOwnerUid == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
-        isValidId(conversationId) &&
+      allow create, update: if isValidId(conversationId) &&
         isValidStoreConversation(incoming(), conversationId) &&
-        incoming().customerId == request.auth.uid &&
-        incoming().lastMessageSenderUid == request.auth.uid &&
-        incoming().lastMessageSenderRole == 'customer' &&
-        incoming().unreadCustomerCount == 0 &&
-        incoming().unreadSellerCount <= 1 &&
-        incoming().status == 'open' &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        incoming().lastMessageAt == request.time &&
-        isApprovedActiveStoreForOwner(incoming().storeId, incoming().storeOwnerUid);
-      allow update: if isValidId(conversationId) &&
-        isValidStoreConversation(incoming(), conversationId) &&
-        incoming().conversationId == existing().conversationId &&
-        incoming().storeId == existing().storeId &&
-        incoming().storeOwnerUid == existing().storeOwnerUid &&
-        incoming().customerId == existing().customerId &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          // Tier 1: Admin moderation
           (
+            resource != null &&
             isAdmin() &&
+            incoming().conversationId == existing().conversationId &&
+            incoming().storeId == existing().storeId &&
+            incoming().storeOwnerUid == existing().storeOwnerUid &&
+            incoming().customerId == existing().customerId &&
+            incoming().createdAt == existing().createdAt &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'unreadCustomerCount', 'unreadSellerCount', 'updatedAt'
             ])
           ) ||
-          // Tier 2a: Customer sending a new message to an approved active store
           (
-            isVerifiedSignedIn() &&
-            existing().customerId == request.auth.uid &&
-            incoming().lastMessageSenderUid == request.auth.uid &&
-            incoming().lastMessageSenderRole == 'customer' &&
-            incoming().lastMessageAt == request.time &&
-            incoming().unreadCustomerCount == 0 &&
-            incoming().unreadSellerCount >= existing().unreadSellerCount &&
-            incoming().unreadSellerCount <= existing().unreadSellerCount + 1 &&
-            incoming().status == 'open' &&
-            isApprovedActiveStoreForOwner(existing().storeId, existing().storeOwnerUid) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'lastMessage', 'lastMessageSenderUid', 'lastMessageSenderRole',
-              'lastMessageAt', 'unreadCustomerCount', 'unreadSellerCount',
-              'relatedOrderId', 'customerName', 'customerPhotoUrl',
-              'storeName', 'storeLogoUrl', 'status', 'updatedAt'
-            ])
-          ) ||
-          // Tier 2b: Customer marking seller replies as read
-          (
-            isVerifiedSignedIn() &&
-            existing().customerId == request.auth.uid &&
-            incoming().unreadCustomerCount == 0 &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'unreadCustomerCount', 'updatedAt'
-            ])
-          ) ||
-          // Tier 2c: Approved active store seller replying to customer
-          (
-            isVerifiedSignedIn() &&
-            existing().storeOwnerUid == request.auth.uid &&
-            incoming().lastMessageSenderUid == request.auth.uid &&
-            incoming().lastMessageSenderRole == 'seller' &&
-            incoming().lastMessageAt == request.time &&
-            incoming().unreadSellerCount == 0 &&
-            incoming().unreadCustomerCount >= existing().unreadCustomerCount &&
-            incoming().unreadCustomerCount <= existing().unreadCustomerCount + 1 &&
-            incoming().status == 'open' &&
-            isApprovedActiveStoreForOwner(existing().storeId, request.auth.uid) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'lastMessage', 'lastMessageSenderUid', 'lastMessageSenderRole',
-              'lastMessageAt', 'unreadCustomerCount', 'unreadSellerCount',
-              'storeName', 'storeLogoUrl', 'status', 'updatedAt'
-            ])
-          ) ||
-          // Tier 2d: Store seller marking customer messages as read
-          (
-            isVerifiedSignedIn() &&
-            existing().storeOwnerUid == request.auth.uid &&
-            incoming().unreadSellerCount == 0 &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'unreadSellerCount', 'updatedAt'
-            ])
+            isVerifiedSignedIn() && (
+              resource == null
+                ? (
+                    incoming().customerId == request.auth.uid &&
+                    incoming().lastMessageSenderUid == request.auth.uid &&
+                    incoming().lastMessageSenderRole == 'customer' &&
+                    incoming().unreadCustomerCount == 0 &&
+                    incoming().unreadSellerCount <= 1 &&
+                    incoming().status == 'open' &&
+                    incoming().createdAt == request.time &&
+                    incoming().lastMessageAt == request.time &&
+                    isApprovedActiveStoreForOwner(incoming().storeId, incoming().storeOwnerUid)
+                  )
+                : (
+                    incoming().conversationId == existing().conversationId &&
+                    incoming().storeId == existing().storeId &&
+                    incoming().storeOwnerUid == existing().storeOwnerUid &&
+                    incoming().customerId == existing().customerId &&
+                    incoming().createdAt == existing().createdAt && (
+                      (
+                        existing().customerId == request.auth.uid && (
+                          (
+                            incoming().lastMessageSenderUid == request.auth.uid &&
+                            incoming().lastMessageSenderRole == 'customer' &&
+                            incoming().lastMessageAt == request.time &&
+                            incoming().unreadCustomerCount == 0 &&
+                            incoming().unreadSellerCount >= existing().unreadSellerCount &&
+                            incoming().unreadSellerCount <= existing().unreadSellerCount + 1 &&
+                            incoming().status == 'open' &&
+                            isApprovedActiveStoreForOwner(existing().storeId, existing().storeOwnerUid) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'lastMessage', 'lastMessageSenderUid', 'lastMessageSenderRole',
+                              'lastMessageAt', 'unreadCustomerCount', 'unreadSellerCount',
+                              'relatedOrderId', 'customerName', 'customerPhotoUrl',
+                              'storeName', 'storeLogoUrl', 'status', 'updatedAt'
+                            ])
+                          ) ||
+                          (
+                            incoming().unreadCustomerCount == 0 &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'unreadCustomerCount', 'updatedAt'
+                            ])
+                          )
+                        )
+                      ) ||
+                      (
+                        existing().storeOwnerUid == request.auth.uid && (
+                          (
+                            incoming().lastMessageSenderUid == request.auth.uid &&
+                            incoming().lastMessageSenderRole == 'seller' &&
+                            incoming().lastMessageAt == request.time &&
+                            incoming().unreadSellerCount == 0 &&
+                            incoming().unreadCustomerCount >= existing().unreadCustomerCount &&
+                            incoming().unreadCustomerCount <= existing().unreadCustomerCount + 1 &&
+                            incoming().status == 'open' &&
+                            isApprovedActiveStoreForOwner(existing().storeId, request.auth.uid) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'lastMessage', 'lastMessageSenderUid', 'lastMessageSenderRole',
+                              'lastMessageAt', 'unreadCustomerCount', 'unreadSellerCount',
+                              'storeName', 'storeLogoUrl', 'status', 'updatedAt'
+                            ])
+                          ) ||
+                          (
+                            incoming().unreadSellerCount == 0 &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'unreadSellerCount', 'updatedAt'
+                            ])
+                          )
+                        )
+                      )
+                    )
+                  )
+            )
           )
         );
       allow delete: if false;
@@ -3505,50 +3591,57 @@ service cloud.firestore {
         resource.data.customerId == request.auth.uid ||
         resource.data.storeOwnerUid == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
-        isValidId(messageId) &&
-        isValidStoreMessage(incoming(), messageId) &&
-        incoming().senderUid == request.auth.uid &&
-        incoming().deliveryStatus == 'sent' &&
-        incoming().isRead == false &&
-        incoming().deliveredAtMs == 0 &&
-        incoming().readAtMs == 0 &&
-        incoming().createdAt == request.time &&
-        existsAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)) &&
-        isApprovedActiveStoreForOwner(incoming().storeId, incoming().storeOwnerUid) && (
+      allow create, update: if isValidId(messageId) &&
+        isValidStoreMessage(incoming(), messageId) && (
           (
-            incoming().senderRole == 'customer' &&
-            incoming().customerId == request.auth.uid &&
-            incoming().recipientUid == incoming().storeOwnerUid
+            resource != null &&
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'deliveryStatus', 'isRead', 'deliveredAtMs', 'readAtMs'
+            ])
           ) ||
           (
-            incoming().senderRole == 'seller' &&
-            incoming().storeOwnerUid == request.auth.uid &&
-            incoming().recipientUid == incoming().customerId
-          )
-        );
-      allow update: if isValidId(messageId) &&
-        isValidStoreMessage(incoming(), messageId) &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'deliveryStatus', 'isRead', 'deliveredAtMs', 'readAtMs'
-        ]) && (
-          isAdmin() ||
-          (
-            isVerifiedSignedIn() &&
-            existing().recipientUid == request.auth.uid && (
-              // Mark delivered (cannot revert a read message back to delivered)
-              (
-                existing().isRead == false &&
-                incoming().isRead == false &&
-                incoming().deliveryStatus == 'delivered' &&
-                incoming().deliveredAtMs > 0
-              ) ||
-              // Mark read
-              (
-                incoming().isRead == true &&
-                incoming().deliveryStatus == 'read' &&
-                incoming().readAtMs > 0
-              )
+            isVerifiedSignedIn() && (
+              resource == null
+                ? (
+                    incoming().senderUid == request.auth.uid &&
+                    incoming().deliveryStatus == 'sent' &&
+                    incoming().isRead == false &&
+                    incoming().deliveredAtMs == 0 &&
+                    incoming().readAtMs == 0 &&
+                    incoming().createdAt == request.time &&
+                    existsAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)) &&
+                    isApprovedActiveStoreForOwner(incoming().storeId, incoming().storeOwnerUid) && (
+                      (
+                        incoming().senderRole == 'customer' &&
+                        incoming().customerId == request.auth.uid &&
+                        incoming().recipientUid == incoming().storeOwnerUid
+                      ) ||
+                      (
+                        incoming().senderRole == 'seller' &&
+                        incoming().storeOwnerUid == request.auth.uid &&
+                        incoming().recipientUid == incoming().customerId
+                      )
+                    )
+                  )
+                : (
+                    existing().recipientUid == request.auth.uid &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'deliveryStatus', 'isRead', 'deliveredAtMs', 'readAtMs'
+                    ]) && (
+                      (
+                        existing().isRead == false &&
+                        incoming().isRead == false &&
+                        incoming().deliveryStatus == 'delivered' &&
+                        incoming().deliveredAtMs > 0
+                      ) ||
+                      (
+                        incoming().isRead == true &&
+                        incoming().deliveryStatus == 'read' &&
+                        incoming().readAtMs > 0
+                      )
+                    )
+                  )
             )
           )
         );
@@ -3568,31 +3661,39 @@ service cloud.firestore {
         resource.data.customerId == request.auth.uid ||
         resource.data.storeOwnerUid == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
-        isValidId(participantId) &&
+      allow create, update: if isValidId(participantId) &&
         isValidMessageParticipant(incoming(), participantId) &&
-        incoming().joinedAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (
-          request.auth.uid == incoming().customerId ||
-          request.auth.uid == incoming().storeOwnerUid
-        ) &&
-        existsAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)) &&
-        getAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.storeId == incoming().storeId &&
-        getAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.customerId == incoming().customerId &&
-        getAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.storeOwnerUid == incoming().storeOwnerUid;
-      allow update: if isValidId(participantId) &&
-        isValidMessageParticipant(incoming(), participantId) &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'displayName', 'avatarUrl', 'unreadCount', 'lastReadAtMs', 'updatedAt'
-        ]) && (
-          isAdmin() ||
+        incoming().updatedAt == request.time && (
           (
-            isVerifiedSignedIn() &&
-            (
-              existing().customerId == request.auth.uid ||
-              existing().storeOwnerUid == request.auth.uid
+            resource != null &&
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'avatarUrl', 'unreadCount', 'lastReadAtMs', 'updatedAt'
+            ])
+          ) ||
+          (
+            isVerifiedSignedIn() && (
+              resource == null
+                ? (
+                    incoming().joinedAt == request.time &&
+                    (
+                      request.auth.uid == incoming().customerId ||
+                      request.auth.uid == incoming().storeOwnerUid
+                    ) &&
+                    existsAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)) &&
+                    getAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.storeId == incoming().storeId &&
+                    getAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.customerId == incoming().customerId &&
+                    getAfter(/databases/$(database)/documents/conversations/$(incoming().conversationId)).data.storeOwnerUid == incoming().storeOwnerUid
+                  )
+                : (
+                    (
+                      existing().customerId == request.auth.uid ||
+                      existing().storeOwnerUid == request.auth.uid
+                    ) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'displayName', 'avatarUrl', 'unreadCount', 'lastReadAtMs', 'updatedAt'
+                    ])
+                  )
             )
           )
         );
@@ -3610,38 +3711,55 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.sellerUid == request.auth.uid
       );
-      allow create: if isValidId(sellerUid) &&
+      allow create, update: if isValidId(sellerUid) &&
         isValidSellerWallet(incoming(), sellerUid) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          isAtomicRiderWalletCredit(incoming(), incoming(), sellerUid, true)
-        );
-      allow update: if isValidId(sellerUid) &&
-        isValidSellerWallet(incoming(), sellerUid) &&
-        incoming().sellerUid == existing().sellerUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'topUpBalance', 'totalPromoSpent', 'lastTransactionId', 'updatedAt'
-            ]) &&
-            isAtomicSellerFeaturedFeeDebit(incoming(), existing(), sellerUid)
-          ) ||
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'availableBalance', 'topUpBalance', 'lastTransactionId', 'updatedAt'
-            ]) &&
-            isAtomicSellerEarningToTopUpTransfer(incoming(), existing(), sellerUid)
-          ) ||
-          isAdmin() ||
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'availableBalance', 'totalEarnings', 'totalCommissionPaid',
-              'lastTransactionId', 'updatedAt'
-            ]) &&
-            isAtomicRiderWalletCredit(incoming(), existing(), sellerUid, false)
-          )
+        incoming().updatedAt == request.time &&
+        (
+          resource == null
+            ? incoming().createdAt == request.time
+            : (incoming().sellerUid == existing().sellerUid && incoming().createdAt == existing().createdAt)
+        ) && (
+          isAdmin()
+            ? (
+                (resource == null
+                  ? isZeroBalanceWallet(incoming())
+                  : incoming().diff(existing()).affectedKeys().hasOnly([
+                      'walletStatus', 'suspensionReason', 'storeName', 'sellerName', 'sellerEmail', 'updatedAt'
+                    ])
+                ) ||
+                isOfficialLaunchMode()
+              )
+            : (
+                isVerifiedSignedIn() &&
+                isOfficialLaunchMode() && (
+                  (
+                    (
+                      resource == null ||
+                      incoming().diff(existing()).affectedKeys().hasOnly([
+                        'availableBalance', 'totalEarnings', 'totalCommissionPaid',
+                        'lastTransactionId', 'updatedAt'
+                      ])
+                    ) &&
+                    isAtomicRiderWalletCredit(incoming(), resource == null ? incoming() : existing(), sellerUid, resource == null)
+                  ) ||
+                  (
+                    resource != null && (
+                      (
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'topUpBalance', 'totalPromoSpent', 'lastTransactionId', 'updatedAt'
+                        ]) &&
+                        isAtomicSellerFeaturedFeeDebit(incoming(), existing(), sellerUid)
+                      ) ||
+                      (
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'availableBalance', 'topUpBalance', 'lastTransactionId', 'updatedAt'
+                        ]) &&
+                        isAtomicSellerEarningToTopUpTransfer(incoming(), existing(), sellerUid)
+                      )
+                    )
+                  )
+                )
+              )
         );
       allow delete: if false;
     }
@@ -3653,58 +3771,54 @@ service cloud.firestore {
         isOwner(sellerUid)
       );
       allow list: if isBootstrappedAdmin();
-      allow create: if isValidId(sellerUid) &&
+      allow create, update: if isValidId(sellerUid) &&
         isValidSellerPayoutAccount(incoming(), sellerUid) &&
-        incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
           isAdmin() ||
           (
             isOwner(sellerUid) &&
-            isApprovedActiveStoreForOwner(incoming().storeId, request.auth.uid) &&
-            incoming().kycStatus in ['not_submitted', 'pending'] &&
-            (incoming().kycStatus == 'not_submitted' || incoming().kycDocumentUrl != '') &&
-            incoming().kycRejectionReason == '' &&
-            incoming().kycReviewedByAdminUid == '' &&
-            (!('kycReviewedAt' in incoming()) || incoming().kycReviewedAt == null)
-          )
-        );
-      allow update: if isValidId(sellerUid) &&
-        isValidSellerPayoutAccount(incoming(), sellerUid) &&
-        incoming().sellerUid == existing().sellerUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            isOwner(sellerUid) &&
-            isApprovedActiveStoreForOwner(existing().storeId, request.auth.uid) &&
-            incoming().storeId == existing().storeId &&
-            incoming().kycReviewedByAdminUid == existing().kycReviewedByAdminUid &&
-            incoming().kycRejectionReason == existing().kycRejectionReason &&
-            (
-              (
-                existing().kycStatus == 'verified' &&
-                incoming().kycStatus == 'verified' &&
-                incoming().kycDocumentType == existing().kycDocumentType &&
-                incoming().kycDocumentUrl == existing().kycDocumentUrl &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'storeName', 'defaultMethod', 'gcashNumber', 'gcashAccountName',
-                  'bankName', 'bankAccountNumber', 'bankAccountName', 'updatedAt'
-                ])
-              ) ||
-              (
-                existing().kycStatus != 'verified' &&
-                (
-                  incoming().kycStatus == existing().kycStatus ||
-                  (incoming().kycStatus == 'pending' && incoming().kycDocumentUrl != '')
-                ) &&
-                incoming().kycStatus != 'verified' &&
-                (incoming().kycStatus != 'rejected' || existing().kycStatus == 'rejected') &&
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'storeName', 'defaultMethod', 'gcashNumber', 'gcashAccountName',
-                  'bankName', 'bankAccountNumber', 'bankAccountName',
-                  'kycDocumentType', 'kycDocumentUrl', 'kycStatus', 'kycSubmittedAt', 'updatedAt'
-                ])
-              )
+            isApprovedActiveStoreForOwner((resource == null ? incoming().storeId : existing().storeId), request.auth.uid) && (
+              resource == null
+                ? (
+                    incoming().createdAt == request.time &&
+                    incoming().kycStatus in ['not_submitted', 'pending'] &&
+                    (incoming().kycStatus == 'not_submitted' || incoming().kycDocumentUrl != '') &&
+                    incoming().kycRejectionReason == '' &&
+                    incoming().kycReviewedByAdminUid == '' &&
+                    (!('kycReviewedAt' in incoming()) || incoming().kycReviewedAt == null)
+                  )
+                : (
+                    incoming().sellerUid == existing().sellerUid &&
+                    incoming().createdAt == existing().createdAt &&
+                    incoming().storeId == existing().storeId &&
+                    incoming().kycReviewedByAdminUid == existing().kycReviewedByAdminUid &&
+                    incoming().kycRejectionReason == existing().kycRejectionReason && (
+                      (
+                        existing().kycStatus == 'verified' &&
+                        incoming().kycStatus == 'verified' &&
+                        incoming().kycDocumentType == existing().kycDocumentType &&
+                        incoming().kycDocumentUrl == existing().kycDocumentUrl &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'storeName', 'defaultMethod', 'gcashNumber', 'gcashAccountName',
+                          'bankName', 'bankAccountNumber', 'bankAccountName', 'updatedAt'
+                        ])
+                      ) ||
+                      (
+                        existing().kycStatus != 'verified' &&
+                        (
+                          incoming().kycStatus == existing().kycStatus ||
+                          (incoming().kycStatus == 'pending' && incoming().kycDocumentUrl != '')
+                        ) &&
+                        incoming().kycStatus != 'verified' &&
+                        (incoming().kycStatus != 'rejected' || existing().kycStatus == 'rejected') &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'storeName', 'defaultMethod', 'gcashNumber', 'gcashAccountName',
+                          'bankName', 'bankAccountNumber', 'bankAccountName',
+                          'kycDocumentType', 'kycDocumentUrl', 'kycStatus', 'kycSubmittedAt', 'updatedAt'
+                        ])
+                      )
+                    )
+                  )
             )
           )
         );
@@ -3723,7 +3837,9 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.sellerUid == request.auth.uid
       );
-      allow create: if isValidId(transactionId) &&
+      allow create: if isOfficialLaunchMode() &&
+        isVerifiedSignedIn() &&
+        isValidId(transactionId) &&
         isValidWalletTransaction(incoming(), transactionId) &&
         incoming().createdAt == request.time && (
           isValidSellerFeaturedWalletTxCreate(incoming(), transactionId) ||
@@ -3731,8 +3847,7 @@ service cloud.firestore {
           isAdmin() ||
           isValidRiderWalletTransactionCreate(incoming(), transactionId)
         );
-      allow update: if false;
-      allow delete: if false;
+      allow update, delete: if false;
     }
 
     // 35. Seller Withdrawal Requests (Seller Pending Create Only; Strict Admin Two-Stage Governance)
@@ -3745,26 +3860,32 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.sellerUid == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
+      allow create, update: if isOfficialLaunchMode() &&
         isValidId(requestId) &&
         isValidWithdrawalRequest(incoming(), requestId) &&
-        incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
-          canSellerCreateVerifiedWithdrawal(request.auth.uid, incoming())
+          isAdmin()
+            ? (
+                resource == null
+                  ? incoming().createdAt == request.time
+                  : (
+                      incoming().requestId == existing().requestId &&
+                      incoming().sellerUid == existing().sellerUid &&
+                      incoming().storeId == existing().storeId &&
+                      incoming().requestedAmount == existing().requestedAmount &&
+                      incoming().withdrawalMethod == existing().withdrawalMethod &&
+                      incoming().accountNumber == existing().accountNumber &&
+                      incoming().createdAt == existing().createdAt &&
+                      isValidWithdrawalStatusTransition(existing().status, incoming().status, incoming())
+                    )
+              )
+            : (
+                resource == null &&
+                isVerifiedSignedIn() &&
+                incoming().createdAt == request.time &&
+                canSellerCreateVerifiedWithdrawal(request.auth.uid, incoming())
+              )
         );
-      allow update: if isAdmin() &&
-        isValidId(requestId) &&
-        isValidWithdrawalRequest(incoming(), requestId) &&
-        incoming().requestId == existing().requestId &&
-        incoming().sellerUid == existing().sellerUid &&
-        incoming().storeId == existing().storeId &&
-        incoming().requestedAmount == existing().requestedAmount &&
-        incoming().withdrawalMethod == existing().withdrawalMethod &&
-        incoming().accountNumber == existing().accountNumber &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        isValidWithdrawalStatusTransition(existing().status, incoming().status, incoming());
       allow delete: if false;
     }
 
@@ -3772,15 +3893,11 @@ service cloud.firestore {
     match /walletSettings/{settingId} {
       allow get: if settingId == 'default' && isVerifiedSignedIn();
       allow list: if isBootstrappedAdmin();
-      allow create: if isAdmin() &&
+      allow create, update: if isAdmin() &&
         settingId == 'default' &&
         isValidWalletSettings(incoming(), settingId) &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
-        settingId == 'default' &&
-        isValidWalletSettings(incoming(), settingId) &&
-        incoming().settingId == existing().settingId &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (resource == null || incoming().settingId == existing().settingId);
       allow delete: if false;
     }
 
@@ -3793,8 +3910,7 @@ service cloud.firestore {
         isValidWalletAuditLog(incoming(), logId) &&
         incoming().adminUid == request.auth.uid &&
         incoming().createdAt == request.time;
-      allow update: if false;
-      allow delete: if false;
+      allow update, delete: if false;
     }
 
     // 38. Per-Seller Commission Configuration (Strictly Admin-Writable; Sellers Read Own Only)
@@ -3808,19 +3924,14 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.sellerUid == request.auth.uid
       );
-      allow create: if isAdmin() &&
+      allow create, update: if isAdmin() &&
         isValidId(sellerUid) &&
         isValidSellerCommissionConfig(incoming(), sellerUid) &&
         incoming().updatedByAdminUid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
-        isValidId(sellerUid) &&
-        isValidSellerCommissionConfig(incoming(), sellerUid) &&
-        incoming().sellerUid == existing().sellerUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedByAdminUid == request.auth.uid &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (resource == null
+          ? incoming().createdAt == request.time
+          : (incoming().sellerUid == existing().sellerUid && incoming().createdAt == existing().createdAt));
       allow delete: if false;
     }
 
@@ -3835,31 +3946,26 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.sellerUid == request.auth.uid
       );
-      allow create: if isValidId(commissionId) &&
+      allow create: if isOfficialLaunchMode() &&
+        isValidId(commissionId) &&
         isValidCommissionTransaction(incoming(), commissionId) &&
         incoming().createdAt == request.time && (
           isAdmin() ||
           isValidRiderCommissionTransactionCreate(incoming(), commissionId)
         );
-      allow update: if false;
-      allow delete: if false;
+      allow update, delete: if false;
     }
 
     // 40. Featured Menu Settings (Admin-Configurable Paid Slot Price & Limits; Public Read)
     match /featuredMenuSettings/{settingId} {
       allow get: if settingId == 'default';
       allow list: if isBootstrappedAdmin();
-      allow create: if isAdmin() &&
+      allow create, update: if isAdmin() &&
         settingId == 'default' &&
         isValidFeaturedMenuSettings(incoming(), settingId) &&
         incoming().updatedByAdminUid == request.auth.uid &&
-        incoming().updatedAt == request.time;
-      allow update: if isAdmin() &&
-        settingId == 'default' &&
-        isValidFeaturedMenuSettings(incoming(), settingId) &&
-        incoming().settingId == existing().settingId &&
-        incoming().updatedByAdminUid == request.auth.uid &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (resource == null || incoming().settingId == existing().settingId);
       allow delete: if false;
     }
 
@@ -3867,61 +3973,83 @@ service cloud.firestore {
     match /featuredDishes/{featuredId} {
       allow get: if isValidId(featuredId);
       allow list: if true;
-      allow create: if isValidId(featuredId) &&
+      allow create, update: if isValidId(featuredId) &&
         isValidFeaturedDish(incoming(), featuredId) &&
-        incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
-          isValidSellerFreeFeaturedDishWrite(incoming(), featuredId) ||
-          isValidSellerPaidFeaturedDishAtomicWrite(incoming(), featuredId) ||
           isAdmin()
-        );
-      allow update: if isValidId(featuredId) &&
-        isValidFeaturedDish(incoming(), featuredId) &&
-        incoming().featuredId == existing().featuredId &&
-        incoming().sellerUid == existing().sellerUid &&
-        incoming().storeId == existing().storeId &&
-        incoming().slotType == existing().slotType &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          (
-            existing().status in ['approved', 'removed'] &&
-            existing().slotType == 'free' &&
-            incoming().feePaid == 0 &&
-            incoming().paymentId == '' &&
-            isValidSellerFreeFeaturedDishWrite(incoming(), featuredId)
-          ) ||
-          (
-            existing().slotType == 'paid' &&
-            incoming().productId == existing().productId &&
-            isValidSellerPaidFeaturedDishAtomicWrite(incoming(), featuredId)
-          ) ||
-          (
-            isVerifiedSignedIn() &&
-            existing().sellerUid == request.auth.uid &&
-            existing().slotType == 'paid' &&
-            'expiresAt' in existing() &&
-            existing().expiresAt is timestamp &&
-            request.time >= existing().expiresAt &&
-            incoming().subscriptionStatus == 'expired' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['subscriptionStatus', 'updatedAt'])
-          ) ||
-          (
-            isVerifiedSignedIn() &&
-            existing().sellerUid == request.auth.uid &&
-            existing().status == 'approved' &&
-            incoming().status == existing().status &&
-            incoming().productId == existing().productId &&
-            incoming().feePaid == existing().feePaid &&
-            incoming().paymentId == existing().paymentId &&
-            incoming().moderationReason == existing().moderationReason &&
-            incoming().moderatedByAdminUid == existing().moderatedByAdminUid &&
-            isApprovedActiveStoreOwner(existing().storeId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'storeName', 'dishName', 'category', 'description', 'price',
-              'servingSize', 'imageUrl', 'isAvailable', 'updatedAt'
-            ])
-          ) ||
-          isAdmin()
+            ? (
+                resource == null
+                  ? (incoming().createdAt == request.time && (incoming().slotType == 'free' || isOfficialLaunchMode()))
+                  : (
+                      incoming().featuredId == existing().featuredId &&
+                      incoming().sellerUid == existing().sellerUid &&
+                      incoming().storeId == existing().storeId &&
+                      incoming().slotType == existing().slotType &&
+                      incoming().createdAt == existing().createdAt
+                    )
+              )
+            : (
+                isVerifiedSignedIn() &&
+                (
+                  resource == null
+                    ? incoming().createdAt == request.time
+                    : (
+                        incoming().featuredId == existing().featuredId &&
+                        incoming().sellerUid == existing().sellerUid &&
+                        incoming().storeId == existing().storeId &&
+                        incoming().slotType == existing().slotType &&
+                        incoming().createdAt == existing().createdAt
+                      )
+                ) && (
+                  (
+                    (
+                      resource == null ||
+                      (
+                        existing().status in ['approved', 'removed'] &&
+                        existing().slotType == 'free' &&
+                        incoming().feePaid == 0 &&
+                        incoming().paymentId == ''
+                      )
+                    ) &&
+                    isValidSellerFreeFeaturedDishWrite(incoming(), featuredId)
+                  ) ||
+                  (
+                    isOfficialLaunchMode() &&
+                    (
+                      resource == null ||
+                      (existing().slotType == 'paid' && incoming().productId == existing().productId)
+                    ) &&
+                    isValidSellerPaidFeaturedDishAtomicWrite(incoming(), featuredId)
+                  ) ||
+                  (
+                    resource != null &&
+                    existing().sellerUid == request.auth.uid && (
+                      (
+                        existing().slotType == 'paid' &&
+                        'expiresAt' in existing() &&
+                        existing().expiresAt is timestamp &&
+                        request.time >= existing().expiresAt &&
+                        incoming().subscriptionStatus == 'expired' &&
+                        incoming().diff(existing()).affectedKeys().hasOnly(['subscriptionStatus', 'updatedAt'])
+                      ) ||
+                      (
+                        existing().status == 'approved' &&
+                        incoming().status == existing().status &&
+                        incoming().productId == existing().productId &&
+                        incoming().feePaid == existing().feePaid &&
+                        incoming().paymentId == existing().paymentId &&
+                        incoming().moderationReason == existing().moderationReason &&
+                        incoming().moderatedByAdminUid == existing().moderatedByAdminUid &&
+                        isApprovedActiveStoreOwner(existing().storeId) &&
+                        incoming().diff(existing()).affectedKeys().hasOnly([
+                          'storeName', 'dishName', 'category', 'description', 'price',
+                          'servingSize', 'imageUrl', 'isAvailable', 'updatedAt'
+                        ])
+                      )
+                    )
+                  )
+                )
+              )
         );
       allow delete: if isValidId(featuredId) && isVerifiedSignedIn() && (
         (
@@ -3943,46 +4071,50 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.sellerUid == request.auth.uid
       );
-      allow create: if isValidId(subscriptionId) &&
+      allow create, update: if isValidId(subscriptionId) &&
         isValidFeaturedDishSubscription(incoming(), subscriptionId) &&
-        incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
-          isValidSellerFeaturedSubscriptionCreate(incoming(), subscriptionId) ||
-          isAdmin()
-        );
-      allow update: if isValidId(subscriptionId) &&
-        isValidFeaturedDishSubscription(incoming(), subscriptionId) &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'notified24hSent', 'notified1hSent', 'notifiedExpiredSent', 'updatedAt'
-        ]) &&
-        incoming().updatedAt == request.time && (
-          (
-            isVerifiedSignedIn() &&
-            existing().sellerUid == request.auth.uid &&
-            existing().status == 'active' && (
-              (
-                incoming().status == 'renewed' &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
-                getAfter(/databases/$(database)/documents/featuredDishes/$(existing().featuredId)).data.activeSubscriptionId != subscriptionId
-              ) ||
-              (
-                request.time >= existing().expiresAt &&
-                incoming().status == 'expired' &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notifiedExpiredSent', 'updatedAt'])
-              ) ||
-              (
-                existing().notified24hSent == false &&
-                incoming().notified24hSent == true &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['notified24hSent', 'updatedAt'])
-              ) ||
-              (
-                existing().notified1hSent == false &&
-                incoming().notified1hSent == true &&
-                incoming().diff(existing()).affectedKeys().hasOnly(['notified1hSent', 'updatedAt'])
+          resource == null
+            ? (
+                isOfficialLaunchMode() &&
+                incoming().createdAt == request.time && (
+                  isAdmin() ||
+                  (isVerifiedSignedIn() && isValidSellerFeaturedSubscriptionCreate(incoming(), subscriptionId))
+                )
               )
-            )
-          ) ||
-          isAdmin()
+            : (
+                isAdmin()
+                  ? incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'notified24hSent', 'notified1hSent', 'notifiedExpiredSent', 'updatedAt'
+                    ])
+                  : (
+                      isVerifiedSignedIn() &&
+                      existing().sellerUid == request.auth.uid &&
+                      existing().status == 'active' && (
+                        (
+                          isOfficialLaunchMode() &&
+                          incoming().status == 'renewed' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                          getAfter(/databases/$(database)/documents/featuredDishes/$(existing().featuredId)).data.activeSubscriptionId != subscriptionId
+                        ) ||
+                        (
+                          request.time >= existing().expiresAt &&
+                          incoming().status == 'expired' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notifiedExpiredSent', 'updatedAt'])
+                        ) ||
+                        (
+                          existing().notified24hSent == false &&
+                          incoming().notified24hSent == true &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['notified24hSent', 'updatedAt'])
+                        ) ||
+                        (
+                          existing().notified1hSent == false &&
+                          incoming().notified1hSent == true &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['notified1hSent', 'updatedAt'])
+                        )
+                      )
+                    )
+              )
         );
       allow delete: if false;
     }
@@ -3998,14 +4130,15 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.sellerUid == request.auth.uid
       );
-      allow create: if isValidId(paymentId) &&
+      allow create: if isOfficialLaunchMode() &&
+        isVerifiedSignedIn() &&
+        isValidId(paymentId) &&
         isValidFeaturedMenuPayment(incoming(), paymentId) &&
         incoming().createdAt == request.time && (
           isValidSellerFeaturedPaymentCreate(incoming(), paymentId) ||
           isAdmin()
         );
-      allow update: if false;
-      allow delete: if false;
+      allow update, delete: if false;
     }
 
     // 44. Official Admin GCash Payment Settings (Verified Signed-In Read; Admin-Only Write)
@@ -4030,45 +4163,49 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.sellerUid == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
+      allow create, update: if isOfficialLaunchMode() &&
         isValidId(requestId) &&
         isValidCashInRequest(incoming(), requestId) &&
-        incoming().createdAt == request.time &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
-          (
-            incoming().sellerUid == request.auth.uid &&
-            incoming().status == 'pending_verification' &&
-            incoming().verifiedByAdminUid == '' &&
-            incoming().walletTransactionId == '' &&
-            incoming().rejectionReason == '' &&
-            incoming().adminNote == '' &&
-            isApprovedActiveStoreOwner(incoming().storeId)
-          )
-        );
-      allow update: if isAdmin() &&
-        isValidId(requestId) &&
-        isValidCashInRequest(incoming(), requestId) &&
-        existing().status == 'pending_verification' &&
-        incoming().requestId == existing().requestId &&
-        incoming().sellerUid == existing().sellerUid &&
-        incoming().storeId == existing().storeId &&
-        incoming().requestedAmount == existing().requestedAmount &&
-        incoming().gcashReferenceNumber == existing().gcashReferenceNumber &&
-        incoming().proofImageUrl == existing().proofImageUrl &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().verifiedByAdminUid == request.auth.uid && (
-          (
-            incoming().status == 'approved' &&
-            incoming().walletTransactionId == 'cin_' + requestId &&
-            existsAfter(/databases/$(database)/documents/walletTransactions/$('cin_' + requestId))
-          ) ||
-          (
-            incoming().status == 'rejected' &&
-            incoming().walletTransactionId == '' &&
-            isStringBetween(incoming().rejectionReason, 4, 300)
-          )
+          isAdmin()
+            ? (
+                resource == null
+                  ? incoming().createdAt == request.time
+                  : (
+                      existing().status == 'pending_verification' &&
+                      incoming().requestId == existing().requestId &&
+                      incoming().sellerUid == existing().sellerUid &&
+                      incoming().storeId == existing().storeId &&
+                      incoming().requestedAmount == existing().requestedAmount &&
+                      incoming().gcashReferenceNumber == existing().gcashReferenceNumber &&
+                      incoming().proofImageUrl == existing().proofImageUrl &&
+                      incoming().createdAt == existing().createdAt &&
+                      incoming().verifiedByAdminUid == request.auth.uid && (
+                        (
+                          incoming().status == 'approved' &&
+                          incoming().walletTransactionId == 'cin_' + requestId &&
+                          existsAfter(/databases/$(database)/documents/walletTransactions/$('cin_' + requestId))
+                        ) ||
+                        (
+                          incoming().status == 'rejected' &&
+                          incoming().walletTransactionId == '' &&
+                          isStringBetween(incoming().rejectionReason, 4, 300)
+                        )
+                      )
+                    )
+              )
+            : (
+                resource == null &&
+                isVerifiedSignedIn() &&
+                incoming().createdAt == request.time &&
+                incoming().sellerUid == request.auth.uid &&
+                incoming().status == 'pending_verification' &&
+                incoming().verifiedByAdminUid == '' &&
+                incoming().walletTransactionId == '' &&
+                incoming().rejectionReason == '' &&
+                incoming().adminNote == '' &&
+                isApprovedActiveStoreOwner(incoming().storeId)
+              )
         );
       allow delete: if false;
     }
@@ -4121,7 +4258,8 @@ service cloud.firestore {
       allow list: if isBootstrappedAdmin() || (
         hasCustomerEmailSignedIn() && resource.data.riderDocId == emailToId(request.auth.token.email)
       );
-      allow create: if isValidId(transactionId) &&
+      allow create: if isOfficialLaunchMode() &&
+        isValidId(transactionId) &&
         isValidRiderDeliveryFeeTransaction(incoming(), transactionId) && (
           isAdmin() ||
           isValidRiderFeeCreateByRider(incoming(), transactionId)
@@ -4143,6 +4281,61 @@ service cloud.firestore {
         isValidAppRelease(incoming(), target) &&
         incoming().updatedAt == request.time &&
         (resource == null ? incoming().createdAt == request.time : incoming().createdAt == existing().createdAt);
+      allow delete: if false;
+    }
+
+    // 52. Platform Launch Settings (Real-time Pre-Launch / Official Launch Gate; Public get, Admin-only write)
+    match /platformSettings/{settingId} {
+      allow get: if settingId == 'launch';
+      allow list: if isBootstrappedAdmin();
+      allow create, update: if isAdmin() &&
+        settingId == 'launch' &&
+        isValidPlatformLaunchSettings(incoming(), settingId) &&
+        incoming().updatedByAdminUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        (resource == null ? (!('createdAt' in incoming()) || incoming().createdAt == request.time) : (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt));
+      allow delete: if false;
+    }
+
+    // 53. Rider Onboarding Applications (Signed-in self-registration PENDING; Admin approve/reject)
+    match /riderApplications/{applicationId} {
+      allow get: if isValidId(applicationId) && isVerifiedSignedIn() && (
+        isAdmin() ||
+        existing().applicantUid == request.auth.uid
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.applicantUid == request.auth.uid
+      );
+      allow create, update: if isValidId(applicationId) &&
+        isValidRiderApplication(incoming(), applicationId) &&
+        incoming().updatedAt == request.time && (
+          resource == null
+            ? (
+                isVerifiedSignedIn() &&
+                incoming().applicantUid == request.auth.uid &&
+                incoming().status == 'PENDING' &&
+                (!('assignedRiderId' in incoming()) || incoming().assignedRiderId == '') &&
+                (!('rejectionReason' in incoming()) || incoming().rejectionReason == '') &&
+                (!('adminNotes' in incoming()) || incoming().adminNotes == '') &&
+                (!('reviewedByAdminUid' in incoming()) || incoming().reviewedByAdminUid == '') &&
+                !('reviewedAt' in incoming()) &&
+                incoming().createdAt == request.time
+              )
+            : (
+                isAdmin() &&
+                incoming().applicationId == existing().applicationId &&
+                incoming().applicantUid == existing().applicantUid &&
+                incoming().createdAt == existing().createdAt &&
+                incoming().reviewedByAdminUid == request.auth.uid &&
+                incoming().status in ['APPROVED', 'REJECTED'] &&
+                (
+                  incoming().status == 'APPROVED'
+                    ? isStringBetween(incoming().assignedRiderId, 1, 40)
+                    : isStringBetween(incoming().rejectionReason, 4, 240)
+                )
+              )
+        );
       allow delete: if false;
     }
   }

@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { ApiBusinessError } from './repository.ts';
+import { assertOfficialLaunchModeBackend } from './launchModeBackend.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -286,6 +287,8 @@ export interface ProcessSellerWithdrawalResult {
 export async function processVerifiedSellerWithdrawalRequest(
   params: ProcessSellerWithdrawalParams
 ): Promise<ProcessSellerWithdrawalResult> {
+  await assertOfficialLaunchModeBackend('Seller withdrawal requests');
+
   const sellerUid = clampString(params.sellerUid, 128);
   const idToken = String(params.idToken || '').trim();
   if (!sellerUid || !idToken) {

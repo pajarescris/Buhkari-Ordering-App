@@ -10,6 +10,7 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { assertOfficialLaunchModeClient } from './launchMode';
 import { formatCompleteDeliveryAddress } from './bailen';
 import { getTimestampMs, sanitizeStr } from './catalog';
 import { groupSelectedOptionsForDisplay } from './customization';
@@ -282,6 +283,7 @@ export async function ensureOrderReceipt(order: Order): Promise<OrderReceipt> {
       ) {
         return existing;
       }
+      await assertOfficialLaunchModeClient('Updating transaction receipts');
       await updateDoc(receiptRef, {
         paymentStatus: safePaymentStatus,
         orderStatus: safeOrderStatus,
@@ -294,9 +296,14 @@ export async function ensureOrderReceipt(order: Order): Promise<OrderReceipt> {
       };
     }
   } catch (preErr) {
+    if (preErr instanceof Error && preErr.message.includes('Coming Soon')) {
+      throw preErr;
+    }
     // Fall through to serialized transaction handler so permission/network errors are reported consistently.
     console.warn('Receipt pre-check note:', preErr);
   }
+
+  await assertOfficialLaunchModeClient('Issuing new transaction receipts');
 
   return enqueueReceiptOperation(async () => {
     const maxAttempts = 3;

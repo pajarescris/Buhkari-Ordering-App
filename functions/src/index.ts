@@ -21,6 +21,26 @@ const adminApp = getApps().length > 0 ? getApps()[0] : initializeApp();
 const db = getFirestore(adminApp, FIRESTORE_DATABASE_ID);
 const messaging = getMessaging(adminApp);
 
+async function getPlatformLaunchModeServer(): Promise<'pre_launch' | 'official_launch'> {
+  try {
+    const snap = await db.collection('platformSettings').doc('launch').get();
+    if (!snap.exists) return 'pre_launch';
+    return snap.data()?.mode === 'official_launch' ? 'official_launch' : 'pre_launch';
+  } catch (err) {
+    logger.warn('Launch mode lookup failed closed to pre_launch:', err);
+    return 'pre_launch';
+  }
+}
+
+async function assertOfficialLaunchModeCallable(actionLabel: string): Promise<void> {
+  const mode = await getPlatformLaunchModeServer();
+  if (mode === 'official_launch') return;
+  throw new HttpsError(
+    'failed-precondition',
+    `Coming Soon – Official Launch in January 2027. ${actionLabel} are disabled while Bailen Food Hub is in Pre-Launch Mode.`
+  );
+}
+
 type AdminNotificationCategory =
   | 'new_order'
   | 'order_status'
@@ -1662,6 +1682,10 @@ export const onRiderCollectionVerifiedCreditWallet = onDocumentWritten(
     const nextReconcile = clampString(after.reconciliationStatus, 40);
     if (collectionStatus !== 'collected' && nextReconcile !== 'verified') return;
     if (after.walletSettled === true) return;
+    if ((await getPlatformLaunchModeServer()) !== 'official_launch') {
+      logger.info('Skipping COD wallet credit trigger while platform is in Pre-Launch Mode.');
+      return;
+    }
 
     const collectionId = event.params.collectionId;
     const orderId = clampString(after.orderId, 128) || collectionId;
@@ -1950,6 +1974,7 @@ export const onRiderCollectionVerifiedCreditWallet = onDocumentWritten(
  * 8C. CALLABLE: SELLER SUBMIT WITHDRAWAL REQUEST
  */
 export const submitSellerWithdrawal = onCall(async (request) => {
+  await assertOfficialLaunchModeCallable('Seller withdrawal requests');
   if (!request.auth?.uid) {
     throw new HttpsError('unauthenticated', 'Please sign in to submit a withdrawal request.');
   }
@@ -2156,6 +2181,7 @@ export const submitSellerWithdrawal = onCall(async (request) => {
  * 8D. CALLABLE: ADMIN APPROVE / MARK PAID / REJECT WITHDRAWAL (ATOMIC)
  */
 export const adminProcessWithdrawal = onCall(async (request) => {
+  await assertOfficialLaunchModeCallable('Withdrawal processing');
   const adminUid = await assertVerifiedAdminCallable(
     request.auth as { uid: string; token?: Record<string, unknown> } | undefined
   );
@@ -2443,6 +2469,7 @@ export const adminProcessWithdrawal = onCall(async (request) => {
  * 8E. CALLABLE: ADMIN MANUAL WALLET ADJUSTMENT (LOGGED & NON-NEGATIVE)
  */
 export const adminAdjustSellerWallet = onCall(async (request) => {
+  await assertOfficialLaunchModeCallable('Manual wallet adjustments');
   const adminUid = await assertVerifiedAdminCallable(
     request.auth as { uid: string; token?: Record<string, unknown> } | undefined
   );
@@ -2560,6 +2587,10 @@ export const onOrderCancelledReverseCommission = onDocumentUpdated(
     const prevStatus = clampString(before?.status, 40);
     const nextStatus = clampString(after.status, 40);
     if (nextStatus !== 'cancelled' || prevStatus === 'cancelled') return;
+    if ((await getPlatformLaunchModeServer()) !== 'official_launch') {
+      logger.info('Skipping commission reversal trigger while platform is in Pre-Launch Mode.');
+      return;
+    }
 
     const orderId = event.params.orderId;
     const orderNumber = getOrderNumber(after, orderId);
@@ -2962,6 +2993,7 @@ async function emitFeaturedSellerNotification(params: {
  * atomically creates subscription + wallet deduction + payment history + dish listing.
  */
 export const purchaseFeaturedDishSlot = onCall(async (request) => {
+  await assertOfficialLaunchModeCallable('Paid Featured Dish purchases');
   if (!request.auth?.uid) {
     throw new HttpsError('unauthenticated', 'You must be signed in to purchase a featured dish plan.');
   }
@@ -3318,6 +3350,7 @@ export const purchaseFeaturedDishSlot = onCall(async (request) => {
  *   keeps prior subscription 'expired' in history.
  */
 export const renewFeaturedDishSlot = onCall(async (request) => {
+  await assertOfficialLaunchModeCallable('Paid Featured Dish renewals');
   if (!request.auth?.uid) {
     throw new HttpsError('unauthenticated', 'You must be signed in to renew a featured dish.');
   }
@@ -4065,6 +4098,7 @@ async function appendWalletSecurityLogServer(entry: {
  * Creates a pending_verification request ONLY — never auto-credits Top-Up Balance.
  */
 export const submitSellerCashInRequest = onCall(async (request) => {
+  await assertOfficialLaunchModeCallable('Manual GCash Cash-In requests');
   const sellerUid = request.auth?.uid;
   if (!sellerUid) {
     throw new HttpsError('unauthenticated', 'Please sign in first.');
@@ -4187,6 +4221,7 @@ export const submitSellerCashInRequest = onCall(async (request) => {
  * 10B. CALLABLE: ADMIN APPROVE CASH-IN REQUEST (ATOMIC, STRICT DUPLICATE-CREDIT PREVENTION)
  */
 export const adminApproveCashInRequest = onCall(async (request) => {
+  await assertOfficialLaunchModeCallable('Approving Cash-In requests');
   const adminUid = await assertVerifiedAdminCallable(
     request.auth as { uid: string; token?: Record<string, unknown> } | undefined
   );
@@ -4352,6 +4387,7 @@ export const adminApproveCashInRequest = onCall(async (request) => {
  * 10C. CALLABLE: ADMIN REJECT CASH-IN REQUEST (NEVER CREDITS BALANCE)
  */
 export const adminRejectCashInRequest = onCall(async (request) => {
+  await assertOfficialLaunchModeCallable('Rejecting Cash-In requests');
   const adminUid = await assertVerifiedAdminCallable(
     request.auth as { uid: string; token?: Record<string, unknown> } | undefined
   );
@@ -4446,6 +4482,7 @@ export const adminRejectCashInRequest = onCall(async (request) => {
  * 10D. CALLABLE: ATOMIC SELLER TRANSFER FROM EARNING BALANCE -> TOP-UP BALANCE
  */
 export const transferEarningToTopUp = onCall(async (request) => {
+  await assertOfficialLaunchModeCallable('Wallet balance transfers');
   const sellerUid = request.auth?.uid;
   if (!sellerUid) {
     throw new HttpsError('unauthenticated', 'Please sign in first.');

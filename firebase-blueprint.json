@@ -2182,6 +2182,51 @@
         "githubRepo", "githubReleaseTag", "autoCheckEnabled",
         "updatedByAdminUid", "publishedAtMs", "createdAt", "updatedAt"
       ]
+    },
+    "PlatformLaunchSettings": {
+      "title": "PlatformLaunchSettings",
+      "description": "Global platform launch mode configuration ('pre_launch' or 'official_launch') enforced across Customer, Seller, Rider, Admin portals and Firestore Security Rules.",
+      "type": "object",
+      "properties": {
+        "settingId": { "type": "string", "enum": ["launch"] },
+        "mode": { "type": "string", "enum": ["pre_launch", "official_launch"] },
+        "announcementTitle": { "type": "string", "maxLength": 140 },
+        "announcementSubtitle": { "type": "string", "maxLength": 320 },
+        "targetLaunchLabel": { "type": "string", "maxLength": 60 },
+        "updatedByAdminUid": { "type": "string", "maxLength": 128 },
+        "updatedByEmail": { "type": "string", "maxLength": 160 },
+        "updatedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["settingId", "mode", "announcementTitle", "announcementSubtitle", "targetLaunchLabel", "updatedByAdminUid", "updatedByEmail", "updatedAtMs", "updatedAt"]
+    },
+    "RiderApplication": {
+      "title": "RiderApplication",
+      "description": "Rider self-registration onboarding application reviewed and approved or rejected by Admin.",
+      "type": "object",
+      "properties": {
+        "applicationId": { "type": "string", "maxLength": 128 },
+        "applicantUid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 160 },
+        "fullName": { "type": "string", "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "barangay": { "type": "string", "maxLength": 80 },
+        "completeAddress": { "type": "string", "maxLength": 220 },
+        "vehicleType": { "type": "string", "maxLength": 60 },
+        "plateNumber": { "type": "string", "maxLength": 40 },
+        "driversLicenseUrl": { "type": "string", "maxLength": 2000 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
+        "assignedRiderId": { "type": "string", "maxLength": 40 },
+        "rejectionReason": { "type": "string", "maxLength": 240 },
+        "adminNotes": { "type": "string", "maxLength": 240 },
+        "reviewedByAdminUid": { "type": "string", "maxLength": 128 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["applicationId", "applicantUid", "email", "fullName", "phone", "barangay", "completeAddress", "vehicleType", "plateNumber", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -2388,6 +2433,14 @@
     "/appReleases/{target}": {
       "schema": { "$ref": "#/entities/AppRelease" },
       "description": "Published Android APK release metadata per app target for automatic in-app updates."
+    },
+    "/platformSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/PlatformLaunchSettings" },
+      "description": "Global Pre-Launch / Official Launch Mode setting ('launch') readable publicly and writable strictly by authorized Admins."
+    },
+    "/riderApplications/{applicationId}": {
+      "schema": { "$ref": "#/entities/RiderApplication" },
+      "description": "Delivery rider self-registration applications pending Admin review and approval."
     }
   }
 }

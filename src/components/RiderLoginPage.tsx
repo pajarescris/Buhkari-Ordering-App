@@ -17,6 +17,8 @@ import { useAuth } from '../context/AuthContext';
 import { isRiderOnlyBuild } from '../lib/router';
 import { sendRiderPasswordReset } from '../lib/riderService';
 import { formatUserFriendlyError } from '../lib/firebase';
+import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
+import { RiderRegistrationModal } from './RiderRegistrationModal';
 
 interface RiderLoginPageProps {
   onNavigate: (path: string, options?: { replace?: boolean }) => void;
@@ -45,6 +47,7 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
   const [resetBusy, setResetBusy] = useState(false);
   const [resetSentMsg, setResetSentMsg] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
+  const [riderRegOpen, setRiderRegOpen] = useState(false);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -195,6 +198,14 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
               )}
               <span>{signingOut ? 'Signing Out...' : 'Sign Out & Log In as Rider'}</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setRiderRegOpen(true)}
+              className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 text-[#141416] text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+            >
+              <Bike className="w-4 h-4" />
+              <span>Apply / Track Rider Application</span>
+            </button>
             {!isRiderOnlyBuild() && (
               <button
                 type="button"
@@ -207,6 +218,16 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
             )}
           </div>
         </div>
+
+        <RiderRegistrationModal
+          open={riderRegOpen}
+          onClose={() => setRiderRegOpen(false)}
+          onRequireAuth={() => {
+            setRiderRegOpen(false);
+            onNavigate('/');
+          }}
+          onOpenRiderPortal={() => onNavigate('/rider/dashboard')}
+        />
       </div>
     );
   }
@@ -242,6 +263,8 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
             </p>
           </div>
         </div>
+
+        <PreLaunchAnnouncementBanner variant="rider" className="mb-5" />
 
         {/* Auth Card */}
         <div className="bg-[#1C1C20] border border-zinc-800 rounded-2xl p-6 shadow-2xl">
@@ -337,9 +360,21 @@ export function RiderLoginPage({ onNavigate }: RiderLoginPageProps) {
                 {submitting ? 'Signing In...' : 'Sign In to Rider Portal'}
               </button>
 
-              <div className="pt-3 border-t border-zinc-800 text-[11px] text-zinc-500 leading-relaxed">
-                Rider accounts cannot be self-registered. New rider onboarding and account activation
-                are managed exclusively by Bailen Food Hub Administration.
+              <div className="pt-3 border-t border-zinc-800 space-y-2.5">
+                <p className="text-[11px] text-zinc-400 leading-relaxed">
+                  Want to deliver across Bailen, Cavite? Apply online and our Admin team will review
+                  and activate your Rider Portal access.
+                </p>
+                {!isRiderOnlyBuild() && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('/?register=rider')}
+                    className="w-full min-h-[44px] rounded-xl border border-amber-400/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Bike className="w-4 h-4" />
+                    <span>Apply as a Bailen Delivery Rider</span>
+                  </button>
+                )}
               </div>
             </form>
           ) : (

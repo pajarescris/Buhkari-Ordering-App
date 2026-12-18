@@ -36,6 +36,7 @@ import {
   subscribeToWalletSettings,
 } from '../lib/sellerWallet';
 import { subscribeToAllStoresAdmin } from '../lib/marketplace';
+import { useAuth } from '../context/AuthContext';
 import { formatDateTime } from '../lib/catalog';
 import { formatUserFriendlyError } from '../lib/firebase';
 import {
@@ -120,6 +121,7 @@ export function AdminCommissionPanel({
   orders,
   onNotify,
 }: AdminCommissionPanelProps) {
+  const { isPreLaunchMode } = useAuth();
   const [subTab, setSubTab] = useState<CommissionSubTab>('settings');
   const [settings, setSettings] = useState<WalletSettings>(DEFAULT_WALLET_SETTINGS);
   const [stores, setStores] = useState<MarketplaceStore[]>([]);
@@ -681,6 +683,10 @@ export function AdminCommissionPanel({
   const handleConfirmReverseCommission = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reverseTarget) return;
+    if (isPreLaunchMode) {
+      onNotify('Commission reversals are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     if (reverseReason.trim().length < 4) {
       onNotify('Please provide a clear reversal reason (at least 4 characters).', 'error');
       return;
@@ -1493,6 +1499,8 @@ export function AdminCommissionPanel({
                           {canReverse ? (
                             <button
                               type="button"
+                              disabled={isPreLaunchMode}
+                              title={isPreLaunchMode ? 'Disabled during Pre-Launch Mode' : undefined}
                               onClick={() => {
                                 setReverseTarget(row);
                                 setReverseReason(
@@ -1501,7 +1509,7 @@ export function AdminCommissionPanel({
                                     : ''
                                 );
                               }}
-                              className="min-h-[32px] px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-red-950/60 border border-zinc-700 hover:border-red-500/40 text-zinc-300 hover:text-red-300 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                              className="min-h-[32px] px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-red-950/60 border border-zinc-700 hover:border-red-500/40 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-300 hover:text-red-300 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
                             >
                               <RotateCcw className="w-3.5 h-3.5" />
                               <span>Reverse</span>
@@ -1725,8 +1733,8 @@ export function AdminCommissionPanel({
               </button>
               <button
                 type="submit"
-                disabled={reversing}
-                className="min-h-[42px] px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-2"
+                disabled={reversing || isPreLaunchMode}
+                className="min-h-[42px] px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-2"
               >
                 {reversing ? (
                   <Loader2 className="w-4 h-4 animate-spin" />

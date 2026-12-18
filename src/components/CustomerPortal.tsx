@@ -178,6 +178,8 @@ import { PWAInstallButton } from './PWAInstallButton';
 import { MarketplaceHome } from './MarketplaceHome';
 import { StorefrontPage } from './StorefrontPage';
 import { StoreRegistrationModal } from './StoreRegistrationModal';
+import { RiderRegistrationModal } from './RiderRegistrationModal';
+import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
 
 export type CustomerTab = 'menu' | 'cart' | 'orders' | 'messages' | 'notifications' | 'account';
 
@@ -241,6 +243,8 @@ export function CustomerPortal({
     isRider,
     isApprovedSeller,
     sellerApplications,
+    riderApplications,
+    isPreLaunchMode,
     hasPasswordProvider,
     isLegacyPhoneOnlyUser,
     authError,
@@ -284,6 +288,8 @@ export function CustomerPortal({
   const storeReplyNotifsInitializedRef = useRef(false);
   const [storeRegModalOpen, setStoreRegModalOpen] = useState(false);
   const [storeRegInitialView, setStoreRegInitialView] = useState<'form' | 'tracking'>('form');
+  const [riderRegModalOpen, setRiderRegModalOpen] = useState(false);
+  const [riderRegInitialView, setRiderRegInitialView] = useState<'form' | 'tracking'>('form');
   const [pendingStoreSwitch, setPendingStoreSwitch] = useState<{
     nextStoreName: string;
     currentStoreName: string;
@@ -419,6 +425,17 @@ export function CustomerPortal({
     setStoreRegInitialView(initialView);
     setStoreRegModalOpen(true);
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('register') === 'rider') {
+      setActiveTab('account');
+      setRiderRegInitialView(riderApplications.length > 0 ? 'tracking' : 'form');
+      setRiderRegModalOpen(true);
+      window.history.replaceState({}, '', '/');
+    }
+  }, [riderApplications.length]);
 
   // Reset selectedCategory to All if no featured dishes match the currently selected category
   useEffect(() => {
@@ -1479,6 +1496,14 @@ export function CustomerPortal({
   }, [cancelOrderTarget, orders, showToast]);
 
   const openCancelOrderDialog = (order: Order) => {
+    if (isPreLaunchMode) {
+      showToast(
+        'Coming Soon – Official Launch in January 2027',
+        'Order modifications are disabled during Pre-Launch Mode.',
+        'info'
+      );
+      return;
+    }
     if (order.status !== 'placed') return;
     pushAndroidHistoryState(`cancel_order_${order.id}`);
     setCancelOrderTarget(order);
@@ -1487,6 +1512,16 @@ export function CustomerPortal({
 
   const handleConfirmCustomerCancelOrder = async () => {
     if (!user || !cancelOrderTarget) return;
+    if (isPreLaunchMode) {
+      setCancelOrderTarget(null);
+      setCancelOrderReason('');
+      showToast(
+        'Coming Soon – Official Launch in January 2027',
+        'Order modifications are disabled during Pre-Launch Mode.',
+        'error'
+      );
+      return;
+    }
     const target = cancelOrderTarget;
     const live = orders.find((o) => o.id === target.id) || target;
     if (live.status !== 'placed') {
@@ -2110,6 +2145,15 @@ export function CustomerPortal({
     pricedLineItem: OrderLineItem;
     editingCartItemId?: string;
   }) => {
+    if (isPreLaunchMode) {
+      setCustomizingProduct(null);
+      showToast(
+        'Coming Soon – Official Launch in January 2027',
+        'Customer ordering is disabled during Pre-Launch Mode. Feel free to keep browsing stores and menus.',
+        'info'
+      );
+      return;
+    }
     const liveItem = liveMenuById.get(payload.menuItem.id) || payload.menuItem;
     if (!liveItem.isAvailable) {
       setCustomizingProduct(null);
@@ -2176,6 +2220,14 @@ export function CustomerPortal({
   };
 
   const addToCart = (item: MenuItem) => {
+    if (isPreLaunchMode) {
+      showToast(
+        'Coming Soon – Official Launch in January 2027',
+        'Ordering is currently disabled during Pre-Launch Mode. You can browse all Bailen stores and dishes anytime.',
+        'info'
+      );
+      return;
+    }
     if (!item.isAvailable) return;
     const incomingStoreId = item.storeId || FLAGSHIP_STORE_ID;
     const incomingStoreName = item.storeName || FLAGSHIP_STORE_NAME;
@@ -2206,6 +2258,14 @@ export function CustomerPortal({
   };
 
   const handleAddOfficialAdminDish = (item: MenuItem) => {
+    if (isPreLaunchMode) {
+      showToast(
+        'Coming Soon – Official Launch in January 2027',
+        'Ordering opens at Official Launch in January 2027. Keep exploring our Bailen menus!',
+        'info'
+      );
+      return;
+    }
     if (!item.isAvailable || item.isPublished === false) return;
     const enriched: MenuItem = {
       ...item,
@@ -2224,6 +2284,14 @@ export function CustomerPortal({
   };
 
   const handleAddVendorProduct = (product: VendorProduct, store: MarketplaceStore) => {
+    if (isPreLaunchMode) {
+      showToast(
+        'Coming Soon – Official Launch in January 2027',
+        'Ordering opens at Official Launch in January 2027. You can still browse stores and message sellers directly.',
+        'info'
+      );
+      return;
+    }
     const enriched: MenuItem = {
       ...product,
       storeId: store.storeId,
@@ -2480,6 +2548,12 @@ export function CustomerPortal({
   const handleConfirmCodOrder = async () => {
     setCheckoutError(null);
 
+    if (isPreLaunchMode) {
+      setCheckoutError(
+        'Coming Soon – Official Launch in January 2027. Placing orders is disabled during Pre-Launch Mode.'
+      );
+      return;
+    }
     if (!user) {
       openCustomerSignIn(
         'Sign in or create a customer account to place your Cash on Delivery order.',
@@ -3127,6 +3201,8 @@ export function CustomerPortal({
 
       {/* Main Content Canvas */}
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 md:px-6 pt-4 md:pt-5 pb-24 md:pb-12">
+        <PreLaunchAnnouncementBanner variant="customer" className="mb-5" />
+
         {/* ================= MENU & MARKETPLACE VIEW ================= */}
         {activeTab === 'menu' && (
           activeStorefront ? (
@@ -3498,7 +3574,15 @@ export function CustomerPortal({
                               )}
                             </div>
 
-                            {!product.isAvailable ? (
+                            {isPreLaunchMode ? (
+                              <button
+                                type="button"
+                                disabled
+                                className="w-full min-h-[38px] sm:min-h-[40px] px-2.5 py-2 rounded-xl bg-amber-100 border border-amber-200 text-amber-900 text-[11px] sm:text-xs font-bold cursor-not-allowed flex items-center justify-center"
+                              >
+                                Pre-Launch · Jan 2027
+                              </button>
+                            ) : !product.isAvailable ? (
                               <button
                                 type="button"
                                 disabled
@@ -3691,7 +3775,15 @@ export function CustomerPortal({
                                 )}
                               </div>
 
-                              {hasCustomizations ? (
+                              {isPreLaunchMode ? (
+                                <button
+                                  type="button"
+                                  disabled
+                                  className="w-full min-h-[38px] sm:min-h-[40px] px-2.5 py-2 rounded-xl bg-amber-100 border border-amber-200 text-amber-900 text-[11px] sm:text-xs font-bold cursor-not-allowed flex items-center justify-center"
+                                >
+                                  Pre-Launch · Jan 2027
+                                </button>
+                              ) : hasCustomizations ? (
                                 <button
                                   type="button"
                                   onClick={() => handleAddOfficialAdminDish(item)}
@@ -3897,7 +3989,15 @@ export function CustomerPortal({
 
                     {/* Action Button */}
                     <div className="pt-1">
-                      {!selectedFeaturedDish.product.isAvailable ? (
+                      {isPreLaunchMode ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full min-h-[44px] rounded-xl bg-amber-100 border border-amber-200 text-amber-950 text-xs sm:text-sm font-bold cursor-not-allowed"
+                        >
+                          Coming Soon – Official Launch in January 2027
+                        </button>
+                      ) : !selectedFeaturedDish.product.isAvailable ? (
                         <button
                           type="button"
                           disabled
@@ -4629,6 +4729,7 @@ export function CustomerPortal({
                     <button
                       type="button"
                       disabled={
+                        isPreLaunchMode ||
                         submittingOrder ||
                         soldOutCartItems.length > 0 ||
                         !user ||
@@ -4642,7 +4743,9 @@ export function CustomerPortal({
                       onClick={handleConfirmCodOrder}
                       className="w-full min-h-[52px] px-5 py-3.5 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#7F1D1D] disabled:bg-zinc-200 disabled:text-zinc-500 transition-colors flex items-center justify-center gap-2"
                     >
-                      {submittingOrder ? (
+                      {isPreLaunchMode ? (
+                        <span>Coming Soon – Official Launch in January 2027</span>
+                      ) : submittingOrder ? (
                         <span>Confirming Order...</span>
                       ) : (
                         <>
@@ -4741,6 +4844,7 @@ export function CustomerPortal({
                 {selectedOrder ? (
                   <OrderDetailView
                     order={selectedOrder}
+                    isPreLaunchMode={isPreLaunchMode}
                     onBack={() => setSelectedOrderId(null)}
                     onRequestCancel={openCancelOrderDialog}
                     cancelling={cancellingOrderId === selectedOrder.id}
@@ -4788,7 +4892,7 @@ export function CustomerPortal({
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     {orders.map((order) => {
                       const unifiedStage = resolveUnifiedOrderStage(order);
-                      const canCustomerCancel = order.status === 'placed';
+                      const canCustomerCancel = order.status === 'placed' && !isPreLaunchMode;
                       return (
                         <div
                           key={order.id}
@@ -5072,14 +5176,14 @@ export function CustomerPortal({
                     Continue with Google
                   </button>
                 </div>
-                <div className="pt-4 border-t border-zinc-100">
+                <div className="pt-4 border-t border-zinc-100 flex items-center justify-center">
                   <button
                     type="button"
-                    onClick={() => onSwitchPortal('rider')}
-                    className="text-xs font-semibold text-zinc-500 hover:text-[#991B1B] inline-flex items-center gap-1.5"
+                    onClick={() => openStoreRegistrationModal('form')}
+                    className="min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold text-amber-800 hover:text-[#991B1B] hover:bg-amber-50/70 transition-colors inline-flex items-center justify-center gap-1.5"
                   >
-                    <Truck className="w-3.5 h-3.5" />
-                    <span>Bailen Food Hub Delivery Rider? Open Rider Portal (/rider/login)</span>
+                    <Store className="w-3.5 h-3.5" />
+                    <span>Register Your Store</span>
                   </button>
                 </div>
               </div>
@@ -5091,7 +5195,13 @@ export function CustomerPortal({
                     <Store className="w-4 h-4" />
                     <span>Bailen Marketplace &amp; Operations</span>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div
+                    className={
+                      isRider || isAdmin
+                        ? 'grid grid-cols-1 sm:grid-cols-2 gap-3'
+                        : 'grid grid-cols-1 max-w-md mx-auto w-full'
+                    }
+                  >
                     {isApprovedSeller ? (
                       <button
                         type="button"
@@ -5119,16 +5229,6 @@ export function CustomerPortal({
                         <ChevronRight className="w-4 h-4" />
                       </button>
                     )}
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={() => onSwitchPortal('admin')}
-                        className="min-h-[48px] px-4 py-3 rounded-xl bg-white text-[#141416] text-sm font-bold hover:bg-zinc-100 transition-colors flex items-center justify-between"
-                      >
-                        <span>Open Admin Dashboard</span>
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                    )}
                     {isRider && (
                       <button
                         type="button"
@@ -5136,6 +5236,16 @@ export function CustomerPortal({
                         className="min-h-[48px] px-4 py-3 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#B91C1C] transition-colors flex items-center justify-between"
                       >
                         <span>Open Rider Delivery Portal</span>
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    )}
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => onSwitchPortal('admin')}
+                        className="min-h-[48px] px-4 py-3 rounded-xl bg-white text-[#141416] text-sm font-bold hover:bg-zinc-100 transition-colors flex items-center justify-between"
+                      >
+                        <span>Open Admin Dashboard</span>
                         <ChevronRight className="w-4 h-4" />
                       </button>
                     )}
@@ -6210,6 +6320,20 @@ export function CustomerPortal({
         onOpenSellerDashboard={() => onSwitchPortal('seller')}
       />
 
+      {/* Bailen Delivery Rider Registration & Application Tracking Modal */}
+      <RiderRegistrationModal
+        open={riderRegModalOpen}
+        initialView={riderRegInitialView}
+        onClose={() => setRiderRegModalOpen(false)}
+        onRequireAuth={() =>
+          openCustomerSignIn(
+            'Sign in or create an Email & Password / Google account to apply as a Bailen Food Hub rider.',
+            'signup'
+          )
+        }
+        onOpenRiderPortal={() => onSwitchPortal('rider')}
+      />
+
       {/* Single-Store Cart Enforcement Confirmation Modal */}
       {pendingStoreSwitch && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
@@ -6336,11 +6460,13 @@ export function CustomerPortal({
 
 function OrderDetailView({
   order,
+  isPreLaunchMode = false,
   onBack,
   onRequestCancel,
   cancelling,
 }: {
   order: Order;
+  isPreLaunchMode?: boolean;
   onBack: () => void;
   onRequestCancel: (order: Order) => void;
   cancelling: boolean;
@@ -6348,7 +6474,7 @@ function OrderDetailView({
   const currentMeta = ORDER_STATUS_META[order.status];
   const unifiedStage = resolveUnifiedOrderStage(order);
   const isCancelled = order.status === 'cancelled';
-  const canCustomerCancel = order.status === 'placed';
+  const canCustomerCancel = order.status === 'placed' && !isPreLaunchMode;
 
   return (
     <div className="max-w-3xl mx-auto space-y-6">

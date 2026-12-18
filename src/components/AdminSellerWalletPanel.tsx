@@ -68,6 +68,7 @@ import {
 } from '../lib/walletCashIn';
 import { adminReconcileCodCollection } from '../lib/riderService';
 import { subscribeToAllStoresAdmin } from '../lib/marketplace';
+import { useAuth } from '../context/AuthContext';
 import { formatDateTime } from '../lib/catalog';
 import { formatUserFriendlyError } from '../lib/firebase';
 import { FoodImage } from './FoodImage';
@@ -226,6 +227,7 @@ export function AdminSellerWalletPanel({
   onPendingCashInCountChange,
   onReconciliationAlertChange,
 }: AdminSellerWalletPanelProps) {
+  const { isPreLaunchMode } = useAuth();
   const [subTab, setSubTab] = useState<AdminWalletSubTab>(initialSubTab);
 
   useEffect(() => {
@@ -738,6 +740,10 @@ export function AdminSellerWalletPanel({
 
   async function handleConfirmApprove() {
     if (!approveModalReq) return;
+    if (isPreLaunchMode) {
+      onNotify('Withdrawal approvals are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setBusyId(approveModalReq.requestId);
     try {
       await adminApproveWithdrawalRequest({
@@ -760,6 +766,10 @@ export function AdminSellerWalletPanel({
 
   async function handleConfirmMarkPaid() {
     if (!markPaidModalReq) return;
+    if (isPreLaunchMode) {
+      onNotify('Withdrawal payout confirmations are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setBusyId(markPaidModalReq.requestId);
     try {
       await adminMarkWithdrawalRequestPaid({
@@ -784,6 +794,10 @@ export function AdminSellerWalletPanel({
 
   async function handleConfirmReject() {
     if (!rejectModalReq) return;
+    if (isPreLaunchMode) {
+      onNotify('Withdrawal payout processing is disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setBusyId(rejectModalReq.requestId);
     try {
       await adminRejectWithdrawalRequest({
@@ -805,6 +819,10 @@ export function AdminSellerWalletPanel({
   }
 
   async function handleVerifyAndReleaseRemittance(col: RiderCodCollection) {
+    if (isPreLaunchMode) {
+      onNotify('COD remittance settlement is disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setBusyId(col.collectionId);
     try {
       const result = await adminReconcileCodCollection({
@@ -839,6 +857,10 @@ export function AdminSellerWalletPanel({
 
   async function handleSyncAllUncreditedCodOrders() {
     if (uncreditedCollectedOrders.length === 0) return;
+    if (isPreLaunchMode) {
+      onNotify('COD wallet settlement sync is disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setBusyId('sync_uncredited_cod');
     let creditedOrders = 0;
     let totalCredited = 0;
@@ -871,6 +893,10 @@ export function AdminSellerWalletPanel({
 
   async function handleFlagDiscrepancy() {
     if (!discrepancyCol) return;
+    if (isPreLaunchMode) {
+      onNotify('COD remittance reconciliation is disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     if (discrepancyNote.trim().length < 4) {
       onNotify('Please enter a short discrepancy note (at least 4 characters).', 'error');
       return;
@@ -916,6 +942,10 @@ export function AdminSellerWalletPanel({
 
   async function handleConfirmAdjustment() {
     if (!adjustModalWallet) return;
+    if (isPreLaunchMode) {
+      onNotify('Manual balance adjustments are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     const numeric = Number(adjustAmountInput);
     setBusyId(adjustModalWallet.sellerUid);
     try {
@@ -1012,6 +1042,10 @@ export function AdminSellerWalletPanel({
 
   async function handleConfirmApproveCashIn() {
     if (!approveCashInModal) return;
+    if (isPreLaunchMode) {
+      onNotify('Cash-In verification approvals are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setCashInReviewError(null);
     setBusyId(approveCashInModal.requestId);
     try {
@@ -1037,6 +1071,10 @@ export function AdminSellerWalletPanel({
 
   async function handleConfirmRejectCashIn() {
     if (!rejectCashInModal) return;
+    if (isPreLaunchMode) {
+      onNotify('Cash-In verification actions are disabled during Pre-Launch Mode.', 'error');
+      return;
+    }
     setCashInReviewError(null);
     if (rejectCashInReason.trim().length < 4) {
       const msg = 'Please enter a clear rejection reason (at least 4 characters).';
@@ -1194,6 +1232,18 @@ export function AdminSellerWalletPanel({
 
   return (
     <div className="space-y-6">
+      {isPreLaunchMode && (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200 flex items-start gap-2.5">
+          <AlertCircle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-bold text-amber-100">
+              Pre-Launch Financial Freeze Active:
+            </span>{' '}
+            Withdrawals, Cash-In approvals, COD remittance credits, and manual wallet balance adjustments are disabled until Official Launch Mode. Seller KYC review, zero-balance wallet initialization, GCash settings, and wallet limits remain available.
+          </div>
+        </div>
+      )}
+
       {/* Header & Sub-Navigation */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-zinc-800 pb-5">
         <div>
@@ -1526,11 +1576,13 @@ export function AdminSellerWalletPanel({
                           <>
                             <button
                               type="button"
-                              disabled={isBusy || liveKyc !== 'verified'}
+                              disabled={isBusy || isPreLaunchMode || liveKyc !== 'verified'}
                               title={
-                                liveKyc !== 'verified'
-                                  ? 'Seller KYC must be verified before approving a withdrawal.'
-                                  : 'Approve and reserve withdrawal funds'
+                                isPreLaunchMode
+                                  ? 'Disabled during Pre-Launch Mode'
+                                  : liveKyc !== 'verified'
+                                    ? 'Seller KYC must be verified before approving a withdrawal.'
+                                    : 'Approve and reserve withdrawal funds'
                               }
                               onClick={() => {
                                 setApproveModalReq(req);
@@ -1551,12 +1603,12 @@ export function AdminSellerWalletPanel({
                             </button>
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={isBusy || isPreLaunchMode}
                               onClick={() => {
                                 setRejectModalReq(req);
                                 setRejectReasonInput('');
                               }}
-                              className="min-h-[40px] px-3.5 py-2 rounded-lg bg-red-950/80 hover:bg-red-900 border border-red-800/70 disabled:opacity-50 text-red-200 text-xs font-semibold flex items-center gap-1.5"
+                              className="min-h-[40px] px-3.5 py-2 rounded-lg bg-red-950/80 hover:bg-red-900 border border-red-800/70 disabled:opacity-50 disabled:cursor-not-allowed text-red-200 text-xs font-semibold flex items-center gap-1.5"
                             >
                               <XCircle className="w-3.5 h-3.5" />
                               <span>Reject</span>
@@ -1568,13 +1620,13 @@ export function AdminSellerWalletPanel({
                           <>
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={isBusy || isPreLaunchMode}
                               onClick={() => {
                                 setMarkPaidModalReq(req);
                                 setPayoutRefInput('');
                                 setPayoutNoteInput(req.adminNote || '');
                               }}
-                              className="min-h-[40px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                              className="min-h-[40px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5"
                             >
                               {isBusy ? (
                                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1585,12 +1637,12 @@ export function AdminSellerWalletPanel({
                             </button>
                             <button
                               type="button"
-                              disabled={isBusy}
+                              disabled={isBusy || isPreLaunchMode}
                               onClick={() => {
                                 setRejectModalReq(req);
                                 setRejectReasonInput('');
                               }}
-                              className="min-h-[40px] px-3.5 py-2 rounded-lg bg-red-950/80 hover:bg-red-900 border border-red-800/70 disabled:opacity-50 text-red-200 text-xs font-semibold flex items-center gap-1.5"
+                              className="min-h-[40px] px-3.5 py-2 rounded-lg bg-red-950/80 hover:bg-red-900 border border-red-800/70 disabled:opacity-50 disabled:cursor-not-allowed text-red-200 text-xs font-semibold flex items-center gap-1.5"
                             >
                               <XCircle className="w-3.5 h-3.5" />
                               <span>Reject & Refund</span>
@@ -1639,9 +1691,9 @@ export function AdminSellerWalletPanel({
               </div>
               <button
                 type="button"
-                disabled={busyId === 'sync_uncredited_cod'}
+                disabled={busyId === 'sync_uncredited_cod' || isPreLaunchMode}
                 onClick={() => void handleSyncAllUncreditedCodOrders()}
-                className="min-h-[40px] px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-zinc-950 text-xs font-bold whitespace-nowrap flex items-center gap-1.5"
+                className="min-h-[40px] px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-950 text-xs font-bold whitespace-nowrap flex items-center gap-1.5"
               >
                 {busyId === 'sync_uncredited_cod' ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1822,12 +1874,12 @@ export function AdminSellerWalletPanel({
                         {col.reconciliationStatus !== 'verified' && (
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={isBusy || isPreLaunchMode}
                             onClick={() => {
                               setDiscrepancyCol(col);
                               setDiscrepancyNote(col.reconciliationNote || '');
                             }}
-                            className="min-h-[40px] px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-amber-300 text-xs font-semibold flex items-center gap-1.5"
+                            className="min-h-[40px] px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed text-amber-300 text-xs font-semibold flex items-center gap-1.5"
                           >
                             <AlertTriangle className="w-3.5 h-3.5" />
                             <span>Flag Discrepancy</span>
@@ -1835,9 +1887,9 @@ export function AdminSellerWalletPanel({
                         )}
                         <button
                           type="button"
-                          disabled={isBusy}
+                          disabled={isBusy || isPreLaunchMode}
                           onClick={() => void handleVerifyAndReleaseRemittance(col)}
-                          className="min-h-[40px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                          className="min-h-[40px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5"
                         >
                           {isBusy ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -2064,13 +2116,15 @@ export function AdminSellerWalletPanel({
                     <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-800/80">
                       <button
                         type="button"
+                        disabled={isPreLaunchMode}
+                        title={isPreLaunchMode ? 'Disabled during Pre-Launch Mode' : undefined}
                         onClick={() => {
                           setAdjustModalWallet(w);
                           setAdjustType('credit');
                           setAdjustAmountInput('');
                           setAdjustReasonInput('');
                         }}
-                        className="min-h-[38px] px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold flex items-center gap-1.5"
+                        className="min-h-[38px] px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed text-zinc-100 text-xs font-semibold flex items-center gap-1.5"
                       >
                         <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
                         <span>Manual Adjustment</span>
@@ -2789,27 +2843,27 @@ export function AdminSellerWalletPanel({
                             <>
                               <button
                                 type="button"
-                                disabled={busyId === req.requestId}
+                                disabled={busyId === req.requestId || isPreLaunchMode}
                                 onClick={() => {
                                   setCashInReviewError(null);
                                   setRejectCashInModal(req);
                                   setRejectCashInReason('');
                                   setRejectCashInNote('');
                                 }}
-                                className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-950/70 hover:bg-red-900 border border-red-800/70 disabled:opacity-50 text-red-200 text-xs font-semibold flex items-center gap-1.5"
+                                className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-950/70 hover:bg-red-900 border border-red-800/70 disabled:opacity-50 disabled:cursor-not-allowed text-red-200 text-xs font-semibold flex items-center gap-1.5"
                               >
                                 <XCircle className="w-3.5 h-3.5" />
                                 <span>Reject</span>
                               </button>
                               <button
                                 type="button"
-                                disabled={busyId === req.requestId}
+                                disabled={busyId === req.requestId || isPreLaunchMode}
                                 onClick={() => {
                                   setCashInReviewError(null);
                                   setApproveCashInModal(req);
                                   setApproveCashInNote('');
                                 }}
-                                className="min-h-[38px] px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5"
+                                className="min-h-[38px] px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold flex items-center gap-1.5"
                               >
                                 <CheckCircle2 className="w-3.5 h-3.5" />
                                 <span>Approve & Credit Top-Up</span>
@@ -4489,6 +4543,7 @@ export function AdminSellerWalletPanel({
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
+                  disabled={isPreLaunchMode}
                   onClick={() => {
                     const target = proofLightboxReq;
                     setProofLightboxReq(null);
@@ -4497,12 +4552,13 @@ export function AdminSellerWalletPanel({
                     setRejectCashInReason('');
                     setRejectCashInNote('');
                   }}
-                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-red-950 hover:bg-red-900 border border-red-800 text-red-200 text-xs font-semibold"
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-red-950 hover:bg-red-900 border border-red-800 disabled:opacity-50 disabled:cursor-not-allowed text-red-200 text-xs font-semibold"
                 >
                   Reject
                 </button>
                 <button
                   type="button"
+                  disabled={isPreLaunchMode}
                   onClick={() => {
                     const target = proofLightboxReq;
                     setProofLightboxReq(null);
@@ -4510,7 +4566,7 @@ export function AdminSellerWalletPanel({
                     setApproveCashInModal(target);
                     setApproveCashInNote('');
                   }}
-                  className="min-h-[38px] px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
+                  className="min-h-[38px] px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold"
                 >
                   Approve & Credit Top-Up
                 </button>

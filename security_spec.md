@@ -97,4 +97,17 @@
 40. **Cross-Seller Commission Snooping**: Seller A attempts `get` or `list` on `/sellerCommissionSettings/seller_B` or `/commissionTransactions` belonging to Seller B.
 41. **Rider Forging Commission Reversal**: Active Rider attempts `create` on `/commissionTransactions/commrev_ord1_sellerA` with `entryType: 'reversal'`.
 
+## 7. Pre-Launch Mode & Rider Registration Governance
+
+### Data Invariants
+27. **Admin-Only Launch Mode Gate (`platformSettings/launch`)**: Readable publicly so all portals synchronize in real time, writable strictly by verified Admins (`isAdmin()`). Missing documents or any mode other than `'official_launch'` fail closed to `'pre_launch'`.
+28. **Backend Pre-Launch Transaction Lock**: While `/platformSettings/launch.mode != 'official_launch'`, Firestore Rules, Express routes, and Cloud Functions strictly reject all order creation/updates (`orders`), COD cash collections (`rider_cod_collections`), delivery fee commission settlements (`rider_delivery_fee_transactions`), new receipt creation (`receipts`, `receipt_counters`), wallet transactions (`walletTransactions`), withdrawals (`withdrawalRequests`), cash-ins (`cashInRequests`), commission ledger writes (`commissionTransactions`), and paid featured menu subscriptions/payments (`featuredDishSubscriptions`, `featuredMenuPayments`, `featuredDishes` paid slots), while preserving store/rider registration, admin approval, zero-balance wallet creation, menu curation, KYC, and free featured dish setup.
+29. **Rider Self-Registration Isolation (`riderApplications`)**: Signed-in users can only create `PENDING` applications with `applicantUid == request.auth.uid`. Only verified Admins can transition `status` to `APPROVED` or `REJECTED`.
+
+### Pre-Launch & Onboarding Adversarial Payloads (Must All Return `PERMISSION_DENIED`)
+42. **Non-Admin Launch Mode Bypass**: Customer, Seller, or Rider attempts `update` on `/platformSettings/launch` setting `mode: 'official_launch'`.
+43. **Pre-Launch Order Bypass**: Customer or Seller attempts `create` on `/orders/ord_prelaunch` while `platformSettings/launch` is missing or `'pre_launch'`.
+44. **Pre-Launch Financial / Withdrawal Bypass**: Seller attempts `create` on `/withdrawalRequests/wdr_prelaunch` or `/cashInRequests/cin_prelaunch`, or Rider attempts `create` on `/rider_cod_collections/ord_1` during Pre-Launch Mode.
+45. **Rider Self-Approving Application**: Applicant attempts `create` or `update` on `/riderApplications/riderapp_1` setting `status: 'APPROVED'`.
+
 
