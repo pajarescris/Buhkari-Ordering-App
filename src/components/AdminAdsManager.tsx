@@ -105,6 +105,8 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
   });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const firestoreLiveRef = useRef(false);
+
   const loadSlides = useCallback(async () => {
     if (isNativeBundledApp()) {
       setLoading(false);
@@ -113,7 +115,9 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
     try {
       const data = await apiRequest<AdSlide[]>('/api/admin/ads', { requireAuth: true });
       if (Array.isArray(data)) {
-        setSlides(data);
+        if (!firestoreLiveRef.current) {
+          setSlides(data);
+        }
         void syncAdSlidesToFirestoreIfNeeded(data);
       }
     } catch (err) {
@@ -124,10 +128,16 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
   }, []);
 
   useEffect(() => {
-    const unsub = subscribeToLiveAdSlides((liveSlides) => {
-      setSlides(liveSlides);
-      setLoading(false);
-    });
+    const unsub = subscribeToLiveAdSlides(
+      (liveSlides) => {
+        firestoreLiveRef.current = true;
+        setSlides(liveSlides);
+        setLoading(false);
+      },
+      (err) => {
+        console.warn('Admin live adSlides subscription error:', err);
+      }
+    );
     void loadSlides();
     return () => unsub();
   }, [loadSlides]);
@@ -403,6 +413,12 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
               subtitle: slide.subtitle,
               mediaType: slide.mediaType,
               mediaUrl: slide.mediaUrl,
+              originalMediaUrl: slide.originalMediaUrl,
+              imageFitMode: slide.imageFitMode,
+              focalPointX: slide.focalPointX,
+              focalPointY: slide.focalPointY,
+              mediaWidth: slide.mediaWidth,
+              mediaHeight: slide.mediaHeight,
               ctaLabel: slide.ctaLabel,
               ctaTarget: slide.ctaTarget,
               durationSeconds: slide.durationSeconds,

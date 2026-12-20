@@ -414,7 +414,12 @@ const ReceiptDocument: React.FC<ReceiptDocumentProps> = ({
         )}
 
         <div className="flex items-center justify-between gap-2">
-          <span className="text-zinc-600 receipt-bw-muted">Delivery Fee</span>
+          <span className="text-zinc-600 receipt-bw-muted">
+            Delivery Fee
+            {typeof order.deliveryDistanceKm === 'number'
+              ? ` (${order.deliveryDistanceKm.toFixed(2)} km road)`
+              : ''}
+          </span>
           <span className="font-mono-num text-zinc-900">
             {formatPHP(financials.deliveryFee)}
           </span>

@@ -32,6 +32,8 @@ import {
   validatePinAgainstBailenCoverage,
   type ReverseGeocodeResult,
 } from '../lib/maps';
+import { formatBailenBarangayDisplay, OUTSIDE_SERVICE_AREA_MESSAGE } from '../lib/bailen';
+import { BAILEN_MUNICIPAL_POLYGON } from '../lib/deliveryCoverage';
 
 export interface ConfirmedPinPayload {
   latitude: number;
@@ -75,6 +77,28 @@ function MapPanController({
       map.setZoom(zoom);
     }
   }, [map, target, zoom]);
+  return null;
+}
+
+function BailenBoundaryOverlay({ mapId }: { mapId: string }) {
+  const map = useMap(mapId);
+  useEffect(() => {
+    if (!map || typeof google === 'undefined' || !google.maps?.Polygon) return;
+    const polygon = new google.maps.Polygon({
+      paths: BAILEN_MUNICIPAL_POLYGON.map(([lat, lng]) => ({ lat, lng })),
+      strokeColor: '#991B1B',
+      strokeOpacity: 0.9,
+      strokeWeight: 2.5,
+      fillColor: '#F59E0B',
+      fillOpacity: 0.08,
+      clickable: false,
+      zIndex: 1,
+    });
+    polygon.setMap(map);
+    return () => {
+      polygon.setMap(null);
+    };
+  }, [map]);
   return null;
 }
 
@@ -329,9 +353,8 @@ export function DeliveryLocationPickerModal({
     [pin.lat, pin.lng, selectedBarangay, geocodeResult]
   );
 
-  const needsWarningAck =
-    coverageValidation.status === 'outside_coverage' ||
-    coverageValidation.status === 'barangay_mismatch';
+  const isOutsideCoverage = coverageValidation.status === 'outside_coverage';
+  const needsMismatchAck = coverageValidation.status === 'barangay_mismatch';
 
   if (!open) return null;
 
@@ -495,6 +518,7 @@ export function DeliveryLocationPickerModal({
                     target={panRequest?.target ?? null}
                     zoom={panRequest?.zoom}
                   />
+                  <BailenBoundaryOverlay mapId={pickerMapId} />
                   <AdvancedMarker
                     position={pin}
                     draggable={true}
@@ -545,7 +569,7 @@ export function DeliveryLocationPickerModal({
               </div>
               {selectedBarangay && (
                 <span className="text-[11px] font-semibold text-zinc-700 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded-full">
-                  Selected Barangay: Brgy. {selectedBarangay}
+                  Selected Barangay: Brgy. {formatBailenBarangayDisplay(selectedBarangay)}
                 </span>
               )}
             </div>
@@ -581,15 +605,28 @@ export function DeliveryLocationPickerModal({
               </div>
             )}
 
-            {needsWarningAck && (
+            {isOutsideCoverage && (
+              <div className="rounded-xl bg-red-50 border border-red-300 p-3 space-y-1.5">
+                <div className="flex items-start gap-2 text-xs text-red-900">
+                  <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">Outside Delivery Service Area</p>
+                    <p className="mt-0.5 leading-relaxed">{OUTSIDE_SERVICE_AREA_MESSAGE}</p>
+                    <p className="mt-1 text-[11px] text-red-700">
+                      Please drag the pin inside the outlined boundary of General Emilio Aguinaldo (Bailen), Cavite to continue.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {needsMismatchAck && (
               <div className="rounded-xl bg-amber-50 border border-amber-300 p-3 space-y-2.5">
                 <div className="flex items-start gap-2 text-xs text-amber-950">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <div>
                     <p className="font-bold">
-                      {coverageValidation.status === 'outside_coverage'
-                        ? 'Location Warning: Pin May Be Outside Bailen Coverage'
-                        : 'Location Warning: Pin May Differ From Selected Barangay'}
+                      Location Warning: Pin May Differ From Selected Barangay
                     </p>
                     <p className="mt-0.5 leading-relaxed">{coverageValidation.warningMessage}</p>
                   </div>
@@ -602,10 +639,9 @@ export function DeliveryLocationPickerModal({
                     className="mt-0.5 rounded border-amber-400 text-[#991B1B] focus:ring-[#991B1B]"
                   />
                   <span className="text-xs font-medium text-zinc-800">
-                    I have verified this pin position and confirm it marks my exact delivery drop-off
-                    for{' '}
+                    I confirm this pin is inside{' '}
                     <strong>
-                      Brgy. {selectedBarangay || 'selected barangay'}, General Emilio Aguinaldo (Bailen), Cavite
+                      Brgy. {formatBailenBarangayDisplay(selectedBarangay) || 'selected barangay'}, General Emilio Aguinaldo (Bailen), Cavite
                     </strong>
                     .
                   </span>
@@ -626,8 +662,9 @@ export function DeliveryLocationPickerModal({
           </button>
           <button
             type="button"
-            disabled={needsWarningAck && !outsideWarningVerified}
+            disabled={isOutsideCoverage || (needsMismatchAck && !outsideWarningVerified)}
             onClick={() => {
+              if (isOutsideCoverage) return;
               onConfirm({
                 latitude: pin.lat,
                 longitude: pin.lng,
@@ -641,7 +678,7 @@ export function DeliveryLocationPickerModal({
             className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-45 disabled:cursor-not-allowed text-white text-sm font-bold shadow-sm transition-colors"
           >
             <CheckCircle2 className="w-4 h-4" />
-            Confirm Location
+            {isOutsideCoverage ? 'Outside Bailen Boundary' : 'Confirm Location'}
           </button>
         </div>
       </div>

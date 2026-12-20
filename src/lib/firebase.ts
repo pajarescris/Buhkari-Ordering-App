@@ -28,7 +28,9 @@ function initFirestoreClient(): Firestore {
       return initializeFirestore(
         app,
         {
-          experimentalAutoDetectLongPolling: true,
+          // Force HTTP long-polling so Firestore does not fail the initial WebChannel stream
+          // with `[code=unavailable]` inside sandboxed iframes, proxies, or mobile WebViews.
+          experimentalForceLongPolling: true,
           localCache: persistentLocalCache({
             tabManager: persistentMultipleTabManager(),
           }),
@@ -39,7 +41,7 @@ function initFirestoreClient(): Firestore {
       try {
         return initializeFirestore(
           app,
-          { experimentalAutoDetectLongPolling: true },
+          { experimentalForceLongPolling: true },
           databaseId
         );
       } catch {
@@ -251,17 +253,17 @@ async function testConnection() {
   try {
     await probe();
   } catch (firstError) {
-    const firstMsg = firstError instanceof Error ? firstError.message : String(firstError);
-    if (!firstMsg.includes('the client is offline')) {
+    const firstMsg = (firstError instanceof Error ? firstError.message : String(firstError)).toLowerCase();
+    if (!firstMsg.includes('the client is offline') && !firstMsg.includes('unavailable')) {
       return;
     }
-    // Allow auto-detected long-polling fallback to establish before reporting a config issue
+    // Wait briefly and retry once before reporting a configuration issue
     await new Promise((resolve) => window.setTimeout(resolve, 2500));
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     try {
       await probe();
     } catch (retryError) {
-      const retryMsg = retryError instanceof Error ? retryError.message : String(retryError);
+      const retryMsg = (retryError instanceof Error ? retryError.message : String(retryError)).toLowerCase();
       if (retryMsg.includes('the client is offline')) {
         console.error('Please check your Firebase configuration.');
       }

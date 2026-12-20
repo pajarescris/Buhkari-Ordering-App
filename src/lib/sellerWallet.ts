@@ -1455,6 +1455,33 @@ export async function creditCodOrderToSellerWallets(params: {
     }
   }
 
+  // Finalize any seller-funded free shipping reserve (audit settle only; never double-deducts)
+  const sellerShipFee = roundPeso(
+    Math.max(0, Number(orderData.sellerFundedShippingAmount ?? order.sellerFundedShippingAmount ?? 0))
+  );
+  if (sellerShipFee > 0 && allocations.length > 0) {
+    try {
+      const { settleSellerShippingPromoAtomic } = await import('./promoService');
+      const primaryAlloc = allocations[0];
+      await settleSellerShippingPromoAtomic({
+        orderId: order.id,
+        orderNumber,
+        sellerUid: sanitizeStr(orderData.storeOwnerUid || primaryAlloc.sellerUid, 128),
+        storeId: sanitizeStr(orderData.storeId || primaryAlloc.storeId, 128),
+        storeName: sanitizeStr(orderData.storeName || primaryAlloc.storeName, 120),
+        promoCode: sanitizeStr(orderData.promoCode || orderData.shippingPromoCode || '', 40),
+        originalDeliveryFee: Math.max(
+          sellerShipFee,
+          roundPeso(Number(orderData.originalDeliveryFee ?? deliveryFeeExcluded))
+        ),
+        sellerFundedShippingAmount: sellerShipFee,
+        actorUid,
+      });
+    } catch (err) {
+      console.warn('Free shipping settlement hook note:', err);
+    }
+  }
+
   return {
     settledSellers,
     totalNetCredited,

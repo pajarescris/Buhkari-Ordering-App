@@ -23,6 +23,7 @@ import {
   ShoppingBag,
   Sparkles,
   Store,
+  Tag,
   Trash2,
   TrendingUp,
   Upload,
@@ -83,7 +84,12 @@ import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
 import { ProductCustomizationEditor } from './ProductCustomizationEditor';
 import { SellerFeaturedMenuView } from './SellerFeaturedMenuView';
 import { SellerMessagesView } from './SellerMessagesView';
+import { SellerPromotionsPanel } from './SellerPromotionsPanel';
 import { SellerWalletView } from './SellerWalletView';
+import {
+  reserveSellerShippingPromoAtomic,
+  reverseSellerShippingPromoAtomic,
+} from '../lib/promoService';
 
 interface SellerDashboardProps {
   onSwitchPortal: (portal: AppPortal) => void;
@@ -93,6 +99,7 @@ type SellerTab =
   | 'orders'
   | 'menu'
   | 'featured'
+  | 'promotions'
   | 'wallet'
   | 'messages'
   | 'sales'
@@ -537,14 +544,43 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     }
     setBusyOrderId(order.id);
     setFeedback(null);
+    let reservedShippingPromo = false;
     try {
+      const hasSellerFreeShip =
+        Number(order.sellerFundedShippingAmount || 0) > 0 &&
+        order.shippingPromoStatus !== 'reserved' &&
+        order.shippingPromoStatus !== 'settled';
+
+      if (action === 'accept' && hasSellerFreeShip) {
+        await reserveSellerShippingPromoAtomic({
+          order,
+          actorUid: user.uid,
+        });
+        reservedShippingPromo = true;
+      }
+
       const res = await sellerUpdateOrderInFirestore({
         order,
         sellerUid: user.uid,
         storeName: sellerStore.name,
         action,
         cancelReason: reason,
+        shippingPromoStatus:
+          action === 'accept' && hasSellerFreeShip
+            ? 'reserved'
+            : action === 'reject' && Number(order.sellerFundedShippingAmount || 0) > 0
+              ? 'reversed'
+              : undefined,
       });
+
+      if (action === 'reject' && Number(order.sellerFundedShippingAmount || 0) > 0) {
+        await reverseSellerShippingPromoAtomic({
+          order,
+          actorUid: user.uid,
+          reason: reason || 'Rejected by store',
+        });
+      }
+
       void ensureOrderNotification(
         res.updatedOrder,
         res.updatedOrder.status,
@@ -554,7 +590,9 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
       setRejectReason('');
       notify(
         action === 'accept'
-          ? `Order ${order.orderNumber} accepted.`
+          ? reservedShippingPromo
+            ? `Order ${order.orderNumber} accepted. Free shipping (${formatPeso(order.sellerFundedShippingAmount || 0)}) reserved from Earning Balance.`
+            : `Order ${order.orderNumber} accepted.`
           : action === 'preparing'
           ? `Order ${order.orderNumber} moved to Preparing.`
           : action === 'ready'
@@ -562,6 +600,13 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
           : `Order ${order.orderNumber} rejected.`
       );
     } catch (err) {
+      if (reservedShippingPromo) {
+        await reverseSellerShippingPromoAtomic({
+          order,
+          actorUid: user.uid,
+          reason: 'Order acceptance rolled back',
+        });
+      }
       notify(err instanceof Error ? err.message : 'Unable to update order.', 'err');
     } finally {
       setBusyOrderId(null);
@@ -893,6 +938,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                 ['orders', 'Orders', ShoppingBag, orderCounts.placed],
                 ['menu', 'Food Menu', UtensilsCrossed, 0],
                 ['featured', 'Featured Menu', Sparkles, 0],
+                ['promotions', 'Promotions', Tag, 0],
                 ['wallet', 'Wallet', Wallet, 0],
                 ['messages', 'Messages', MessageSquare, unreadStoreMessagesCount],
                 ['sales', 'Sales', BarChart3, 0],
@@ -1007,6 +1053,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
               ['orders', 'Orders', ShoppingBag, orderCounts.placed],
               ['menu', 'Food Menu', UtensilsCrossed, 0],
               ['featured', 'Featured Menu', Sparkles, 0],
+              ['promotions', 'Promotions', Tag, 0],
               ['messages', 'Messages', MessageSquare, unreadStoreMessagesCount],
               ['wallet', 'Wallet', Wallet, 0],
               ['sales', 'Sales', BarChart3, 0],
@@ -1659,6 +1706,18 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
             }}
             initialRenewFeaturedId={deepLinkRenewFeaturedId}
             onConsumeRenewDeepLink={() => setDeepLinkRenewFeaturedId(null)}
+          />
+        )}
+
+        {/* ==================== 2C. PROMOTIONS & DISCOUNTS TAB ==================== */}
+        {activeTab === 'promotions' && (
+          <SellerPromotionsPanel
+            sellerUid={user.uid}
+            store={sellerStore}
+            products={products}
+            onNotify={(title, message, type) =>
+              notify(`${title}: ${message}`, type === 'error' ? 'err' : 'ok')
+            }
           />
         )}
 

@@ -42,6 +42,8 @@ export function AdMediaFrame({
   onImageError,
 }: AdMediaFrameProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const mainImgRef = useRef<HTMLImageElement | null>(null);
+  const lastLoadedSrcRef = useRef<string | null>(null);
   const [boxSize, setBoxSize] = useState<{ width: number; height: number }>({
     width: compact ? 160 : 800,
     height: compact ? 100 : 340,
@@ -63,6 +65,19 @@ export function AdMediaFrame({
       ? { width: mediaWidth, height: mediaHeight }
       : null
   );
+
+  // Keep naturalSize aligned when slide metadata updates without resetting rendered image visibility
+  useEffect(() => {
+    if (mediaWidth && mediaHeight && mediaWidth > 0 && mediaHeight > 0) {
+      setNaturalSize((prev) =>
+        prev && prev.width === mediaWidth && prev.height === mediaHeight
+          ? prev
+          : { width: mediaWidth, height: mediaHeight }
+      );
+    } else if (!src) {
+      setNaturalSize(null);
+    }
+  }, [src, mediaWidth, mediaHeight]);
 
   // Measure actual Ads Display Box dimensions dynamically across mobile/tablet/desktop viewports
   useEffect(() => {
@@ -92,23 +107,22 @@ export function AdMediaFrame({
     return () => observer.disconnect();
   }, []);
 
-  // Resolve fsmedia:// URLs and reset loading/error state whenever src changes
+  // Resolve fsmedia:// URLs whenever src changes (never wipe loaded state on metadata-only updates)
   useEffect(() => {
     setFailed(false);
-    setImgLoaded(false);
-    if (mediaWidth && mediaHeight && mediaWidth > 0 && mediaHeight > 0) {
-      setNaturalSize({ width: mediaWidth, height: mediaHeight });
-    } else {
-      setNaturalSize(null);
-    }
 
     if (!src || !src.trim()) {
+      lastLoadedSrcRef.current = null;
       setResolvedSrc(null);
       setResolvingMedia(false);
+      setImgLoaded(false);
       return;
     }
 
     if (!src.startsWith(FSMEDIA_PREFIX)) {
+      if (lastLoadedSrcRef.current !== src) {
+        setImgLoaded(false);
+      }
       setResolvedSrc(src);
       setResolvingMedia(false);
       return;
@@ -116,6 +130,9 @@ export function AdMediaFrame({
 
     const cached = getCachedMediaDataUrl(src);
     if (cached) {
+      if (lastLoadedSrcRef.current !== cached) {
+        setImgLoaded(false);
+      }
       setResolvedSrc(cached);
       setResolvingMedia(false);
       return;
@@ -124,6 +141,7 @@ export function AdMediaFrame({
     let cancelled = false;
     setResolvingMedia(true);
     setResolvedSrc(null);
+    setImgLoaded(false);
 
     void resolveMediaAssetUrl(src).then((url) => {
       if (cancelled) return;
@@ -140,7 +158,7 @@ export function AdMediaFrame({
     return () => {
       cancelled = true;
     };
-  }, [src, mediaWidth, mediaHeight]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [src]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const layout = useMemo(() => {
     const natW = naturalSize?.width || mediaWidth || 1600;
@@ -156,7 +174,37 @@ export function AdMediaFrame({
     });
   }, [naturalSize, mediaWidth, mediaHeight, boxSize.width, boxSize.height, fitMode, focalPointX, focalPointY]);
 
-  const showShimmer = resolvingMedia || (Boolean(resolvedSrc) && !imgLoaded && !failed);
+  // If the browser already decoded a cached/data URL before React attached onLoad, reveal it immediately
+  useEffect(() => {
+    const el = mainImgRef.current;
+    if (!el || !resolvedSrc || failed) return;
+    if (el.complete && el.naturalWidth > 0) {
+      lastLoadedSrcRef.current = resolvedSrc;
+      const dims = { width: el.naturalWidth, height: el.naturalHeight };
+      setNaturalSize((prev) =>
+        prev && prev.width === dims.width && prev.height === dims.height ? prev : dims
+      );
+      setImgLoaded(true);
+    }
+  }, [resolvedSrc, failed, layout.resolvedMode]);
+
+  const handleMainImgLoad = (el: HTMLImageElement) => {
+    if (resolvedSrc) {
+      lastLoadedSrcRef.current = resolvedSrc;
+    }
+    if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+      const dims = { width: el.naturalWidth, height: el.naturalHeight };
+      setNaturalSize((prev) =>
+        prev && prev.width === dims.width && prev.height === dims.height ? prev : dims
+      );
+      onImageLoad?.(dims);
+    }
+    setImgLoaded(true);
+  };
+
+  const isDataUri = Boolean(resolvedSrc && resolvedSrc.startsWith('data:'));
+  const showShimmer = resolvingMedia;
+  const imgKey = src && src.length <= 256 ? src : 'ad-img';
 
   // Safe inset padding inside 'contain-ambient' mode so overlay arrows & caption never cover flyer edges
   const safePaddingClass = compact
@@ -169,10 +217,10 @@ export function AdMediaFrame({
   return (
     <div
       ref={containerRef}
-      className={`relative w-full h-full overflow-hidden bg-[#141416] select-none ${className}`}
+      className={`absolute inset-0 w-full h-full overflow-hidden bg-[#141416] select-none ${className}`}
     >
-      {/* Loading Shimmer */}
-      {showShimmer && (
+      {/* Loading Shimmer while resolving Firestore media asset */}
+      {(showShimmer || (Boolean(resolvedSrc) && !imgLoaded && !failed && !isDataUri)) && (
         <div
           aria-label={`Loading ${alt}`}
           className="absolute inset-0 z-0 bg-gradient-to-r from-[#19191D] via-[#27272C] to-[#19191D] animate-pulse"
@@ -199,10 +247,11 @@ export function AdMediaFrame({
               alt=""
               aria-hidden="true"
               draggable={false}
-              referrerPolicy="no-referrer"
+              decoding="sync"
+              {...(!isDataUri ? { referrerPolicy: 'no-referrer' as const } : {})}
               style={{ objectPosition: layout.objectPosition }}
-              className={`absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-45 pointer-events-none transition-opacity duration-300 ${
-                imgLoaded ? 'opacity-45' : 'opacity-0'
+              className={`absolute inset-0 w-full h-full object-cover scale-110 blur-2xl pointer-events-none transition-opacity duration-300 ${
+                imgLoaded || isDataUri ? 'opacity-45' : 'opacity-0'
               }`}
             />
             <div
@@ -211,23 +260,15 @@ export function AdMediaFrame({
             />
             <div className={`relative z-[1] w-full h-full flex items-center justify-center ${safePaddingClass}`}>
               <img
-                key={resolvedSrc}
+                ref={mainImgRef}
+                key={`${imgKey}:contain`}
                 src={resolvedSrc}
                 alt={alt}
                 loading={priority ? 'eager' : 'lazy'}
-                decoding="async"
-                fetchPriority={priority ? 'high' : 'auto'}
+                decoding="sync"
                 draggable={false}
-                referrerPolicy="no-referrer"
-                onLoad={(e) => {
-                  const el = e.currentTarget;
-                  if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-                    const dims = { width: el.naturalWidth, height: el.naturalHeight };
-                    setNaturalSize(dims);
-                    onImageLoad?.(dims);
-                  }
-                  setImgLoaded(true);
-                }}
+                {...(!isDataUri ? { referrerPolicy: 'no-referrer' as const } : {})}
+                onLoad={(e) => handleMainImgLoad(e.currentTarget)}
                 onError={() => {
                   setFailed(true);
                   onImageError?.();
@@ -237,38 +278,30 @@ export function AdMediaFrame({
                   maxHeight: layout.maxHeightPx ? `min(100%, ${layout.maxHeightPx}px)` : '100%',
                   objectPosition: layout.objectPosition,
                 }}
-                className={`w-full h-full object-contain rounded-lg shadow-lg transition-opacity duration-300 ${
-                  imgLoaded ? 'opacity-100' : 'opacity-0'
+                className={`w-full h-full object-contain rounded-lg shadow-lg transition-opacity duration-200 ${
+                  imgLoaded || isDataUri ? 'opacity-100' : 'opacity-0'
                 }`}
               />
             </div>
           </>
         ) : (
           <img
-            key={resolvedSrc}
+            ref={mainImgRef}
+            key={`${imgKey}:cover`}
             src={resolvedSrc}
             alt={alt}
             loading={priority ? 'eager' : 'lazy'}
-            decoding="async"
-            fetchPriority={priority ? 'high' : 'auto'}
+            decoding="sync"
             draggable={false}
-            referrerPolicy="no-referrer"
-            onLoad={(e) => {
-              const el = e.currentTarget;
-              if (el.naturalWidth > 0 && el.naturalHeight > 0) {
-                const dims = { width: el.naturalWidth, height: el.naturalHeight };
-                setNaturalSize(dims);
-                onImageLoad?.(dims);
-              }
-              setImgLoaded(true);
-            }}
+            {...(!isDataUri ? { referrerPolicy: 'no-referrer' as const } : {})}
+            onLoad={(e) => handleMainImgLoad(e.currentTarget)}
             onError={() => {
               setFailed(true);
               onImageError?.();
             }}
             style={{ objectPosition: layout.objectPosition }}
-            className={`w-full h-full object-cover transition-opacity duration-300 ${
-              imgLoaded ? 'opacity-100' : 'opacity-0'
+            className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-200 ${
+              imgLoaded || isDataUri ? 'opacity-100' : 'opacity-0'
             }`}
           />
         )

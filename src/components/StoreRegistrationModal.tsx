@@ -16,7 +16,12 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { BAILEN_BARANGAYS, BAILEN_MUNICIPALITY, BAILEN_PROVINCE } from '../lib/bailen';
+import {
+  BAILEN_BARANGAYS,
+  BAILEN_MUNICIPALITY,
+  BAILEN_PROVINCE,
+  formatBailenBarangayDisplay,
+} from '../lib/bailen';
 import {
   resubmitStoreApplicationDocs,
   submitStoreApplication,
@@ -844,7 +849,7 @@ export function StoreRegistrationModal({
                     >
                       {BAILEN_BARANGAYS.map((b) => (
                         <option key={b} value={b}>
-                          Brgy. {b}
+                          Brgy. {formatBailenBarangayDisplay(b)}
                         </option>
                       ))}
                     </select>

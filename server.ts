@@ -50,7 +50,16 @@ import {
   upsertRider,
   upsertUserAddress,
 } from './src/db/repository.ts';
-import { syncCustomerOrderToSharedFirestore } from './src/db/firestoreShared.ts';
+import {
+  invalidateSharedDeliveryAreasCache,
+  invalidateSharedDeliveryCoverageCache,
+  syncCustomerOrderToSharedFirestore,
+} from './src/db/firestoreShared.ts';
+import {
+  calculateAuthoritativeDeliveryQuote,
+  computeServerRoadDistance,
+  DeliveryPricingError,
+} from './src/db/deliveryPricing.ts';
 import { assertOfficialLaunchModeBackend } from './src/db/launchModeBackend.ts';
 import { processVerifiedSellerWithdrawalRequest } from './src/db/sellerWithdrawalBackend.ts';
 import { calculateRiderDeliveryFeeCommission } from './src/lib/riderCommissionMath.ts';
@@ -64,6 +73,9 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 function handleRouteError(res: Response, error: unknown, fallbackMessage: string) {
   if (error instanceof ApiBusinessError) {
     return res.status(error.statusCode).json({ error: error.message });
+  }
+  if (error instanceof DeliveryPricingError) {
+    return res.status(error.status).json({ error: error.code, message: error.message });
   }
   console.error(fallbackMessage, error);
   const message =
@@ -477,6 +489,50 @@ async function startServer() {
     }
   });
 
+  // === Real Road-Distance Routing Proxy (Google Routes API v2 + OSRM Road Fallback) ===
+
+  app.post('/api/maps/route-distance', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const route = await computeServerRoadDistance(
+        { lat: Number(req.body?.originLat), lng: Number(req.body?.originLng) },
+        { lat: Number(req.body?.destLat), lng: Number(req.body?.destLng) }
+      );
+      res.json(route);
+    } catch (error) {
+      handleRouteError(res, error, 'Road distance calculation failed.');
+    }
+  });
+
+  // === Authoritative Server-Side Delivery Fee Calculation (ONLY Active Pricing Engine) ===
+
+  app.post('/api/delivery/calculate-fee', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const storeId = String(req.body?.storeId || 'buhkari_house').trim() || 'buhkari_house';
+      const customerLat = Number(req.body?.customerLat);
+      const customerLng = Number(req.body?.customerLng);
+      const barangay = String(req.body?.barangay || '').trim();
+
+      if (!Number.isFinite(customerLat) || !Number.isFinite(customerLng) || !barangay) {
+        res.status(400).json({
+          error: 'INVALID_REQUEST',
+          message: 'Verified customer GPS pin and official Bailen barangay are required.',
+        });
+        return;
+      }
+
+      const quote = await calculateAuthoritativeDeliveryQuote({
+        storeId,
+        customerLat,
+        customerLng,
+        barangay,
+      });
+
+      res.json(quote);
+    } catch (error) {
+      handleRouteError(res, error, 'Delivery fee calculation failed.');
+    }
+  });
+
   // === Customer Saved Delivery Addresses ===
 
   app.get('/api/addresses', requireAuth, async (req: AuthRequest, res) => {
@@ -749,6 +805,8 @@ async function startServer() {
     try {
       if (!(await ensureAdmin(req, res))) return;
       const created = await upsertDeliveryArea(req.body);
+      invalidateSharedDeliveryAreasCache();
+      invalidateSharedDeliveryCoverageCache();
       res.status(201).json(created);
     } catch (error) {
       handleRouteError(res, error, 'Failed to create delivery area.');
@@ -762,6 +820,8 @@ async function startServer() {
         ...req.body,
         id: String(req.params.id),
       });
+      invalidateSharedDeliveryAreasCache();
+      invalidateSharedDeliveryCoverageCache();
       res.json(updated);
     } catch (error) {
       handleRouteError(res, error, 'Failed to update delivery area.');

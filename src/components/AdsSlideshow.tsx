@@ -93,6 +93,7 @@ function isRenderableMediaUrl(url: string): boolean {
   const trimmed = typeof url === 'string' ? url.trim() : '';
   if (!trimmed) return false;
   if (/^fsmedia:\/\/[a-zA-Z0-9_-]{1,128}$/.test(trimmed)) return true;
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) return true;
   if (trimmed.startsWith('/')) return true;
   try {
     const parsed = new URL(trimmed);
@@ -117,22 +118,30 @@ export function AdsSlideshow({
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(true);
-  const [failedMediaIds, setFailedMediaIds] = useState<Record<string, boolean>>({});
+  const [failedMediaKeys, setFailedMediaKeys] = useState<Record<string, boolean>>({});
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const touchStartXRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
 
   const safeIndex = currentIndex >= activeSlides.length ? 0 : currentIndex;
   const currentSlide = activeSlides[safeIndex];
+  const currentMediaKey = `${currentSlide.id}::${currentSlide.mediaUrl}`;
   const hasMultipleSlides = activeSlides.length > 1;
   const isVideoSlide = currentSlide.mediaType === 'video';
-  const mediaFailed = Boolean(failedMediaIds[currentSlide.id]);
+  const mediaFailed = Boolean(failedMediaKeys[currentMediaKey]);
 
   useEffect(() => {
     if (currentIndex >= activeSlides.length) {
       setCurrentIndex(0);
     }
   }, [activeSlides.length, currentIndex]);
+
+  // Clear stale media failure flags when the device reconnects to the internet
+  useEffect(() => {
+    const handleOnline = () => setFailedMediaKeys({});
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, []);
 
   // Preload next slide image so transitions on Android & mobile web have zero loading flicker
   useEffect(() => {
@@ -273,14 +282,14 @@ export function AdsSlideshow({
                 if (hasMultipleSlides) goNext();
               }}
               onError={() =>
-                setFailedMediaIds((prev) => ({ ...prev, [currentSlide.id]: true }))
+                setFailedMediaKeys((prev) => ({ ...prev, [currentMediaKey]: true }))
               }
               className="w-full h-full object-cover"
             />
           )
         ) : (
           <AdMediaFrame
-            key={currentSlide.id}
+            key={currentMediaKey}
             src={currentSlide.mediaUrl}
             alt={currentSlide.title || 'Bailen Food Hub featured advertisement'}
             fitMode={currentSlide.imageFitMode}
@@ -292,7 +301,7 @@ export function AdsSlideshow({
             hasBottomCaption={hasCaptionContent}
             priority
             onImageError={() =>
-              setFailedMediaIds((prev) => ({ ...prev, [currentSlide.id]: true }))
+              setFailedMediaKeys((prev) => ({ ...prev, [currentMediaKey]: true }))
             }
           />
         )}

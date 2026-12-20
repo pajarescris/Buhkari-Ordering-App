@@ -3010,7 +3010,13 @@ function RiderOrderDetailView({
             <span className="tabular-nums">{formatPHP(order.subtotal)}</span>
           </div>
           <div className="flex justify-between text-zinc-400">
-            <span>Delivery Fee (Brgy. {order.deliveryAddress?.barangay})</span>
+            <span>
+              Delivery Fee (Brgy. {order.deliveryAddress?.barangay}
+              {typeof order.deliveryDistanceKm === 'number'
+                ? ` · ${order.deliveryDistanceKm.toFixed(2)} km road`
+                : ''}
+              )
+            </span>
             <span className="tabular-nums">{formatPHP(order.deliveryFee)}</span>
           </div>
           <div className="flex justify-between text-sm font-extrabold text-white pt-1">

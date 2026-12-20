@@ -76,12 +76,20 @@ export async function apiRequest<T>(
   const maxAttempts = method === 'GET' ? 3 : 1;
   let lastError: unknown = null;
 
+  const timeoutMs = method === 'GET' ? 12_000 : 15_000;
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timeoutId =
+      typeof window !== 'undefined'
+        ? window.setTimeout(() => controller.abort(), timeoutMs)
+        : undefined;
     try {
       const response = await fetch(path, {
         method,
         headers,
         cache: 'no-store',
+        signal: controller.signal,
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
 
@@ -100,6 +108,8 @@ export async function apiRequest<T>(
           const errBody = await response.json().catch(() => null);
           if (errBody && typeof errBody.error === 'string' && errBody.error.trim()) {
             message = errBody.error;
+          } else if (errBody && typeof errBody.message === 'string' && errBody.message.trim()) {
+            message = errBody.message;
           }
         } else if (isTransientStatus) {
           throw new TransientNetworkError(
@@ -131,18 +141,29 @@ export async function apiRequest<T>(
         );
       }
     } catch (err) {
-      lastError = err;
-      const transient = isTransientNetworkError(err);
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      lastError = isAbort
+        ? new TransientNetworkError(
+            'Request timed out while reaching the server. Please try again.'
+          )
+        : err;
+      const transient = isAbort || isTransientNetworkError(err);
       if (transient && attempt < maxAttempts) {
         await waitMs(600 * attempt);
         continue;
       }
       if (transient) {
         throw new TransientNetworkError(
-          'Connection interrupted while reaching the server. Please check your internet connection.'
+          isAbort
+            ? 'Request timed out while reaching the server. Please tap Retry.'
+            : 'Connection interrupted while reaching the server. Please check your internet connection.'
         );
       }
       throw err;
+    } finally {
+      if (timeoutId !== undefined && typeof window !== 'undefined') {
+        window.clearTimeout(timeoutId);
+      }
     }
   }
 

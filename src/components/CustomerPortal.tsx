@@ -28,6 +28,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Store,
+  Tag,
   Trash2,
   Truck,
   User as UserIcon,
@@ -93,12 +94,21 @@ import {
   BAILEN_MUNICIPALITY,
   BAILEN_PROVINCE,
   OUTSIDE_SERVICE_AREA_MESSAGE,
+  formatBailenBarangayDisplay,
   formatCompleteDeliveryAddress,
   getBailenBarangayById,
   isApprovedBailenLocation,
   normalizeBailenBarangay,
   resolveBailenBarangayId,
 } from '../lib/bailen';
+import {
+  DEFAULT_DELIVERY_COVERAGE_SETTINGS,
+  formatDistanceKm,
+  isPointInBailenPolygon,
+  requestAuthoritativeDeliveryFee,
+  subscribeToDeliveryCoverageSettings,
+  type AuthoritativeDeliveryQuote,
+} from '../lib/deliveryCoverage';
 import {
   buildCartItemSignature,
   getActiveCustomizationGroups,
@@ -118,7 +128,9 @@ import {
   type CustomerNotificationSettings,
   type DeliveryAddressFields,
   type DeliveryArea,
+  type DeliveryCoverageSettings,
   type FeaturedDishListing,
+  type RouteDistanceResult,
   FIELD_LIMITS,
   FLAGSHIP_STORE_ID,
   FLAGSHIP_STORE_NAME,
@@ -130,12 +142,25 @@ import {
   type Order,
   type OrderLineItem,
   type OrderStatus,
+  type PromoCode,
   type Promotion,
   type SavedDeliveryAddress,
   type StoreAnnouncement,
   type StoreConversation,
   type VendorProduct,
 } from '../types';
+import {
+  evaluatePromoAcrossStoreGroups,
+  fetchSellerEarningBalanceOnce,
+  formatPromoBadgeLabel,
+  getStoreActivePromos,
+  groupCartItemsByStore,
+  isPromoCurrentlyValid,
+  normalizePromoCode,
+  recordPromoRedemptionAtomic,
+  subscribeToCustomerPromoUsage,
+  subscribeToPublicActivePromos,
+} from '../lib/promoService';
 import {
   createSellerNotification,
   normalizeFirestoreStore,
@@ -524,6 +549,24 @@ export function CustomerPortal({
   const [addressSaving, setAddressSaving] = useState(false);
   const [deletingAddressId, setDeletingAddressId] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
+
+  // Strict 14-barangay delivery coverage & road-distance pricing settings
+  const [coverageSettings, setCoverageSettings] = useState<DeliveryCoverageSettings>({
+    ...DEFAULT_DELIVERY_COVERAGE_SETTINGS,
+  });
+  const [storeRouteMap, setStoreRouteMap] = useState<
+    Record<
+      string,
+      {
+        status: 'loading' | 'ready' | 'error';
+        quote?: AuthoritativeDeliveryQuote;
+        error?: string;
+        originLat: number;
+        originLng: number;
+      }
+    >
+  >({});
+  const [routeRetryNonce, setRouteRetryNonce] = useState(0);
 
   // Customer orders (shared real-time Firestore primary + Cloud SQL fallback)
   const [firestoreOrders, setFirestoreOrders] = useState<Order[]>([]);
@@ -1617,13 +1660,12 @@ export function CustomerPortal({
     return map;
   }, [deliveryAreas]);
 
-  // Active & fee-configured Bailen delivery barangays
+  // Active official Bailen delivery barangays (coverage toggle ONLY — fees are road-distance based)
   const activeDeliveryAreas = useMemo(
     () =>
       deliveryAreas.filter(
         (a) =>
           a.isActive &&
-          a.feeConfigured &&
           Boolean(resolveBailenBarangayId(a.barangayId || a.barangayName || a.barangay || a.id))
       ),
     [deliveryAreas]
@@ -1676,14 +1718,14 @@ export function CustomerPortal({
       return null;
     }
     const area = areaByBarangayId.get(selectedAddressBailen.barangayId) || null;
-    if (!area || !area.isActive || !area.feeConfigured) return null;
+    if (!area || !area.isActive) return null;
     return area;
   }, [selectedAddress, selectedAddressBailen, selectedCheckoutBarangayId, areaByBarangayId]);
 
-  // Preview fee for whichever barangay is selected in the checkout dropdown (admin-configured only)
+  // Active barangay coverage reference for checkout display
   const previewDeliveryArea = useMemo(() => {
     if (matchedDeliveryArea) return matchedDeliveryArea;
-    if (selectedBarangayArea && selectedBarangayArea.feeConfigured && selectedBarangayArea.isActive) {
+    if (selectedBarangayArea && selectedBarangayArea.isActive) {
       return selectedBarangayArea;
     }
     return null;
@@ -1744,6 +1786,27 @@ export function CustomerPortal({
     [cart, isCartEntrySoldOut]
   );
 
+  const [activePromos, setActivePromos] = useState<PromoCode[]>([]);
+  const [customerPromoUsage, setCustomerPromoUsage] = useState<Record<string, number>>({});
+  const [sellerEarningBalances, setSellerEarningBalances] = useState<Record<string, number>>({});
+  const [promoCodeInput, setPromoCodeInput] = useState('');
+  const [appliedPromoCode, setAppliedPromoCode] = useState<string>('');
+  const [promoError, setPromoError] = useState<string>('');
+
+  useEffect(() => {
+    const unsub = subscribeToPublicActivePromos(setActivePromos);
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (!user?.uid) {
+      setCustomerPromoUsage({});
+      return;
+    }
+    const unsub = subscribeToCustomerPromoUsage(user.uid, setCustomerPromoUsage);
+    return () => unsub();
+  }, [user?.uid]);
+
   const cartCount = useMemo(() => cart.reduce((sum, item) => sum + item.quantity, 0), [cart]);
   const subtotal = useMemo(
     () =>
@@ -1758,11 +1821,489 @@ export function CustomerPortal({
       ),
     [cart]
   );
-  const deliveryFee = previewDeliveryArea ? previewDeliveryArea.deliveryFee : 0;
-  const totalAmount = Number((subtotal + deliveryFee).toFixed(2));
-  const meetsMinimumOrder = matchedDeliveryArea
-    ? subtotal >= matchedDeliveryArea.minOrderAmount
-    : false;
+
+  useEffect(() => {
+    const unsub = subscribeToDeliveryCoverageSettings((live) => {
+      setCoverageSettings(live);
+    });
+    return () => unsub();
+  }, []);
+
+  const selectedAddressPin = useMemo(
+    () => (selectedAddress ? getAddressCoordinates(selectedAddress) : null),
+    [selectedAddress]
+  );
+
+  const selectedAddressPinInsideBailen = useMemo(
+    () =>
+      selectedAddressPin
+        ? isPointInBailenPolygon(selectedAddressPin.lat, selectedAddressPin.lng)
+        : false,
+    [selectedAddressPin]
+  );
+
+  const baseCartStoreIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of cart) {
+      ids.add(entry.storeId || entry.menuItem.storeId || FLAGSHIP_STORE_ID);
+    }
+    return Array.from(ids);
+  }, [cart]);
+
+  // Resolve each store's registered GPS origin independently (fallback to flagship hub origin inside Bailen).
+  const storeOriginsById = useMemo(() => {
+    const map: Record<string, { lat: number; lng: number }> = {};
+    for (const sId of baseCartStoreIds) {
+      if (sId === FLAGSHIP_STORE_ID) {
+        map[sId] = {
+          lat: coverageSettings.flagshipStoreLat,
+          lng: coverageSettings.flagshipStoreLng,
+        };
+      } else {
+        const matched = approvedStores.find((s) => s.storeId === sId);
+        if (
+          matched &&
+          typeof matched.latitude === 'number' &&
+          typeof matched.longitude === 'number' &&
+          Number.isFinite(matched.latitude) &&
+          Number.isFinite(matched.longitude)
+        ) {
+          map[sId] = { lat: matched.latitude, lng: matched.longitude };
+        } else {
+          map[sId] = {
+            lat: coverageSettings.flagshipStoreLat,
+            lng: coverageSettings.flagshipStoreLng,
+          };
+        }
+      }
+    }
+    return map;
+  }, [baseCartStoreIds, approvedStores, coverageSettings.flagshipStoreLat, coverageSettings.flagshipStoreLng]);
+
+  const activeRouteBarangay = selectedAddressBailen?.barangay || selectedCheckoutBarangayName;
+
+  const routeBatchKey = useMemo(() => {
+    if (
+      !selectedAddressPin ||
+      !selectedAddressPinInsideBailen ||
+      !activeRouteBarangay ||
+      baseCartStoreIds.length === 0
+    ) {
+      return '';
+    }
+    const bracketsKey = (coverageSettings.distanceBrackets || [])
+      .map((b) => `${b.minKm}-${b.maxKm}:${b.fee}`)
+      .join(',');
+    const originsKey = baseCartStoreIds
+      .map((id) => {
+        const o = storeOriginsById[id];
+        return `${id}:${o.lat.toFixed(5)},${o.lng.toFixed(5)}`;
+      })
+      .sort()
+      .join(';');
+    return `${activeRouteBarangay}|${selectedAddressPin.lat.toFixed(5)},${selectedAddressPin.lng.toFixed(5)}|${coverageSettings.useDistanceBrackets ? 1 : 0}|${coverageSettings.baseFee}|${coverageSettings.baseKmIncluded}|${coverageSettings.perKmRate}|${coverageSettings.minDeliveryFee}|${coverageSettings.maxDeliveryFee}|${coverageSettings.maxDeliveryDistanceKm}|${bracketsKey}|${originsKey}|r${routeRetryNonce}`;
+  }, [
+    activeRouteBarangay,
+    selectedAddressPin,
+    selectedAddressPinInsideBailen,
+    baseCartStoreIds,
+    storeOriginsById,
+    coverageSettings,
+    routeRetryNonce,
+  ]);
+
+  const routeInputsRef = useRef({
+    activeRouteBarangay,
+    selectedAddressPin,
+    baseCartStoreIds,
+    storeOriginsById,
+    coverageSettings,
+    routeRetryNonce,
+  });
+  routeInputsRef.current = {
+    activeRouteBarangay,
+    selectedAddressPin,
+    baseCartStoreIds,
+    storeOriginsById,
+    coverageSettings,
+    routeRetryNonce,
+  };
+
+  // Fetch AUTHORITATIVE server-validated road-distance fee per store whenever pin, barangay, rates, brackets, cart stores, or retry nonce change.
+  // Keyed strictly on primitive routeBatchKey so unrelated object-reference updates never cancel an in-flight request into a permanent "Calculating..." state.
+  useEffect(() => {
+    if (!routeBatchKey) return;
+
+    const {
+      activeRouteBarangay: barangay,
+      selectedAddressPin: pin,
+      baseCartStoreIds: storeIds,
+      storeOriginsById: origins,
+      coverageSettings: settings,
+      routeRetryNonce: retryNonce,
+    } = routeInputsRef.current;
+
+    if (!pin || !barangay || storeIds.length === 0) return;
+
+    let cancelled = false;
+    setStoreRouteMap((prev) => {
+      const next = { ...prev };
+      for (const sId of storeIds) {
+        const o = origins[sId] || {
+          lat: settings.flagshipStoreLat,
+          lng: settings.flagshipStoreLng,
+        };
+        next[sId] = {
+          status: 'loading',
+          originLat: o.lat,
+          originLng: o.lng,
+        };
+      }
+      return next;
+    });
+
+    void Promise.all(
+      storeIds.map(async (sId) => {
+        const o = origins[sId] || {
+          lat: settings.flagshipStoreLat,
+          lng: settings.flagshipStoreLng,
+        };
+        try {
+          const quote = await requestAuthoritativeDeliveryFee({
+            storeId: sId,
+            customerLat: pin.lat,
+            customerLng: pin.lng,
+            barangay,
+            fallbackStoreOrigin: o,
+            settings,
+            forceRefresh: retryNonce > 0,
+          });
+          return {
+            sId,
+            ok: true as const,
+            quote,
+            originLat: quote.storeLatitude,
+            originLng: quote.storeLongitude,
+          };
+        } catch (err) {
+          return {
+            sId,
+            ok: false as const,
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Unable to calculate road distance for this store.',
+            originLat: o.lat,
+            originLng: o.lng,
+          };
+        }
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      setStoreRouteMap((prev) => {
+        const next = { ...prev };
+        for (const r of results) {
+          next[r.sId] = r.ok
+            ? { status: 'ready', quote: r.quote, originLat: r.originLat, originLng: r.originLng }
+            : { status: 'error', error: r.error, originLat: r.originLat, originLng: r.originLng };
+        }
+        return next;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [routeBatchKey]);
+
+  const storeDeliveryCalcById = useMemo(() => {
+    const out: Record<
+      string,
+      {
+        allowed: boolean;
+        loading: boolean;
+        reason?: string;
+        fee: number;
+        feeSource: 'distance_bracket' | 'distance_formula';
+        breakdown: string;
+        distanceKm: number | null;
+        distanceMeters: number | null;
+        durationMinutes: number | null;
+        routeSource?: RouteDistanceResult['source'];
+        originLat: number;
+        originLng: number;
+      }
+    > = {};
+
+    for (const sId of baseCartStoreIds) {
+      const origin = storeOriginsById[sId] || {
+        lat: coverageSettings.flagshipStoreLat,
+        lng: coverageSettings.flagshipStoreLng,
+      };
+
+      if (!selectedAddressPin) {
+        out[sId] = {
+          allowed: false,
+          loading: false,
+          reason: 'Pin your delivery location on the map to calculate road distance.',
+          fee: 0,
+          feeSource: 'distance_formula',
+          breakdown: 'Awaiting delivery map pin',
+          distanceKm: null,
+          distanceMeters: null,
+          durationMinutes: null,
+          originLat: origin.lat,
+          originLng: origin.lng,
+        };
+        continue;
+      }
+
+      if (!selectedAddressPinInsideBailen) {
+        out[sId] = {
+          allowed: false,
+          loading: false,
+          reason: OUTSIDE_SERVICE_AREA_MESSAGE,
+          fee: 0,
+          feeSource: 'distance_formula',
+          breakdown: 'Outside General Emilio Aguinaldo boundary',
+          distanceKm: null,
+          distanceMeters: null,
+          durationMinutes: null,
+          originLat: origin.lat,
+          originLng: origin.lng,
+        };
+        continue;
+      }
+
+      if (!activeRouteBarangay) {
+        out[sId] = {
+          allowed: false,
+          loading: false,
+          reason: 'Select your Bailen barangay to calculate the road-distance delivery fee.',
+          fee: 0,
+          feeSource: 'distance_formula',
+          breakdown: 'Awaiting barangay selection',
+          distanceKm: null,
+          distanceMeters: null,
+          durationMinutes: null,
+          originLat: origin.lat,
+          originLng: origin.lng,
+        };
+        continue;
+      }
+
+      const routeEntry = storeRouteMap[sId];
+      if (!routeEntry || routeEntry.status === 'loading') {
+        out[sId] = {
+          allowed: false,
+          loading: true,
+          reason: 'Calculating actual road distance...',
+          fee: 0,
+          feeSource: 'distance_formula',
+          breakdown: 'Calculating road route...',
+          distanceKm: null,
+          distanceMeters: null,
+          durationMinutes: null,
+          originLat: origin.lat,
+          originLng: origin.lng,
+        };
+        continue;
+      }
+
+      if (routeEntry.status === 'error' || !routeEntry.quote) {
+        out[sId] = {
+          allowed: false,
+          loading: false,
+          reason:
+            routeEntry.error ||
+            'Unable to verify actual road distance for this store right now.',
+          fee: 0,
+          feeSource: 'distance_formula',
+          breakdown: 'Road distance unavailable',
+          distanceKm: null,
+          distanceMeters: null,
+          durationMinutes: null,
+          originLat: origin.lat,
+          originLng: origin.lng,
+        };
+        continue;
+      }
+
+      const quote = routeEntry.quote;
+      out[sId] = {
+        allowed: quote.allowed,
+        loading: false,
+        reason: quote.reason,
+        fee: quote.fee,
+        feeSource: quote.feeSource,
+        breakdown: quote.breakdown,
+        distanceKm: quote.distanceKm,
+        distanceMeters: quote.distanceMeters,
+        durationMinutes: quote.durationMinutes,
+        routeSource: quote.routeSource,
+        originLat: quote.storeLatitude,
+        originLng: quote.storeLongitude,
+      };
+    }
+
+    return out;
+  }, [
+    baseCartStoreIds,
+    storeOriginsById,
+    coverageSettings,
+    selectedAddressPin,
+    selectedAddressPinInsideBailen,
+    activeRouteBarangay,
+    storeRouteMap,
+  ]);
+
+  const anyStoreDistanceLoading = useMemo(
+    () => Object.values(storeDeliveryCalcById).some((c) => c.loading),
+    [storeDeliveryCalcById]
+  );
+
+  const firstDistanceBlockingError = useMemo(() => {
+    for (const c of Object.values(storeDeliveryCalcById)) {
+      if (!c.allowed && !c.loading && c.reason) return c.reason;
+    }
+    return '';
+  }, [storeDeliveryCalcById]);
+
+  const cartStoreGroups = useMemo(
+    () =>
+      groupCartItemsByStore(cart, (entry) => {
+        const sId = entry.storeId || entry.menuItem.storeId || FLAGSHIP_STORE_ID;
+        const matchedStore =
+          sId !== FLAGSHIP_STORE_ID
+            ? approvedStores.find((s) => s.storeId === sId) || null
+            : null;
+        const calc = storeDeliveryCalcById[sId];
+        return {
+          storeId: sId,
+          storeName:
+            matchedStore?.name ||
+            entry.storeName ||
+            entry.menuItem.storeName ||
+            FLAGSHIP_STORE_NAME,
+          storeOwnerUid:
+            sId === FLAGSHIP_STORE_ID
+              ? ''
+              : matchedStore?.ownerUid || entry.storeOwnerUid || '',
+          deliveryFee: calc && calc.allowed ? calc.fee : 0,
+        };
+      }),
+    [cart, approvedStores, storeDeliveryCalcById]
+  );
+
+  const isMultiStoreCart = cartStoreGroups.length > 1;
+
+  // Fetch earning balances ONLY for wallets the signed-in user is authorized to read (own store or admin).
+  // For regular customers, seller-funded free shipping availability is strictly enforced atomically when the seller accepts the order.
+  useEffect(() => {
+    const ownerUids = Array.from(
+      new Set(cartStoreGroups.map((g) => g.storeOwnerUid).filter(Boolean))
+    ).filter((uid) => isAdmin || (user?.uid && uid === user.uid));
+    if (ownerUids.length === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      ownerUids.map(async (uid) => ({ uid, bal: await fetchSellerEarningBalanceOnce(uid) }))
+    ).then((results) => {
+      if (cancelled) return;
+      setSellerEarningBalances((prev) => {
+        const next = { ...prev };
+        for (const r of results) next[r.uid] = r.bal;
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [cartStoreGroups, isAdmin, user?.uid]);
+
+  const appliedPromoObj = useMemo(
+    () =>
+      appliedPromoCode
+        ? activePromos.find((p) => p.code === appliedPromoCode) || null
+        : null,
+    [activePromos, appliedPromoCode]
+  );
+
+  // Promo evaluation runs AFTER independent road-distance delivery fees are computed per store,
+  // so seller-funded Free Shipping promos cover the EXACT calculated shipping fee!
+  const promoEvaluation = useMemo(() => {
+    if (!appliedPromoObj || cartStoreGroups.length === 0) return null;
+    return evaluatePromoAcrossStoreGroups({
+      promo: appliedPromoObj,
+      storeGroups: cartStoreGroups,
+      customerUsageMap: customerPromoUsage,
+      sellerEarningBalances,
+    });
+  }, [appliedPromoObj, cartStoreGroups, customerPromoUsage, sellerEarningBalances]);
+
+  const eligibleCartPromos = useMemo(() => {
+    if (cartStoreGroups.length === 0) return [];
+    const storeIds = new Set(cartStoreGroups.map((g) => g.storeId));
+    return activePromos.filter((p) => {
+      if (!isPromoCurrentlyValid(p).valid) return false;
+      if (p.scope === 'platform') return true;
+      for (const sid of storeIds) {
+        if (getStoreActivePromos([p], sid).length > 0) return true;
+      }
+      return false;
+    });
+  }, [activePromos, cartStoreGroups]);
+
+  const deliveryFee = previewDeliveryArea
+    ? Number(cartStoreGroups.reduce((sum, g) => sum + g.deliveryFee, 0).toFixed(2))
+    : 0;
+  const promoFoodDiscount = promoEvaluation?.eligible ? promoEvaluation.totalFoodDiscount : 0;
+  const promoShippingDiscount = promoEvaluation?.eligible
+    ? promoEvaluation.totalShippingDiscount
+    : 0;
+  const totalAmount = Number(
+    Math.max(0, subtotal - promoFoodDiscount + deliveryFee - promoShippingDiscount).toFixed(2)
+  );
+  const meetsMinimumOrder = cartStoreGroups.length > 0;
+
+  const handleApplyPromoCode = (rawCode?: string) => {
+    const normalized = normalizePromoCode(rawCode ?? promoCodeInput);
+    setPromoError('');
+    if (!normalized) {
+      setPromoError('Please enter a promo code.');
+      return;
+    }
+    const found = activePromos.find((p) => p.code === normalized);
+    if (!found) {
+      setPromoError(`Promo code "${normalized}" is invalid, inactive, or expired.`);
+      setAppliedPromoCode('');
+      return;
+    }
+    const check = evaluatePromoAcrossStoreGroups({
+      promo: found,
+      storeGroups: cartStoreGroups,
+      customerUsageMap: customerPromoUsage,
+      sellerEarningBalances,
+    });
+    if (!check.eligible) {
+      setPromoError(check.reason || `Promo code "${normalized}" is not eligible for your cart.`);
+      setAppliedPromoCode('');
+      return;
+    }
+    setPromoCodeInput(normalized);
+    setAppliedPromoCode(normalized);
+    setPromoError('');
+    showToast(
+      `Promo ${normalized} Applied`,
+      `You save ${formatPHP(check.totalSavings)} on this order!`,
+      'success'
+    );
+  };
+
+  const handleRemovePromoCode = () => {
+    setAppliedPromoCode('');
+    setPromoCodeInput('');
+    setPromoError('');
+  };
 
   const activeOrdersCount = useMemo(
     () => orders.filter((o) => o.status !== 'delivered' && o.status !== 'cancelled').length,
@@ -2238,23 +2779,8 @@ export function CustomerPortal({
       return;
     }
 
-    if (cart.length > 0 && activeCartStoreId !== incomingStoreId) {
-      setPendingStoreSwitch({
-        currentStoreName: activeCartStoreName,
-        nextStoreName: incomingStoreName,
-        onConfirm: () => {
-          commitPlainItemToCart(item, true);
-          setPendingStoreSwitch(null);
-          showToast(
-            'Started New Bag',
-            `Added 1× ${item.name} from ${incomingStoreName}.`,
-            'success'
-          );
-        },
-      });
-      return;
-    }
-
+    // Multi-seller cart enabled: allow items from multiple approved stores in one bag;
+    // checkout automatically splits them into linked per-store orders with independent delivery fees & promos.
     commitPlainItemToCart(item, false);
   };
 
@@ -2278,7 +2804,7 @@ export function CustomerPortal({
     addToCart(enriched);
     if (
       !productHasActiveCustomizations(enriched) &&
-      (cart.length === 0 || activeCartStoreId === FLAGSHIP_STORE_ID)
+      true
     ) {
       showToast('Added to Delivery Bag', `1× ${item.name} from ${FLAGSHIP_STORE_NAME}`, 'success');
     }
@@ -2300,7 +2826,7 @@ export function CustomerPortal({
       ownerUid: store.ownerUid,
     };
     addToCart(enriched);
-    if (!productHasActiveCustomizations(enriched) && (cart.length === 0 || activeCartStoreId === store.storeId)) {
+    if (!productHasActiveCustomizations(enriched)) {
       showToast('Added to Delivery Bag', `1× ${product.name} from ${store.name}`, 'success');
     }
   };
@@ -2422,6 +2948,10 @@ export function CustomerPortal({
         'Please tap "Select Location on Map" and confirm your delivery pin so our rider can locate your address accurately.',
         'error'
       );
+      return;
+    }
+    if (!isPointInBailenPolygon(pinCoords.lat, pinCoords.lng)) {
+      showToast('Outside Delivery Area', OUTSIDE_SERVICE_AREA_MESSAGE, 'error');
       return;
     }
 
@@ -2595,6 +3125,19 @@ export function CustomerPortal({
       );
       return;
     }
+    const confirmedPinCoords = getAddressCoordinates(selectedAddress);
+    if (!confirmedPinCoords || !isPointInBailenPolygon(confirmedPinCoords.lat, confirmedPinCoords.lng)) {
+      setCheckoutError(OUTSIDE_SERVICE_AREA_MESSAGE);
+      return;
+    }
+    if (anyStoreDistanceLoading) {
+      setCheckoutError('Please wait while we calculate the actual road distance to your pin.');
+      return;
+    }
+    if (firstDistanceBlockingError) {
+      setCheckoutError(firstDistanceBlockingError);
+      return;
+    }
     if (!checkoutPinReviewed) {
       setCheckoutError(
         'Please review and confirm your pinned delivery location below before placing your order.'
@@ -2602,36 +3145,229 @@ export function CustomerPortal({
       return;
     }
     if (!matchedDeliveryArea) {
-      const rawArea = areaByBarangayId.get(selectedAddressBailen.barangayId) || null;
-      if (rawArea && rawArea.isActive && !rawArea.feeConfigured) {
-        setCheckoutError(
-          `Admin Configuration Warning: Delivery fee for Brgy. ${selectedAddressBailen.barangay} has not been configured yet. Please contact Bailen Food Hub admin.`
-        );
-      } else {
-        setCheckoutError(
-          `Brgy. ${selectedAddressBailen.barangay}, ${BAILEN_MUNICIPALITY} is Currently Not Available for delivery. Please choose another available barangay.`
-        );
-      }
-      return;
-    }
-    if (!meetsMinimumOrder) {
       setCheckoutError(
-        `This barangay requires a minimum food order of ${formatPHP(matchedDeliveryArea.minOrderAmount)}.`
+        `Brgy. ${formatBailenBarangayDisplay(selectedAddressBailen.barangay)}, ${BAILEN_MUNICIPALITY} is Currently Not Available for delivery. Please choose another available barangay.`
       );
       return;
     }
     if (submittingOrder) return;
 
-    const isVendorStoreOrder = activeCartStoreId !== FLAGSHIP_STORE_ID;
-    const hasMixedStores = cart.some(
-      (entry) => (entry.storeId || entry.menuItem.storeId || FLAGSHIP_STORE_ID) !== activeCartStoreId
-    );
-    if (hasMixedStores) {
-      setCheckoutError(
-        'Your delivery bag contains items from multiple stores. Please keep items from one store per order.'
-      );
+    // Multi-seller cart path: split cleanly into linked per-store orders sharing checkoutGroupId
+    if (cartStoreGroups.length > 1) {
+      setSubmittingOrder(true);
+      try {
+        const checkoutGroupId = checkoutIdempotencyKey;
+        const pinCoords = getAddressCoordinates(selectedAddress);
+        const canonicalBarangay = selectedAddressBailen.barangay;
+
+        const areaSnap = await getDoc(doc(db, 'deliveryAreas', selectedAddressBailen.barangayId));
+        if (areaSnap.exists() && areaSnap.data()?.isActive !== true) {
+          throw new Error(
+            `Brgy. ${formatBailenBarangayDisplay(canonicalBarangay)}, ${BAILEN_MUNICIPALITY} is Currently Not Available for delivery.`
+          );
+        }
+
+        const createdOrders: Order[] = [];
+        for (const group of cartStoreGroups) {
+          const isVendor = group.storeId !== FLAGSHIP_STORE_ID;
+          const liveCatalogById = new Map<string, MenuItem>(
+            (isVendor ? vendorProducts : menuItems).map((m) => [m.id, m])
+          );
+          const orderItems: OrderLineItem[] = group.items.map((entry) => {
+            const authoritativeItem = liveCatalogById.get(entry.menuItem.id) || entry.menuItem;
+            const priced = validateAndPriceCustomizedItem({
+              menuItem: authoritativeItem,
+              quantity: Math.max(1, Math.floor(entry.quantity)),
+              selections: (entry.selectedOptions || []).map((opt) => ({
+                groupId: opt.groupId,
+                optionId: opt.optionId,
+                quantity: opt.quantity,
+              })),
+              specialInstructions: entry.specialInstructions,
+            });
+            if (!priced.valid || !priced.lineItem) {
+              throw new Error(
+                priced.firstError ||
+                  `Please review your choices for "${authoritativeItem.name}" (${group.storeName}).`
+              );
+            }
+            return priced.lineItem;
+          });
+          const orderSubtotal = Number(
+            orderItems.reduce((s, it) => s + it.lineTotal, 0).toFixed(2)
+          );
+
+          const storeCalc = storeDeliveryCalcById[group.storeId];
+          if (!storeCalc || !storeCalc.allowed || storeCalc.distanceKm === null) {
+            throw new Error(
+              storeCalc?.reason ||
+                `Unable to verify road-distance delivery fee for ${group.storeName}.`
+            );
+          }
+          const storeLiveDeliveryFee = storeCalc.fee;
+          const storePromoEval =
+            promoEvaluation?.eligible && promoEvaluation.byStoreId[group.storeId]?.eligible
+              ? promoEvaluation.byStoreId[group.storeId]
+              : null;
+          const storeFoodDisc = storePromoEval ? storePromoEval.foodDiscount : 0;
+          const storeShipDisc = storePromoEval
+            ? Math.min(storeLiveDeliveryFee, storePromoEval.shippingDiscount)
+            : 0;
+          const storeOrderTotal = Number(
+            Math.max(0, orderSubtotal - storeFoodDisc + storeLiveDeliveryFee - storeShipDisc).toFixed(2)
+          );
+          const now = new Date();
+          const ymd = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+            now.getDate()
+          ).padStart(2, '0')}`;
+          const randCode = Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, 'X');
+          const safeSuffix = group.storeId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 24);
+          const perOrderId = `${checkoutGroupId}_${safeSuffix}`;
+
+          const orderDoc: Order = {
+            id: perOrderId,
+            orderId: perOrderId,
+            orderNumber: `BH-${ymd}-${randCode}`,
+            idempotencyKey: perOrderId,
+            checkoutGroupId,
+            customerId: user.uid,
+            customerName:
+              selectedAddress.fullName || profile?.displayName || user.displayName || 'Customer',
+            customerPhone: selectedAddress.mobileNumber || profile?.mobileNumber || '',
+            customerEmail: (user.email || profile?.email || '').toLowerCase(),
+            storeId: group.storeId,
+            storeName: group.storeName,
+            storeOwnerUid: group.storeOwnerUid,
+            deliveryAddress: {
+              fullName:
+                selectedAddress.fullName || profile?.displayName || user.displayName || 'Customer',
+              mobileNumber: selectedAddress.mobileNumber || profile?.mobileNumber || '',
+              province: BAILEN_PROVINCE,
+              city: BAILEN_MUNICIPALITY,
+              barangay: canonicalBarangay,
+              streetAddress: selectedAddress.streetAddress,
+              houseNumber: selectedAddress.houseNumber || '',
+              landmark: selectedAddress.landmark,
+              instructions: selectedAddress.instructions || '',
+              latitude: pinCoords ? pinCoords.lat : null,
+              longitude: pinCoords ? pinCoords.lng : null,
+              mapAddress: selectedAddress.mapAddress || '',
+              locationConfirmed: Boolean(pinCoords),
+              locationUpdatedAt: new Date().toISOString(),
+            },
+            barangay: canonicalBarangay,
+            latitude: pinCoords ? pinCoords.lat : null,
+            longitude: pinCoords ? pinCoords.lng : null,
+            mapAddress: selectedAddress.mapAddress || '',
+            locationConfirmed: Boolean(pinCoords),
+            locationUpdatedAt: new Date().toISOString(),
+            deliveryAreaId: selectedAddressBailen.barangayId,
+            estimatedDeliveryTime: matchedDeliveryArea.estimatedTime || '30–45 mins',
+            items: orderItems,
+            subtotal: orderSubtotal,
+            deliveryFee: storeLiveDeliveryFee,
+            originalDeliveryFee: storeLiveDeliveryFee,
+            deliveryDistanceKm: storeCalc.distanceKm,
+            deliveryDistanceMeters: storeCalc.distanceMeters ?? undefined,
+            deliveryDurationMinutes: storeCalc.durationMinutes ?? undefined,
+            deliveryRouteSource: storeCalc.routeSource,
+            deliveryFeeSource: storeCalc.feeSource,
+            storeLatitude: storeCalc.originLat,
+            storeLongitude: storeCalc.originLng,
+            deliveryFeeBreakdown: storeCalc.breakdown,
+            totalAmount: storeOrderTotal,
+            promoCode: storePromoEval && appliedPromoObj ? appliedPromoObj.code : '',
+            promoTitle: storePromoEval && appliedPromoObj ? appliedPromoObj.title : '',
+            promoDiscount: storeFoodDisc,
+            shippingPromoCode:
+              storeShipDisc > 0 && appliedPromoObj ? appliedPromoObj.code : '',
+            shippingDiscount: storeShipDisc,
+            promoFundingSource: storePromoEval && appliedPromoObj ? appliedPromoObj.fundingSource : undefined,
+            promoOwnerRole: storePromoEval && appliedPromoObj ? appliedPromoObj.ownerRole : undefined,
+            promoScope: storePromoEval && appliedPromoObj ? appliedPromoObj.scope : undefined,
+            sellerFundedDiscountAmount: storePromoEval ? storePromoEval.sellerFundedAmount : 0,
+            platformFundedDiscountAmount: storePromoEval ? storePromoEval.platformFundedAmount : 0,
+            sellerFundedShippingAmount: storePromoEval
+              ? storePromoEval.sellerFundedShippingAmount
+              : 0,
+            shippingPromoStatus:
+              storePromoEval && storePromoEval.sellerFundedShippingAmount > 0
+                ? 'pending_acceptance'
+                : 'none',
+            fulfillmentType: 'delivery',
+            paymentMethod: 'COD',
+            paymentStatus: 'pending_collection',
+            status: 'placed',
+            orderStatus: 'placed',
+            riderId: '',
+            assignedRiderId: '',
+            riderName: '',
+            riderPhone: '',
+            riderAcknowledged: false,
+            statusHistory: [
+              {
+                status: 'placed',
+                note: `Order placed by customer for ${group.storeName} (Cash on Delivery)`,
+                timestampMs: Date.now(),
+                actorRole: 'customer',
+              },
+            ],
+            cancelReason: '',
+            codCollectedAtMs: 0,
+            codCollectedBy: '',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+
+          await syncNewCustomerOrderToFirestore(orderDoc);
+          if (storePromoEval && appliedPromoObj) {
+            await recordPromoRedemptionAtomic({
+              order: orderDoc,
+              promo: appliedPromoObj,
+              customerId: user.uid,
+              customerName: orderDoc.customerName || 'Customer',
+              customerEmail: orderDoc.customerEmail || '',
+              evaluation: storePromoEval,
+            });
+          }
+          if (isVendor && group.storeOwnerUid && group.storeOwnerUid !== user.uid) {
+            void createSellerNotification({
+              recipientUid: group.storeOwnerUid,
+              storeId: group.storeId,
+              storeName: group.storeName,
+              type: 'new_order',
+              title: `New Order ${orderDoc.orderNumber}!`,
+              message: `New COD order from ${orderDoc.customerName} (${formatPHP(orderDoc.subtotal)} food subtotal, Brgy. ${orderDoc.barangay}).`,
+              relatedOrderId: orderDoc.id,
+              orderNumber: orderDoc.orderNumber,
+            });
+          }
+          await ensureOrderNotification(orderDoc, 'placed');
+          createdOrders.push(orderDoc);
+        }
+
+        setCart([]);
+        handleRemovePromoCode();
+        setCheckoutIdempotencyKey(generateSafeId('ord'));
+        await refreshOrders(true);
+        if (createdOrders[0]) setSelectedOrderId(createdOrders[0].id);
+        setActiveTab('orders');
+        showToast(
+          `${createdOrders.length} Orders Placed!`,
+          `Split across ${createdOrders.length} stores with separate delivery fees. Total payable: ${formatPHP(
+            createdOrders.reduce((s, o) => s + o.totalAmount, 0)
+          )}.`,
+          'success'
+        );
+      } catch (err) {
+        setCheckoutError(formatUserFriendlyError(err));
+      } finally {
+        setSubmittingOrder(false);
+      }
       return;
     }
+
+    const isVendorStoreOrder = activeCartStoreId !== FLAGSHIP_STORE_ID;
 
     let matchedVendorStore = isVendorStoreOrder
       ? approvedStores.find((s) => s.storeId === activeCartStoreId) || null
@@ -2773,9 +3509,7 @@ export function CustomerPortal({
         }
       }
 
-      // Live-verify delivery area fee & availability against Firestore
-      let liveDeliveryFee = Number(matchedDeliveryArea.deliveryFee);
-      let liveMinOrder = Number(matchedDeliveryArea.minOrderAmount || 0);
+      // Live-verify barangay coverage availability against Firestore (NO flat barangay fee override)
       try {
         const areaSnap = await getDoc(doc(db, 'deliveryAreas', selectedAddressBailen.barangayId));
         if (areaSnap.exists()) {
@@ -2784,14 +3518,6 @@ export function CustomerPortal({
             throw new Error(
               `Brgy. ${selectedAddressBailen.barangay}, ${BAILEN_MUNICIPALITY} is Currently Not Available for delivery. Please choose another available barangay.`
             );
-          }
-          const feeNum = Number(areaData.deliveryFee);
-          if (Number.isFinite(feeNum) && feeNum >= 0) {
-            liveDeliveryFee = feeNum;
-          }
-          const minNum = Number(areaData.minOrderAmount ?? 0);
-          if (Number.isFinite(minNum) && minNum >= 0) {
-            liveMinOrder = minNum;
           }
         }
       } catch (areaErr) {
@@ -2830,13 +3556,25 @@ export function CustomerPortal({
         const orderSubtotal = Number(
           orderItems.reduce((sum, item) => sum + item.lineTotal, 0).toFixed(2)
         );
-        if (liveMinOrder > 0 && orderSubtotal < liveMinOrder) {
+        const singleStoreCalc = storeDeliveryCalcById[orderStoreId];
+        if (!singleStoreCalc || !singleStoreCalc.allowed || singleStoreCalc.distanceKm === null) {
           throw new Error(
-            `This barangay requires a minimum food order of ${formatPHP(liveMinOrder)}.`
+            singleStoreCalc?.reason ||
+              'Unable to verify road-distance delivery fee. Please wait and try again.'
           );
         }
-        const orderDeliveryFee = liveDeliveryFee;
-        const orderTotal = Number((orderSubtotal + orderDeliveryFee).toFixed(2));
+        const orderDeliveryFee = singleStoreCalc.fee;
+        const singlePromoEval =
+          promoEvaluation?.eligible && promoEvaluation.byStoreId[orderStoreId]?.eligible
+            ? promoEvaluation.byStoreId[orderStoreId]
+            : null;
+        const singleFoodDisc = singlePromoEval ? singlePromoEval.foodDiscount : 0;
+        const singleShipDisc = singlePromoEval
+          ? Math.min(orderDeliveryFee, singlePromoEval.shippingDiscount)
+          : 0;
+        const orderTotal = Number(
+          Math.max(0, orderSubtotal - singleFoodDisc + orderDeliveryFee - singleShipDisc).toFixed(2)
+        );
         const pinCoords = getAddressCoordinates(selectedAddress);
         const canonicalBarangay = selectedAddressBailen.barangay;
 
@@ -2879,7 +3617,36 @@ export function CustomerPortal({
           items: orderItems,
           subtotal: orderSubtotal,
           deliveryFee: orderDeliveryFee,
+          originalDeliveryFee: orderDeliveryFee,
+          deliveryDistanceKm: singleStoreCalc.distanceKm,
+          deliveryDistanceMeters: singleStoreCalc.distanceMeters ?? undefined,
+          deliveryDurationMinutes: singleStoreCalc.durationMinutes ?? undefined,
+          deliveryRouteSource: singleStoreCalc.routeSource,
+          deliveryFeeSource: singleStoreCalc.feeSource,
+          storeLatitude: singleStoreCalc.originLat,
+          storeLongitude: singleStoreCalc.originLng,
+          deliveryFeeBreakdown: singleStoreCalc.breakdown,
           totalAmount: orderTotal,
+          promoCode: singlePromoEval && appliedPromoObj ? appliedPromoObj.code : '',
+          promoTitle: singlePromoEval && appliedPromoObj ? appliedPromoObj.title : '',
+          promoDiscount: singleFoodDisc,
+          shippingPromoCode:
+            singleShipDisc > 0 && appliedPromoObj ? appliedPromoObj.code : '',
+          shippingDiscount: singleShipDisc,
+          promoFundingSource:
+            singlePromoEval && appliedPromoObj ? appliedPromoObj.fundingSource : undefined,
+          promoOwnerRole:
+            singlePromoEval && appliedPromoObj ? appliedPromoObj.ownerRole : undefined,
+          promoScope: singlePromoEval && appliedPromoObj ? appliedPromoObj.scope : undefined,
+          sellerFundedDiscountAmount: singlePromoEval ? singlePromoEval.sellerFundedAmount : 0,
+          platformFundedDiscountAmount: singlePromoEval ? singlePromoEval.platformFundedAmount : 0,
+          sellerFundedShippingAmount: singlePromoEval
+            ? singlePromoEval.sellerFundedShippingAmount
+            : 0,
+          shippingPromoStatus:
+            singlePromoEval && singlePromoEval.sellerFundedShippingAmount > 0
+              ? 'pending_acceptance'
+              : 'none',
           fulfillmentType: 'delivery',
           paymentMethod: 'COD',
           paymentStatus: 'pending_collection',
@@ -2907,48 +3674,9 @@ export function CustomerPortal({
         };
       };
 
-      let created: Order & { firestoreSynced?: boolean };
-      let usedDirectFirestoreOrder = false;
-      if (isNativeBundledApp() || isVendorStoreOrder) {
-        created = buildDirectFirestoreOrder();
-        usedDirectFirestoreOrder = true;
-      } else {
-        try {
-          created = await apiRequest<Order & { firestoreSynced?: boolean }>('/api/orders', {
-            method: 'POST',
-            body: {
-              idempotencyKey: checkoutIdempotencyKey,
-              addressId: selectedAddress.id,
-              items: cart.map((entry) => ({
-                menuItemId: entry.menuItem.id,
-                quantity: Math.floor(entry.quantity),
-                selectedOptions: (entry.selectedOptions || []).map((opt) => ({
-                  groupId: opt.groupId,
-                  optionId: opt.optionId,
-                  quantity: opt.quantity,
-                })),
-                ...(entry.specialInstructions
-                  ? { specialInstructions: entry.specialInstructions }
-                  : {}),
-              })),
-            },
-            requireAuth: true,
-          });
-          created = {
-            ...created,
-            storeId: created.storeId || FLAGSHIP_STORE_ID,
-            storeName: created.storeName || FLAGSHIP_STORE_NAME,
-            storeOwnerUid: created.storeOwnerUid || '',
-          };
-        } catch (apiErr) {
-          console.warn(
-            'Web SQL /api/orders fallback to direct Firestore order for official admin dish:',
-            apiErr
-          );
-          created = buildDirectFirestoreOrder();
-          usedDirectFirestoreOrder = true;
-        }
-      }
+      // All new single-store orders use the authoritative road-distance fee & GPS metadata
+      const created: Order & { firestoreSynced?: boolean } = buildDirectFirestoreOrder();
+      const usedDirectFirestoreOrder = true;
 
       // Publish validated order directly to shared Firestore `/orders/{orderId}`
       let firestoreSynced = Boolean(created.firestoreSynced);
@@ -2983,7 +3711,28 @@ export function CustomerPortal({
         });
       }
 
+      if (
+        promoEvaluation?.eligible &&
+        promoEvaluation.byStoreId[orderStoreId]?.eligible &&
+        appliedPromoObj &&
+        firestoreSynced
+      ) {
+        try {
+          await recordPromoRedemptionAtomic({
+            order: created,
+            promo: appliedPromoObj,
+            customerId: user.uid,
+            customerName: created.customerName || 'Customer',
+            customerEmail: created.customerEmail || '',
+            evaluation: promoEvaluation.byStoreId[orderStoreId],
+          });
+        } catch (promoErr) {
+          console.warn('Promo redemption record note:', promoErr);
+        }
+      }
+
       setCart([]);
+      handleRemovePromoCode();
       setCheckoutIdempotencyKey(generateSafeId('ord'));
       await ensureOrderNotification(created, 'placed');
       await refreshOrders(true);
@@ -4270,16 +5019,12 @@ export function CustomerPortal({
                           {BAILEN_BARANGAY_ITEMS.map(({ barangayId, barangayName }) => {
                             const area = areaByBarangayId.get(barangayId);
                             const isActive = Boolean(area?.isActive);
-                            const feeConfigured = Boolean(area?.feeConfigured);
-                            const labelSuffix =
-                              isActive && feeConfigured && area
-                                ? ` — Available for Delivery (Fee: ${formatPHP(area.deliveryFee)})`
-                                : isActive && !feeConfigured
-                                ? ' — Admin Fee Configuration Needed'
-                                : ' — Currently Not Available';
+                            const labelSuffix = isActive
+                              ? ' — Available for Delivery (Distance-based fee)'
+                              : ' — Currently Not Available';
                             return (
                               <option key={barangayId} value={barangayId}>
-                                {barangayName}
+                                {formatBailenBarangayDisplay(barangayName)}
                                 {labelSuffix}
                               </option>
                             );
@@ -4287,43 +5032,29 @@ export function CustomerPortal({
                         </select>
                       </label>
 
-                      {/* Live Delivery Availability & Fee Feedback for Selected Barangay */}
+                      {/* Live Delivery Coverage Feedback for Selected Barangay */}
                       {selectedCheckoutBarangayId && (
                         <div
                           className={`rounded-xl px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
-                            selectedBarangayArea?.isActive && selectedBarangayArea.feeConfigured
+                            selectedBarangayArea?.isActive
                               ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
-                              : selectedBarangayArea?.isActive && !selectedBarangayArea.feeConfigured
-                              ? 'bg-amber-50 border border-amber-200 text-amber-900'
                               : 'bg-red-50 border border-red-200 text-[#991B1B]'
                           }`}
                         >
-                          {selectedBarangayArea?.isActive && selectedBarangayArea.feeConfigured ? (
+                          {selectedBarangayArea?.isActive ? (
                             <>
                               <span className="font-semibold flex items-center gap-1.5">
                                 <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
                                 <span>
                                   Available for Delivery · Brgy.{' '}
                                   {selectedBarangayArea.barangayName || selectedBarangayArea.barangay}{' '}
-                                  · Delivery Fee{' '}
-                                  <span className="font-mono-num">
-                                    {formatPHP(selectedBarangayArea.deliveryFee)}
-                                  </span>
+                                  · Distance-based road fee
                                 </span>
                               </span>
                               <span className="text-emerald-800">
                                 Est. {selectedBarangayArea.estimatedTime}
                               </span>
                             </>
-                          ) : selectedBarangayArea?.isActive && !selectedBarangayArea.feeConfigured ? (
-                            <span className="font-medium flex items-start gap-1.5">
-                              <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                              <span>
-                                Admin Configuration Warning: Brgy.{' '}
-                                {selectedBarangayArea.barangayName || selectedBarangayArea.barangay}{' '}
-                                is active, but its delivery fee has not been configured by Bailen Food Hub admin yet.
-                              </span>
-                            </span>
                           ) : (
                             <span className="font-medium flex items-start gap-1.5">
                               <AlertCircle className="w-4 h-4 text-[#991B1B] shrink-0 mt-0.5" />
@@ -4426,9 +5157,7 @@ export function CustomerPortal({
                           const areaMatch = approved
                             ? areaByBarangayId.get(approved.barangayId) || null
                             : null;
-                          const isServiceable = Boolean(
-                            areaMatch && areaMatch.isActive && areaMatch.feeConfigured
-                          );
+                          const isServiceable = Boolean(areaMatch && areaMatch.isActive);
                           const addrCoords = getAddressCoordinates(addr);
                           const addrPinReady = isAddressPinConfirmed(addr);
                           const selectCheckoutAddress = () => {
@@ -4488,21 +5217,13 @@ export function CustomerPortal({
                                   </div>
                                   <p
                                     className={`text-xs font-medium pt-0.5 ${
-                                      isServiceable
-                                        ? 'text-emerald-700'
-                                        : areaMatch?.isActive && !areaMatch.feeConfigured
-                                        ? 'text-amber-800'
-                                        : 'text-[#991B1B]'
+                                      isServiceable ? 'text-emerald-700' : 'text-[#991B1B]'
                                     }`}
                                   >
                                     {isServiceable && areaMatch
-                                      ? `Available for Delivery · Delivery Fee ${formatPHP(
-                                          areaMatch.deliveryFee
-                                        )} · Est. ${areaMatch.estimatedTime}`
+                                      ? `Available for Delivery (Distance-based fee) · Est. ${areaMatch.estimatedTime}`
                                       : !approved
                                       ? 'Outside General Emilio Aguinaldo (Bailen), Cavite'
-                                      : areaMatch && areaMatch.isActive && !areaMatch.feeConfigured
-                                      ? 'Admin Configuration Warning: Delivery fee not yet configured'
                                       : 'Currently Not Available'}
                                   </p>
                                 </div>
@@ -4642,6 +5363,172 @@ export function CustomerPortal({
                       </div>
                     </div>
 
+                    {/* Promo Code Checkout Card */}
+                    <div className="border-t border-zinc-100 pt-4 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <label className="flex items-center gap-1.5 text-xs font-bold text-zinc-900">
+                          <Tag className="w-3.5 h-3.5 text-[#991B1B]" />
+                          Promo Code &amp; Discounts
+                        </label>
+                        {appliedPromoCode && (
+                          <button
+                            type="button"
+                            onClick={handleRemovePromoCode}
+                            className="text-[11px] font-semibold text-red-600 hover:underline"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={promoCodeInput}
+                          onChange={(e) => setPromoCodeInput(normalizePromoCode(e.target.value))}
+                          placeholder="Enter promo code"
+                          className="flex-1 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-mono uppercase text-zinc-900 placeholder:text-zinc-400 focus:border-[#991B1B] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleApplyPromoCode()}
+                          className="rounded-xl bg-zinc-900 px-4 py-2 text-xs font-bold text-white hover:bg-zinc-800 shrink-0"
+                        >
+                          Apply
+                        </button>
+                      </div>
+                      {promoError && (
+                        <p className="text-[11px] font-medium text-red-600">{promoError}</p>
+                      )}
+                      {promoEvaluation?.eligible && appliedPromoObj && (
+                        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900 flex items-center justify-between">
+                          <span>
+                            <strong className="font-mono">{appliedPromoObj.code}</strong> applied (
+                            {formatPromoBadgeLabel(appliedPromoObj)})
+                          </span>
+                          <span className="font-mono-num font-bold text-emerald-700">
+                            -{formatPHP(promoEvaluation.totalSavings)}
+                          </span>
+                        </div>
+                      )}
+                      {eligibleCartPromos.length > 0 && !appliedPromoCode && (
+                        <div className="flex gap-1.5 overflow-x-auto pb-1">
+                          {eligibleCartPromos.slice(0, 6).map((p) => (
+                            <button
+                              key={p.code}
+                              type="button"
+                              onClick={() => handleApplyPromoCode(p.code)}
+                              className="shrink-0 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-left hover:bg-rose-100 transition-colors"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono text-[10px] font-extrabold text-rose-800">
+                                  {p.code}
+                                </span>
+                                <span className="text-[9.5px] font-bold text-rose-600">
+                                  {formatPromoBadgeLabel(p)}
+                                </span>
+                              </div>
+                              <div className="text-[9.5px] text-rose-700/80">
+                                {p.minOrderAmount > 0 ? `Min ${formatPHP(p.minOrderAmount)}` : 'No min.'}
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {isMultiStoreCart && (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 space-y-2 text-[11px]">
+                        <p className="font-bold text-amber-900">
+                          Multi-Store Checkout ({cartStoreGroups.length} Separate Deliveries)
+                        </p>
+                        {cartStoreGroups.map((g) => {
+                          const ev = promoEvaluation?.byStoreId[g.storeId];
+                          const sDisc = ev?.eligible ? ev.foodDiscount : 0;
+                          const shDisc = ev?.eligible ? ev.shippingDiscount : 0;
+                          const storeCalc = storeDeliveryCalcById[g.storeId];
+                          const gRawFee = g.deliveryFee;
+                          const gShip = Math.max(0, gRawFee - shDisc);
+                          return (
+                            <div
+                              key={g.storeId}
+                              className="flex items-center justify-between gap-2 border-t border-amber-200/70 pt-1.5 text-amber-900"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-semibold truncate">{g.storeName}</p>
+                                {storeCalc && (
+                                  <p className="text-[10px] text-amber-800">
+                                    {storeCalc.loading
+                                      ? 'Calculating road distance...'
+                                      : storeCalc.allowed
+                                        ? `${formatDistanceKm(storeCalc.distanceKm)} road${storeCalc.durationMinutes ? ` · ~${storeCalc.durationMinutes} min` : ''}`
+                                        : storeCalc.reason}
+                                  </p>
+                                )}
+                                <p className="text-[10px] text-amber-800/80">
+                                  Food {formatPHP(g.subtotal)} + Ship{' '}
+                                  {shDisc > 0 ? (
+                                    <>
+                                      <span className="line-through">{formatPHP(gRawFee)}</span>{' '}
+                                      <span className="font-bold text-emerald-700">{formatPHP(gShip)}</span>
+                                    </>
+                                  ) : (
+                                    formatPHP(gRawFee)
+                                  )}
+                                  {sDisc > 0 ? ` - Promo ${formatPHP(sDisc)}` : ''}
+                                </p>
+                              </div>
+                              <span className="font-mono-num font-bold shrink-0">
+                                {formatPHP(Math.max(0, g.subtotal - sDisc + gShip))}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {!isMultiStoreCart &&
+                      cartStoreGroups[0] &&
+                      (() => {
+                        const sc = storeDeliveryCalcById[cartStoreGroups[0].storeId];
+                        if (!sc) return null;
+                        return (
+                          <div
+                            className={`rounded-xl border px-3 py-2.5 text-[11px] ${
+                              sc.loading
+                                ? 'border-zinc-200 bg-zinc-50 text-zinc-600'
+                                : sc.allowed
+                                  ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+                                  : 'border-red-200 bg-red-50 text-red-800'
+                            }`}
+                          >
+                            {sc.loading ? (
+                              <span>Calculating actual road distance from store...</span>
+                            ) : sc.allowed ? (
+                              <div className="space-y-0.5">
+                                <p className="font-bold">
+                                  Road Distance: {formatDistanceKm(sc.distanceKm)}
+                                  {sc.durationMinutes ? ` · ~${sc.durationMinutes} mins drive` : ''}
+                                </p>
+                                <p className="text-[10px] opacity-85">{sc.breakdown}</p>
+                              </div>
+                            ) : (
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="font-medium">{sc.reason}</p>
+                                {selectedAddressPin && selectedAddressPinInsideBailen && activeRouteBarangay && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setRouteRetryNonce((n) => n + 1)}
+                                    className="shrink-0 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-[10px] font-bold text-red-700 hover:bg-red-100"
+                                  >
+                                    Retry
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
+
                     <div className="border-t border-zinc-100 pt-4 space-y-2.5 text-sm">
                       <div className="flex items-center justify-between text-zinc-600">
                         <span>Food Subtotal</span>
@@ -4649,45 +5536,59 @@ export function CustomerPortal({
                           {formatPHP(subtotal)}
                         </span>
                       </div>
+                      {promoFoodDiscount > 0 && (
+                        <div className="flex items-center justify-between text-emerald-700">
+                          <span>Promo Discount ({appliedPromoCode})</span>
+                          <span className="font-mono-num font-semibold">
+                            -{formatPHP(promoFoodDiscount)}
+                          </span>
+                        </div>
+                      )}
                       <div className="flex items-center justify-between text-zinc-600">
                         <span>
                           + Delivery Fee
+                          {isMultiStoreCart ? ` (${cartStoreGroups.length} stores)` : ''}
                           {previewDeliveryArea
-                            ? ` (Brgy. ${
+                            ? ` (Brgy. ${formatBailenBarangayDisplay(
                                 previewDeliveryArea.barangayName || previewDeliveryArea.barangay
-                              })`
+                              )})`
                             : ''}
                         </span>
                         <span className="font-mono-num font-medium text-zinc-900">
-                          {previewDeliveryArea
-                            ? formatPHP(previewDeliveryArea.deliveryFee)
-                            : selectedCheckoutBarangayId &&
-                              selectedBarangayArea?.isActive &&
-                              !selectedBarangayArea.feeConfigured
-                            ? 'Fee pending admin setup'
-                            : selectedCheckoutBarangayId
-                            ? 'Currently Not Available'
-                            : 'Select barangay'}
+                          {previewDeliveryArea ? (
+                            anyStoreDistanceLoading ? (
+                              <span className="text-xs text-zinc-500">Calculating...</span>
+                            ) : promoShippingDiscount > 0 ? (
+                              <span>
+                                <span className="mr-1.5 text-xs text-zinc-400 line-through">
+                                  {formatPHP(deliveryFee)}
+                                </span>
+                                <span className="font-bold text-emerald-700">
+                                  {formatPHP(Math.max(0, deliveryFee - promoShippingDiscount))}
+                                </span>
+                              </span>
+                            ) : (
+                              formatPHP(deliveryFee)
+                            )
+                          ) : selectedCheckoutBarangayId ? (
+                            'Currently Not Available'
+                          ) : (
+                            'Select barangay'
+                          )}
                         </span>
                       </div>
+                      {promoShippingDiscount > 0 && (
+                        <div className="flex items-center justify-between text-xs text-emerald-700">
+                          <span>Free Shipping Promo ({appliedPromoCode})</span>
+                          <span className="font-mono-num font-semibold">
+                            -{formatPHP(promoShippingDiscount)}
+                          </span>
+                        </div>
+                      )}
                       {previewDeliveryArea && (
                         <div className="flex items-center justify-between text-xs text-zinc-500">
                           <span>Estimated Delivery Time</span>
                           <span>{previewDeliveryArea.estimatedTime}</span>
-                        </div>
-                      )}
-                      {previewDeliveryArea && previewDeliveryArea.minOrderAmount > 0 && (
-                        <div className="flex items-center justify-between text-xs text-zinc-500">
-                          <span>Barangay Minimum Order</span>
-                          <span
-                            className={`font-mono-num font-medium ${
-                              subtotal >= previewDeliveryArea.minOrderAmount
-                                ? 'text-emerald-700'
-                                : 'text-[#991B1B]'
-                            }`}
-                          >
-                            {formatPHP(previewDeliveryArea.minOrderAmount)}
-                          </span>
                         </div>
                       )}
                       <div className="border-t border-zinc-200 pt-3 mt-2 flex items-center justify-between">
@@ -4695,21 +5596,12 @@ export function CustomerPortal({
                           Total Cash on Delivery Amount
                         </span>
                         <span className="font-mono-num text-xl font-bold text-[#991B1B]">
-                          {previewDeliveryArea ? formatPHP(totalAmount) : formatPHP(subtotal)}
+                          {previewDeliveryArea
+                            ? formatPHP(totalAmount)
+                            : formatPHP(Math.max(0, subtotal - promoFoodDiscount))}
                         </span>
                       </div>
                     </div>
-
-                    {matchedDeliveryArea && !meetsMinimumOrder && (
-                      <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900">
-                        Add{' '}
-                        <span className="font-mono-num font-semibold">
-                          {formatPHP(matchedDeliveryArea.minOrderAmount - subtotal)}
-                        </span>{' '}
-                        more in food items to meet the minimum order for Brgy.{' '}
-                        {matchedDeliveryArea.barangayName || matchedDeliveryArea.barangay}.
-                      </div>
-                    )}
 
                     {soldOutCartItems.length > 0 && (
                       <div className="bg-red-50 border border-red-200 rounded-xl p-3 text-xs text-[#991B1B] flex items-start gap-2">
@@ -4717,6 +5609,13 @@ export function CustomerPortal({
                         <span>
                           Remove sold-out item(s) ({soldOutCartItems.map((e) => e.menuItem.name).join(', ')}) from your bag before placing your order.
                         </span>
+                      </div>
+                    )}
+
+                    {selectedAddressPin && !selectedAddressPinInsideBailen && (
+                      <div className="bg-red-50 border border-red-200 rounded-xl p-3 text-xs text-[#991B1B] flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{OUTSIDE_SERVICE_AREA_MESSAGE}</span>
                       </div>
                     )}
 
@@ -4737,6 +5636,9 @@ export function CustomerPortal({
                         !selectedCheckoutBarangayId ||
                         !selectedAddress ||
                         !isAddressPinConfirmed(selectedAddress) ||
+                        !selectedAddressPinInsideBailen ||
+                        anyStoreDistanceLoading ||
+                        Boolean(firstDistanceBlockingError) ||
                         !checkoutPinReviewed ||
                         !matchedDeliveryArea ||
                         !meetsMinimumOrder
@@ -6061,14 +6963,11 @@ export function CustomerPortal({
                     {BAILEN_BARANGAY_ITEMS.map(({ barangayId, barangayName }) => {
                       const area = areaByBarangayId.get(barangayId);
                       const active = Boolean(area?.isActive);
-                      const feeConfigured = Boolean(area?.feeConfigured);
                       return (
                         <option key={barangayId} value={barangayName}>
-                          {barangayName}
-                          {active && feeConfigured && area
-                            ? ` — Available for Delivery (Fee: ${formatPHP(area.deliveryFee)})`
-                            : active && !feeConfigured
-                            ? ' — Admin Fee Configuration Needed'
+                          {formatBailenBarangayDisplay(barangayName)}
+                          {active
+                            ? ' — Available for Delivery (Distance-based fee)'
                             : ' — Currently Not Available'}
                         </option>
                       );
@@ -6080,18 +6979,10 @@ export function CustomerPortal({
                   const id = resolveBailenBarangayId(addressForm.barangay);
                   const area = id ? areaByBarangayId.get(id) : null;
                   if (!area) return null;
-                  if (area.isActive && area.feeConfigured) {
+                  if (area.isActive) {
                     return (
                       <p className="text-xs text-emerald-700 font-medium">
-                        Available for Delivery · Brgy. {area.barangayName || area.barangay}: Delivery Fee{' '}
-                        {formatPHP(area.deliveryFee)} · Est. {area.estimatedTime}
-                      </p>
-                    );
-                  }
-                  if (area.isActive && !area.feeConfigured) {
-                    return (
-                      <p className="text-xs text-amber-800 font-medium">
-                        Admin Configuration Warning: Brgy. {area.barangayName || area.barangay} is active, but its delivery fee has not been configured by admin yet.
+                        Available for Delivery · Brgy. {area.barangayName || area.barangay}: Fee calculated by actual road distance · Est. {area.estimatedTime}
                       </p>
                     );
                   }

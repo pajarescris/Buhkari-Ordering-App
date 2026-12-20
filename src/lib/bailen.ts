@@ -2,7 +2,7 @@ export const BAILEN_PROVINCE = 'Cavite' as const;
 export const BAILEN_MUNICIPALITY = 'General Emilio Aguinaldo (Bailen)' as const;
 
 export const OUTSIDE_SERVICE_AREA_MESSAGE =
-  'Sorry! Bailen Food Hub currently delivers only within General Emilio Aguinaldo (Bailen), Cavite. Please select one of our available barangays.';
+  'Sorry! Bailen Food Hub currently delivers only within the 14 barangays of General Emilio Aguinaldo, Cavite.';
 
 export const BAILEN_BARANGAYS = [
   'A. Dalusag',
@@ -66,6 +66,23 @@ BARANGAY_BY_KEY.set('a dalusag', 'A. Dalusag');
 BARANGAY_BY_KEY.set('a. dalusag', 'A. Dalusag');
 BARANGAY_BY_KEY.set('bailen_dalusag', 'A. Dalusag');
 BARANGAY_BY_KEY.set('bailen_a_dalusag', 'A. Dalusag');
+BARANGAY_BY_KEY.set('poblacion i', 'Poblacion 1');
+BARANGAY_BY_KEY.set('poblacion ii', 'Poblacion 2');
+BARANGAY_BY_KEY.set('poblacion iii', 'Poblacion 3');
+BARANGAY_BY_KEY.set('poblacion iv', 'Poblacion 4');
+BARANGAY_BY_KEY.set('brgy poblacion i', 'Poblacion 1');
+BARANGAY_BY_KEY.set('brgy poblacion ii', 'Poblacion 2');
+BARANGAY_BY_KEY.set('brgy poblacion iii', 'Poblacion 3');
+BARANGAY_BY_KEY.set('brgy poblacion iv', 'Poblacion 4');
+
+export function formatBailenBarangayDisplay(value: string): string {
+  const canonical = normalizeBailenBarangay(value);
+  if (canonical === 'Poblacion 1') return 'Poblacion I';
+  if (canonical === 'Poblacion 2') return 'Poblacion II';
+  if (canonical === 'Poblacion 3') return 'Poblacion III';
+  if (canonical === 'Poblacion 4') return 'Poblacion IV';
+  return canonical || value;
+}
 
 const BARANGAY_NAME_BY_ID = new Map<string, BailenBarangay>(
   BAILEN_BARANGAY_ITEMS.map((item) => [item.barangayId, item.barangayName])

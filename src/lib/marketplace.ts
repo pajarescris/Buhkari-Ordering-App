@@ -17,6 +17,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { BAILEN_MUNICIPALITY, BAILEN_PROVINCE, normalizeBailenBarangay } from './bailen';
+import { assertPointInsideBailen } from './deliveryCoverage';
 import { generateSafeId, getTimestampMs, sanitizeStr } from './catalog';
 import { FSMEDIA_PREFIX } from './catalogSync';
 import { normalizeCustomizationGroups } from './customization';
@@ -477,6 +478,7 @@ export async function submitStoreApplication(
   if (!Number.isFinite(input.latitude) || !Number.isFinite(input.longitude)) {
     throw new Error('Please pin your store location on the map.');
   }
+  assertPointInsideBailen(input.latitude, input.longitude, 'store');
   if (!input.logoUrl) throw new Error('Please upload your store logo.');
   if (!input.coverPhotoUrl) throw new Error('Please upload your store cover photo.');
   if (operatingHours.length < 3) throw new Error('Please specify your operating hours.');
@@ -1102,6 +1104,17 @@ export async function adminApproveStoreApplication(params: {
   adminUid: string;
 }): Promise<void> {
   const { store, application, adminUid } = params;
+  if (
+    typeof store.latitude !== 'number' ||
+    typeof store.longitude !== 'number' ||
+    !Number.isFinite(store.latitude) ||
+    !Number.isFinite(store.longitude)
+  ) {
+    throw new Error(
+      'Cannot approve store: a verified GPS pin inside General Emilio Aguinaldo (Bailen), Cavite is required.'
+    );
+  }
+  assertPointInsideBailen(store.latitude, store.longitude, 'store');
   const storeRef = doc(db, 'stores', store.storeId);
   const userRef = doc(db, 'users', store.ownerUid);
 
@@ -1511,14 +1524,20 @@ export async function sellerUpdateStoreProfile(
     updatePayload.completeAddress = completeAddress;
   }
   if (patch.latitude !== undefined && patch.longitude !== undefined) {
-    updatePayload.latitude =
-      typeof patch.latitude === 'number' && Number.isFinite(patch.latitude)
-        ? Number(patch.latitude.toFixed(6))
-        : null;
-    updatePayload.longitude =
-      typeof patch.longitude === 'number' && Number.isFinite(patch.longitude)
-        ? Number(patch.longitude.toFixed(6))
-        : null;
+    if (
+      typeof patch.latitude === 'number' &&
+      Number.isFinite(patch.latitude) &&
+      typeof patch.longitude === 'number' &&
+      Number.isFinite(patch.longitude)
+    ) {
+      assertPointInsideBailen(patch.latitude, patch.longitude, 'store');
+      updatePayload.latitude = Number(patch.latitude.toFixed(6));
+      updatePayload.longitude = Number(patch.longitude.toFixed(6));
+    } else {
+      throw new Error(
+        'Store GPS coordinates are required and must stay inside General Emilio Aguinaldo (Bailen), Cavite.'
+      );
+    }
   }
   if (patch.mapAddress !== undefined) updatePayload.mapAddress = sanitizeStr(patch.mapAddress, 240);
   if (patch.logoUrl !== undefined) updatePayload.logoUrl = sanitizeStr(patch.logoUrl, 500);

@@ -56,6 +56,7 @@ import {
   BAILEN_BARANGAY_ITEMS,
   BAILEN_MUNICIPALITY,
   BAILEN_PROVINCE,
+  formatBailenBarangayDisplay,
   formatCompleteDeliveryAddress,
   normalizeBailenBarangay,
   resolveBailenBarangayId,
@@ -157,6 +158,8 @@ import { AdminStoreManagementPanel } from './AdminStoreManagementPanel';
 import { AdminSellerWalletPanel, type AdminWalletSubTab } from './AdminSellerWalletPanel';
 import { AdminCommissionPanel } from './AdminCommissionPanel';
 import { AdminFeaturedMenuPanel } from './AdminFeaturedMenuPanel';
+import { AdminPromoManagementPanel } from './AdminPromoManagementPanel';
+import { AdminDeliveryCoveragePanel } from './AdminDeliveryCoveragePanel';
 import {
   createSellerNotification,
   subscribeToAllStoreApplicationsAdmin,
@@ -186,6 +189,7 @@ type AdminTab =
   | 'ads'
   | 'messages'
   | 'promotions'
+  | 'promo_codes'
   | 'notifications'
   | 'areas'
   | 'riders'
@@ -287,18 +291,8 @@ export function AdminPortal({
   const [cancelTarget, setCancelTarget] = useState<Order | null>(null);
   const [cancelReason, setCancelReason] = useState('');
 
-  // Delivery Area form state (Bailen Exclusive — 14 Barangays)
-  const areaFormRef = useRef<HTMLElement | null>(null);
-  const [editingArea, setEditingArea] = useState<DeliveryArea | null>(null);
-  const [areaForm, setAreaForm] = useState({
-    province: BAILEN_PROVINCE,
-    city: BAILEN_MUNICIPALITY,
-    barangay: BAILEN_BARANGAYS[0] as string,
-    deliveryFee: '',
-    minOrderAmount: '0',
-    estimatedTime: '30–45 mins',
-    isActive: true,
-  });
+  // Delivery Area coverage state uses strictly the 14 official Bailen barangays
+  // (active/inactive toggle ONLY; all delivery fees are road-distance based).
 
   // Menu item form state (Official BUHKARI HOUSE admin dishes)
   const menuFormRef = useRef<HTMLElement | null>(null);
@@ -964,38 +958,6 @@ export function AdminPortal({
     [deliveryAreas]
   );
 
-  const configuredBailenAreasCount = useMemo(
-    () => deliveryAreas.filter((a) => a.feeConfigured).length,
-    [deliveryAreas]
-  );
-
-  const loadBarangayIntoForm = useCallback(
-    (barangayNameOrId: string, scrollToForm = false) => {
-      const canonical = normalizeBailenBarangay(barangayNameOrId) ?? BAILEN_BARANGAYS[0];
-      const canonicalId = resolveBailenBarangayId(canonical);
-      const matched =
-        deliveryAreas.find(
-          (a) =>
-            resolveBailenBarangayId(a.barangayId || a.barangayName || a.barangay || a.id) ===
-            canonicalId
-        ) ?? null;
-      setEditingArea(matched);
-      setAreaForm({
-        province: BAILEN_PROVINCE,
-        city: BAILEN_MUNICIPALITY,
-        barangay: canonical,
-        deliveryFee: matched && matched.feeConfigured ? String(matched.deliveryFee) : '',
-        minOrderAmount: String(matched?.minOrderAmount ?? 0),
-        estimatedTime: matched?.estimatedTime || '30–45 mins',
-        isActive: matched ? (matched.feeConfigured ? matched.isActive : true) : true,
-      });
-      if (scrollToForm && areaFormRef.current) {
-        areaFormRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
-    },
-    [deliveryAreas]
-  );
-
   const detailOrder = useMemo(
     () => (detailOrderId ? orders.find((o) => o.id === detailOrderId) || null : null),
     [orders, detailOrderId]
@@ -1409,143 +1371,14 @@ export function AdminPortal({
     }
   };
 
-  // Delivery Area Management (Bailen 14 Barangays Exclusive)
-  const handleSaveDeliveryArea = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const canonicalBarangay = normalizeBailenBarangay(areaForm.barangay);
-    const canonicalBarangayId = resolveBailenBarangayId(canonicalBarangay);
-    if (!canonicalBarangay || !canonicalBarangayId) {
-      notify(
-        'Please select one of the 14 official General Emilio Aguinaldo (Bailen), Cavite barangays.',
-        'error'
-      );
-      return;
-    }
-
-    if (areaForm.deliveryFee.trim() === '') {
-      notify(`Please enter the real delivery fee (PHP) for Brgy. ${canonicalBarangay}.`, 'error');
-      return;
-    }
-
-    const fee = Number(areaForm.deliveryFee);
-    const minOrder = Number(areaForm.minOrderAmount || 0);
-
-    if (
-      Number.isNaN(fee) ||
-      !Number.isFinite(fee) ||
-      fee < 0 ||
-      fee > 10000 ||
-      Number.isNaN(minOrder) ||
-      !Number.isFinite(minOrder) ||
-      minOrder < 0
-    ) {
-      notify('Please enter a valid delivery fee (0–10,000 PHP) and minimum order amount.', 'error');
-      return;
-    }
-
-    const existingTarget =
-      editingArea &&
-      resolveBailenBarangayId(
-        editingArea.barangayId || editingArea.barangayName || editingArea.barangay || editingArea.id
-      ) === canonicalBarangayId
-        ? editingArea
-        : deliveryAreas.find(
-            (a) =>
-              resolveBailenBarangayId(a.barangayId || a.barangayName || a.barangay || a.id) ===
-              canonicalBarangayId
-          ) ?? null;
+  // Official 14-Barangay Coverage Toggle (NO flat barangay delivery fees — road-distance pricing only)
+  const toggleAreaActive = async (barangayId: string, barangayName: string, area: DeliveryArea | null) => {
+    const canonicalBarangay = normalizeBailenBarangay(barangayName) || barangayName;
+    const canonicalBarangayId = resolveBailenBarangayId(barangayId || canonicalBarangay) || barangayId;
+    const nextActive = area ? !area.isActive : true;
 
     setBusyId(canonicalBarangayId);
     try {
-      const cleaned = {
-        barangayId: canonicalBarangayId,
-        barangayName: canonicalBarangay,
-        municipality: BAILEN_MUNICIPALITY,
-        province: BAILEN_PROVINCE,
-        city: BAILEN_MUNICIPALITY,
-        barangay: canonicalBarangay,
-        deliveryFee: Number(fee.toFixed(2)),
-        feeConfigured: true,
-        minOrderAmount: Number(minOrder.toFixed(2)),
-        estimatedTime: sanitizeStr(
-          areaForm.estimatedTime || '30–45 mins',
-          FIELD_LIMITS.estimatedTime
-        ),
-        isActive: areaForm.isActive,
-      };
-
-      const nowIso = new Date().toISOString();
-      const saved: DeliveryArea = {
-        id: canonicalBarangayId,
-        ...cleaned,
-        createdAt: existingTarget?.createdAt ?? nowIso,
-        updatedAt: nowIso,
-      };
-
-      await syncDeliveryAreaToFirestore(saved);
-
-      if (!isNativeBundledApp()) {
-        try {
-          if (existingTarget) {
-            await apiRequest<DeliveryArea>(`/api/admin/delivery-areas/${existingTarget.id}`, {
-              method: 'PUT',
-              body: cleaned,
-              requireAuth: true,
-            });
-          } else {
-            await apiRequest<DeliveryArea>('/api/admin/delivery-areas', {
-              method: 'POST',
-              body: cleaned,
-              requireAuth: true,
-            });
-          }
-        } catch (sqlErr) {
-          console.warn('Secondary SQL delivery area sync note (Firestore succeeded):', sqlErr);
-        }
-      }
-
-      await onRefreshCatalog();
-      setEditingArea(saved);
-      setAreaForm({
-        province: BAILEN_PROVINCE,
-        city: BAILEN_MUNICIPALITY,
-        barangay: saved.barangayName || saved.barangay,
-        deliveryFee: String(saved.deliveryFee),
-        minOrderAmount: String(saved.minOrderAmount),
-        estimatedTime: saved.estimatedTime,
-        isActive: saved.isActive,
-      });
-      notify(
-        `Saved Brgy. ${saved.barangayName || saved.barangay} — Delivery Fee ${formatPHP(
-          saved.deliveryFee
-        )} (${saved.isActive ? 'Active' : 'Currently Not Available'})`
-      );
-    } catch (err) {
-      notify(formatUserFriendlyError(err), 'error');
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const toggleAreaActive = async (area: DeliveryArea) => {
-    const canonicalBarangay =
-      normalizeBailenBarangay(area.barangayName || area.barangay || area.barangayId || area.id) ||
-      area.barangay;
-    const canonicalBarangayId =
-      resolveBailenBarangayId(area.barangayId || canonicalBarangay) || area.id;
-
-    if (!area.isActive && !area.feeConfigured) {
-      loadBarangayIntoForm(canonicalBarangay, true);
-      notify(
-        `Enter and save a delivery fee for Brgy. ${canonicalBarangay} before activating it for customer orders.`,
-        'error'
-      );
-      return;
-    }
-
-    setBusyId(canonicalBarangayId);
-    try {
-      const nextActive = !area.isActive;
       const bodyPayload = {
         barangayId: canonicalBarangayId,
         barangayName: canonicalBarangay,
@@ -1553,17 +1386,20 @@ export function AdminPortal({
         province: BAILEN_PROVINCE,
         city: BAILEN_MUNICIPALITY,
         barangay: canonicalBarangay,
-        deliveryFee: area.deliveryFee,
-        feeConfigured: area.feeConfigured,
-        minOrderAmount: area.minOrderAmount,
-        estimatedTime: area.estimatedTime,
+        deliveryFee: 0,
+        feeConfigured: true,
+        minOrderAmount: 0,
+        estimatedTime: sanitizeStr(
+          area?.estimatedTime || '30–45 mins',
+          FIELD_LIMITS.estimatedTime
+        ),
         isActive: nextActive,
       };
       const nowIso = new Date().toISOString();
       const saved: DeliveryArea = {
         id: canonicalBarangayId,
         ...bodyPayload,
-        createdAt: area.createdAt ?? nowIso,
+        createdAt: area?.createdAt ?? nowIso,
         updatedAt: nowIso,
       };
 
@@ -1571,30 +1407,29 @@ export function AdminPortal({
 
       if (!isNativeBundledApp()) {
         try {
-          await apiRequest<DeliveryArea>(`/api/admin/delivery-areas/${area.id}`, {
-            method: 'PUT',
-            body: bodyPayload,
-            requireAuth: true,
-          });
+          if (area) {
+            await apiRequest<DeliveryArea>(`/api/admin/delivery-areas/${area.id}`, {
+              method: 'PUT',
+              body: bodyPayload,
+              requireAuth: true,
+            });
+          } else {
+            await apiRequest<DeliveryArea>('/api/admin/delivery-areas', {
+              method: 'POST',
+              body: bodyPayload,
+              requireAuth: true,
+            });
+          }
         } catch (sqlErr) {
           console.warn('Secondary SQL delivery area toggle note (Firestore succeeded):', sqlErr);
         }
       }
 
       await onRefreshCatalog();
-      if (
-        editingArea &&
-        resolveBailenBarangayId(
-          editingArea.barangayId || editingArea.barangayName || editingArea.barangay
-        ) === canonicalBarangayId
-      ) {
-        setEditingArea(saved);
-        setAreaForm((f) => ({ ...f, isActive: saved.isActive }));
-      }
       notify(
-        `Brgy. ${saved.barangayName || saved.barangay} ${
-          saved.isActive
-            ? 'is now Active and Available for Delivery'
+        `Brgy. ${canonicalBarangay} ${
+          nextActive
+            ? 'is now Active for Road-Distance Delivery'
             : 'deactivated (Currently Not Available)'
         }`
       );
@@ -2173,6 +2008,7 @@ export function AdminPortal({
                 ['ads', 'Ads'],
                 ['messages', 'Messages'],
                 ['promotions', 'Promotions'],
+                ['promo_codes', 'Promo Codes'],
                 ['notifications', 'Notifications'],
                 ['areas', 'Areas'],
                 ['riders', 'Riders'],
@@ -2329,6 +2165,7 @@ export function AdminPortal({
               ['ads', 'Ads'],
               ['messages', 'Messages'],
               ['promotions', 'Promotions'],
+              ['promo_codes', 'Promo Codes'],
               ['notifications', 'Notifications'],
               ['areas', 'Areas'],
               ['riders', 'Riders'],
@@ -2808,6 +2645,9 @@ export function AdminPortal({
                             <p className="text-xs text-zinc-500 font-mono-num">
                               Subtotal {formatPHP(order.subtotal)} + Delivery{' '}
                               {formatPHP(order.deliveryFee)}
+                              {typeof order.deliveryDistanceKm === 'number'
+                                ? ` (${order.deliveryDistanceKm.toFixed(2)} km road)`
+                                : ' (Legacy fee)'}
                             </p>
                           </div>
                         </div>
@@ -3127,266 +2967,79 @@ export function AdminPortal({
 
         {/* ================= BAILEN 14-BARANGAY DELIVERY AREA MANAGEMENT ================= */}
         {activeTab === 'areas' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <section
-              ref={areaFormRef}
-              className="lg:col-span-5 bg-white border border-zinc-200 rounded-2xl p-6 space-y-4 lg:sticky lg:top-24"
-            >
-              <div>
-                <p className="text-[11px] font-bold uppercase tracking-wider text-[#991B1B]">
-                  Exclusive Service Area
-                </p>
-                <h1 className="font-display text-xl font-bold text-zinc-900 mt-0.5">
-                  Configure Barangay Delivery Fee
-                </h1>
-                <p className="text-xs text-zinc-500 mt-1">
-                  Bailen Food Hub delivers exclusively within General Emilio Aguinaldo (Bailen),
-                  Cavite. Set each barangay&apos;s real delivery fee and availability below —
-                  changes sync immediately with Customer Checkout.
-                </p>
-              </div>
+          <div className="space-y-6">
+            <AdminDeliveryCoveragePanel
+              adminUid={user?.uid || ''}
+              orders={orders}
+              notify={(message, type = 'success') =>
+                notify(message, type === 'error' ? 'error' : 'success')
+              }
+            />
 
-              <form onSubmit={handleSaveDeliveryArea} className="space-y-3.5">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <span className="text-xs font-medium text-zinc-600">Province (Locked)</span>
-                    <div className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 bg-zinc-50 text-sm font-semibold text-zinc-800 flex items-center">
-                      {BAILEN_PROVINCE}
-                    </div>
-                  </div>
-                  <div className="space-y-1">
-                    <span className="text-xs font-medium text-zinc-600">Municipality (Locked)</span>
-                    <div className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 bg-zinc-50 text-xs font-semibold text-zinc-800 flex items-center leading-tight">
-                      {BAILEN_MUNICIPALITY}
-                    </div>
-                  </div>
-                </div>
-
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-zinc-700">
-                    Barangay (14 Official Bailen Barangays) *
-                  </span>
-                  <select
-                    required
-                    value={areaForm.barangay}
-                    onChange={(e) => loadBarangayIntoForm(e.target.value, false)}
-                    className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl border border-zinc-300 bg-white text-sm font-semibold text-zinc-900 focus:outline-none focus:border-[#991B1B]"
-                  >
-                    {BAILEN_BARANGAYS.map((brgy, index) => {
-                      const matched = bailenAreaRows[index]?.area;
-                      const feeTag = matched?.feeConfigured
-                        ? ` — ${formatPHP(matched.deliveryFee)}`
-                        : ' — Fee not set';
-                      return (
-                        <option key={brgy} value={brgy}>
-                          {index + 1}. {brgy}
-                          {feeTag}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </label>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <label className="block space-y-1">
-                    <span className="text-xs font-medium text-zinc-700">
-                      Delivery Fee (PHP) *
-                    </span>
-                    <input
-                      required
-                      type="number"
-                      min={0}
-                      max={10000}
-                      step="1"
-                      placeholder="Enter fee"
-                      value={areaForm.deliveryFee}
-                      onChange={(e) =>
-                        setAreaForm((f) => ({ ...f, deliveryFee: e.target.value }))
-                      }
-                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm font-mono-num focus:outline-none focus:border-[#991B1B]"
-                    />
-                  </label>
-
-                  <label className="block space-y-1">
-                    <span className="text-xs font-medium text-zinc-700">
-                      Minimum Order (PHP)
-                    </span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={50000}
-                      step="1"
-                      placeholder="0"
-                      value={areaForm.minOrderAmount}
-                      onChange={(e) =>
-                        setAreaForm((f) => ({ ...f, minOrderAmount: e.target.value }))
-                      }
-                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm font-mono-num focus:outline-none focus:border-[#991B1B]"
-                    />
-                  </label>
-                </div>
-
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-zinc-700">
-                    Estimated Delivery Time *
-                  </span>
-                  <input
-                    required
-                    minLength={2}
-                    maxLength={FIELD_LIMITS.estimatedTime}
-                    placeholder="30–45 mins"
-                    value={areaForm.estimatedTime}
-                    onChange={(e) =>
-                      setAreaForm((f) => ({ ...f, estimatedTime: e.target.value }))
-                    }
-                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm focus:outline-none focus:border-[#991B1B]"
-                  />
-                </label>
-
-                <label className="flex items-center gap-2.5 py-1 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={areaForm.isActive}
-                    onChange={(e) => setAreaForm((f) => ({ ...f, isActive: e.target.checked }))}
-                    className="w-4 h-4 accent-[#991B1B]"
-                  />
-                  <span className="text-sm text-zinc-700">
-                    Active for customer delivery in Brgy. {areaForm.barangay}
-                  </span>
-                </label>
-
-                <div className="flex items-center gap-2 pt-1">
-                  <button
-                    type="submit"
-                    disabled={Boolean(busyId)}
-                    className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#7F1D1D] disabled:opacity-50"
-                  >
-                    {busyId ? 'Saving...' : `Save Brgy. ${areaForm.barangay}`}
-                  </button>
-                </div>
-              </form>
-            </section>
-
-            <section className="lg:col-span-7 bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-zinc-100">
+            <section className="bg-white border border-zinc-200 rounded-2xl p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-zinc-100">
                 <div>
-                  <h2 className="font-display text-xl font-bold text-zinc-900">
-                    Bailen Delivery Areas (14 Barangays)
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#991B1B]">
+                    Coverage Availability Only
+                  </p>
+                  <h2 className="font-display text-xl font-bold text-zinc-900 mt-0.5">
+                    Official 14 Bailen Barangays
                   </h2>
                   <p className="text-xs text-zinc-500 mt-0.5">
-                    {BAILEN_MUNICIPALITY}, {BAILEN_PROVINCE}
+                    {BAILEN_MUNICIPALITY}, {BAILEN_PROVINCE} · Activate or deactivate service per barangay. All delivery fees are calculated automatically by actual road distance in kilometers using the pricing panel above.
                   </p>
                 </div>
-                <div className="flex items-center gap-2 text-xs font-semibold">
-                  <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200">
-                    {activeBailenAreasCount} Active
-                  </span>
-                  <span className="px-2.5 py-1 rounded-lg bg-zinc-100 text-zinc-700">
-                    {configuredBailenAreasCount} / 14 Fee Set
-                  </span>
-                </div>
+                <span className="shrink-0 px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-bold">
+                  {activeBailenAreasCount} / 14 Active
+                </span>
               </div>
 
-              <div className="divide-y divide-zinc-100">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {bailenAreaRows.map(({ barangayId, barangay, area, orderCount }, idx) => {
-                  const isSelected = resolveBailenBarangayId(areaForm.barangay) === barangayId;
-                  const feeConfigured = Boolean(area?.feeConfigured);
                   const isActive = Boolean(area?.isActive);
                   const isBusyRow = busyId === barangayId || Boolean(area && busyId === area.id);
 
                   return (
                     <div
                       key={barangayId}
-                      className={`py-4 px-3 -mx-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
-                        isSelected ? 'bg-amber-50/60' : 'hover:bg-zinc-50/70'
-                      }`}
+                      className="p-4 rounded-xl border border-zinc-200 bg-zinc-50/40 flex items-center justify-between gap-3"
                     >
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono-num text-xs font-bold text-zinc-400 w-5">
+                          <span className="font-mono-num text-xs font-bold text-zinc-400">
                             {idx + 1}.
                           </span>
-                          <p className="text-sm font-bold text-zinc-900">Brgy. {barangay}</p>
+                          <p className="text-sm font-bold text-zinc-900 truncate">
+                            Brgy. {formatBailenBarangayDisplay(barangay)}
+                          </p>
                           <span
-                            className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
-                              isActive && feeConfigured
-                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                                : isActive && !feeConfigured
-                                ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                                : feeConfigured
-                                ? 'bg-red-50 text-[#991B1B] border border-red-200'
-                                : 'bg-zinc-100 text-zinc-600 border border-zinc-200'
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                              isActive
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-red-50 text-[#991B1B] border-red-200'
                             }`}
                           >
-                            {isActive && feeConfigured
-                              ? 'Active'
-                              : isActive && !feeConfigured
-                              ? 'Active · Fee Missing'
-                              : feeConfigured
-                              ? 'Currently Not Available'
-                              : 'Fee Not Set'}
+                            {isActive ? 'Active' : 'Unavailable'}
                           </span>
                         </div>
-
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pl-7 text-xs text-zinc-500">
-                          <span>
-                            Delivery Fee:{' '}
-                            {feeConfigured && area ? (
-                              <strong className="font-mono-num text-zinc-900">
-                                {formatPHP(area.deliveryFee)}
-                              </strong>
-                            ) : (
-                              <strong className="text-amber-800">Not set yet</strong>
-                            )}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            Orders:{' '}
-                            <strong className="font-mono-num text-zinc-900">{orderCount}</strong>
-                          </span>
-                          {feeConfigured && area && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>
-                                Min{' '}
-                                <strong className="font-mono-num text-zinc-800">
-                                  {formatPHP(area.minOrderAmount)}
-                                </strong>
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span>Est. {area.estimatedTime}</span>
-                            </>
-                          )}
-                        </div>
+                        <p className="text-xs text-zinc-500 pl-5">
+                          Road-distance pricing · Orders:{' '}
+                          <strong className="font-mono-num text-zinc-800">{orderCount}</strong>
+                        </p>
                       </div>
 
-                      <div className="flex items-center gap-2 pl-7 sm:pl-0 shrink-0">
-                        <button
-                          type="button"
-                          disabled={isBusyRow}
-                          onClick={() => loadBarangayIntoForm(barangay, true)}
-                          className="min-h-[38px] px-3 py-1.5 rounded-lg border border-zinc-200 bg-white text-xs font-semibold text-zinc-700 hover:bg-zinc-100 flex items-center gap-1.5"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          <span>Edit</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isBusyRow || !area}
-                          onClick={() => {
-                            if (area) void toggleAreaActive(area);
-                          }}
-                          className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-50 ${
-                            isActive
-                              ? 'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                              : feeConfigured
-                              ? 'border-emerald-200 bg-emerald-700 text-white hover:bg-emerald-800'
-                              : 'border-zinc-200 bg-zinc-100 text-zinc-700 hover:bg-zinc-200'
-                          }`}
-                        >
-                          {isActive ? 'Deactivate' : feeConfigured ? 'Activate' : 'Set Fee'}
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        disabled={isBusyRow}
+                        onClick={() => void toggleAreaActive(barangayId, barangay, area)}
+                        className={`shrink-0 min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-50 ${
+                          isActive
+                            ? 'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                            : 'border-emerald-200 bg-emerald-700 text-white hover:bg-emerald-800'
+                        }`}
+                      >
+                        {isBusyRow ? 'Updating...' : isActive ? 'Deactivate' : 'Activate'}
+                      </button>
                     </div>
                   );
                 })}
@@ -4547,6 +4200,17 @@ cd android && ./gradlew assembleDebug`}
               onNotify={notify}
             />
           )}
+
+        {/* ================= PROMO CODE MANAGEMENT ================= */}
+        {activeTab === 'promo_codes' && user && (
+          <AdminPromoManagementPanel
+            adminUid={user.uid}
+            flagshipMenuItems={menuItems}
+            onNotify={(title, message, type) =>
+              notify(`${title}: ${message}`, type === 'error' ? 'error' : 'success')
+            }
+          />
+        )}
       </main>
 
       {/* Order Details Inspection Modal */}
@@ -4700,13 +4364,20 @@ cd android && ./gradlew assembleDebug`}
                     <span>Food Subtotal</span>
                     <span className="font-mono-num">{formatPHP(detailOrder.subtotal)}</span>
                   </div>
-                  <div className="flex justify-between text-zinc-600">
+                  <div className="flex justify-between text-zinc-600 gap-2">
                     <span>
                       Delivery Fee (Brgy.{' '}
-                      {detailOrder.barangay || detailOrder.deliveryAddress.barangay})
+                      {detailOrder.barangay || detailOrder.deliveryAddress.barangay}
+                      {typeof detailOrder.deliveryDistanceKm === 'number'
+                        ? ` · ${detailOrder.deliveryDistanceKm.toFixed(2)} km road`
+                        : ' · Legacy fee preserved'}
+                      )
                     </span>
-                    <span className="font-mono-num">{formatPHP(detailOrder.deliveryFee)}</span>
+                    <span className="font-mono-num shrink-0">{formatPHP(detailOrder.deliveryFee)}</span>
                   </div>
+                  {detailOrder.deliveryFeeBreakdown && (
+                    <p className="text-[11px] text-zinc-500">{detailOrder.deliveryFeeBreakdown}</p>
+                  )}
                   <div className="flex justify-between font-bold text-sm text-zinc-900 pt-1 border-t border-zinc-200">
                     <span>Total COD Amount</span>
                     <span className="font-mono-num text-[#991B1B]">

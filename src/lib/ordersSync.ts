@@ -22,6 +22,7 @@ import {
   normalizeBailenBarangay,
   resolveBailenBarangayId,
 } from './bailen';
+import { assertPointInsideBailen } from './deliveryCoverage';
 import {
   getOrderStageTimestamp,
   getTimestampMs,
@@ -264,7 +265,82 @@ export function normalizeFirestoreOrder(docId: string, raw: Record<string, unkno
       : [],
     subtotal: Number(raw.subtotal || 0),
     deliveryFee: Number(raw.deliveryFee || 0),
+    deliveryDistanceKm:
+      typeof raw.deliveryDistanceKm === 'number' && Number.isFinite(raw.deliveryDistanceKm)
+        ? raw.deliveryDistanceKm
+        : undefined,
+    deliveryDistanceMeters:
+      typeof raw.deliveryDistanceMeters === 'number' && Number.isFinite(raw.deliveryDistanceMeters)
+        ? raw.deliveryDistanceMeters
+        : undefined,
+    deliveryDurationMinutes:
+      typeof raw.deliveryDurationMinutes === 'number' && Number.isFinite(raw.deliveryDurationMinutes)
+        ? raw.deliveryDurationMinutes
+        : undefined,
+    deliveryRouteSource:
+      typeof raw.deliveryRouteSource === 'string'
+        ? (raw.deliveryRouteSource as Order['deliveryRouteSource'])
+        : undefined,
+    deliveryFeeSource:
+      raw.deliveryFeeSource === 'distance_based' ||
+      raw.deliveryFeeSource === 'distance_bracket' ||
+      raw.deliveryFeeSource === 'distance_formula' ||
+      raw.deliveryFeeSource === 'barangay_flat'
+        ? raw.deliveryFeeSource
+        : undefined,
+    storeLatitude:
+      typeof raw.storeLatitude === 'number' && Number.isFinite(raw.storeLatitude)
+        ? raw.storeLatitude
+        : undefined,
+    storeLongitude:
+      typeof raw.storeLongitude === 'number' && Number.isFinite(raw.storeLongitude)
+        ? raw.storeLongitude
+        : undefined,
+    deliveryFeeBreakdown:
+      typeof raw.deliveryFeeBreakdown === 'string' ? raw.deliveryFeeBreakdown : undefined,
     totalAmount: Number(raw.totalAmount || 0),
+    checkoutGroupId: typeof raw.checkoutGroupId === 'string' ? raw.checkoutGroupId : undefined,
+    originalDeliveryFee:
+      typeof raw.originalDeliveryFee === 'number' ? raw.originalDeliveryFee : undefined,
+    promoCode: typeof raw.promoCode === 'string' ? raw.promoCode : undefined,
+    promoTitle: typeof raw.promoTitle === 'string' ? raw.promoTitle : undefined,
+    promoDiscount: typeof raw.promoDiscount === 'number' ? raw.promoDiscount : undefined,
+    shippingPromoCode:
+      typeof raw.shippingPromoCode === 'string' ? raw.shippingPromoCode : undefined,
+    shippingDiscount:
+      typeof raw.shippingDiscount === 'number' ? raw.shippingDiscount : undefined,
+    promoFundingSource:
+      raw.promoFundingSource === 'seller' || raw.promoFundingSource === 'platform'
+        ? raw.promoFundingSource
+        : undefined,
+    promoOwnerRole:
+      raw.promoOwnerRole === 'seller' || raw.promoOwnerRole === 'admin'
+        ? raw.promoOwnerRole
+        : undefined,
+    promoScope:
+      raw.promoScope === 'platform' || raw.promoScope === 'store' || raw.promoScope === 'dish'
+        ? raw.promoScope
+        : undefined,
+    sellerFundedDiscountAmount:
+      typeof raw.sellerFundedDiscountAmount === 'number'
+        ? raw.sellerFundedDiscountAmount
+        : undefined,
+    platformFundedDiscountAmount:
+      typeof raw.platformFundedDiscountAmount === 'number'
+        ? raw.platformFundedDiscountAmount
+        : undefined,
+    sellerFundedShippingAmount:
+      typeof raw.sellerFundedShippingAmount === 'number'
+        ? raw.sellerFundedShippingAmount
+        : undefined,
+    shippingPromoStatus:
+      raw.shippingPromoStatus === 'none' ||
+      raw.shippingPromoStatus === 'pending_acceptance' ||
+      raw.shippingPromoStatus === 'reserved' ||
+      raw.shippingPromoStatus === 'settled' ||
+      raw.shippingPromoStatus === 'reversed'
+        ? raw.shippingPromoStatus
+        : undefined,
     fulfillmentType: 'delivery',
     paymentMethod: 'COD',
     paymentStatus: raw.paymentStatus === 'collected' ? 'collected' : 'pending_collection',
@@ -489,7 +565,102 @@ function buildCanonicalOrderDoc(order: Order, mode: 'customer_create' | 'admin_b
   const safeDeliveryFee = Number(
     Math.max(0, Number.isFinite(Number(order.deliveryFee)) ? Number(order.deliveryFee) : 0).toFixed(2)
   );
-  const safeTotalAmount = Number((safeSubtotal + safeDeliveryFee).toFixed(2));
+  const safePromoDiscount = Number(
+    Math.min(
+      safeSubtotal,
+      Math.max(0, Number.isFinite(Number(order.promoDiscount)) ? Number(order.promoDiscount) : 0)
+    ).toFixed(2)
+  );
+  const safeShippingDiscount = Number(
+    Math.min(
+      safeDeliveryFee,
+      Math.max(
+        0,
+        Number.isFinite(Number(order.shippingDiscount)) ? Number(order.shippingDiscount) : 0
+      )
+    ).toFixed(2)
+  );
+  const safeTotalAmount = Number(
+    Math.max(0, safeSubtotal - safePromoDiscount + safeDeliveryFee - safeShippingDiscount).toFixed(2)
+  );
+  const hasPromoFields =
+    safePromoDiscount > 0 ||
+    safeShippingDiscount > 0 ||
+    Boolean(order.promoCode) ||
+    Boolean(order.shippingPromoCode) ||
+    Boolean(order.checkoutGroupId);
+  const promoFields: Record<string, unknown> = hasPromoFields
+    ? {
+        ...(order.checkoutGroupId
+          ? { checkoutGroupId: sanitizeStr(order.checkoutGroupId, FIELD_LIMITS.id) }
+          : {}),
+        originalDeliveryFee: safeDeliveryFee,
+        promoCode: sanitizeStr(order.promoCode || '', 32).toUpperCase(),
+        promoTitle: sanitizeStr(order.promoTitle || '', 80),
+        promoDiscount: safePromoDiscount,
+        shippingPromoCode: sanitizeStr(order.shippingPromoCode || '', 32).toUpperCase(),
+        shippingDiscount: safeShippingDiscount,
+        ...(order.promoFundingSource ? { promoFundingSource: order.promoFundingSource } : {}),
+        ...(order.promoOwnerRole ? { promoOwnerRole: order.promoOwnerRole } : {}),
+        ...(order.promoScope ? { promoScope: order.promoScope } : {}),
+        sellerFundedDiscountAmount: Number(
+          Math.max(0, Number(order.sellerFundedDiscountAmount || 0)).toFixed(2)
+        ),
+        platformFundedDiscountAmount: Number(
+          Math.max(0, Number(order.platformFundedDiscountAmount || 0)).toFixed(2)
+        ),
+        sellerFundedShippingAmount: Number(
+          Math.max(0, Number(order.sellerFundedShippingAmount || 0)).toFixed(2)
+        ),
+        shippingPromoStatus: order.shippingPromoStatus || 'none',
+      }
+    : {};
+
+  const distanceFields: Record<string, unknown> = {};
+  if (
+    typeof order.deliveryDistanceKm === 'number' &&
+    Number.isFinite(order.deliveryDistanceKm) &&
+    order.deliveryDistanceKm >= 0
+  ) {
+    distanceFields.deliveryDistanceKm = Number(order.deliveryDistanceKm.toFixed(2));
+  }
+  if (
+    typeof order.deliveryDistanceMeters === 'number' &&
+    Number.isFinite(order.deliveryDistanceMeters) &&
+    order.deliveryDistanceMeters >= 0
+  ) {
+    distanceFields.deliveryDistanceMeters = Math.round(order.deliveryDistanceMeters);
+  }
+  if (
+    typeof order.deliveryDurationMinutes === 'number' &&
+    Number.isFinite(order.deliveryDurationMinutes) &&
+    order.deliveryDurationMinutes >= 0
+  ) {
+    distanceFields.deliveryDurationMinutes = Math.round(order.deliveryDurationMinutes);
+  }
+  if (typeof order.deliveryRouteSource === 'string' && order.deliveryRouteSource.trim()) {
+    distanceFields.deliveryRouteSource = sanitizeStr(order.deliveryRouteSource, 40);
+  }
+  if (
+    order.deliveryFeeSource === 'distance_based' ||
+    order.deliveryFeeSource === 'distance_bracket' ||
+    order.deliveryFeeSource === 'distance_formula' ||
+    (mode === 'admin_backfill' && order.deliveryFeeSource === 'barangay_flat')
+  ) {
+    distanceFields.deliveryFeeSource = order.deliveryFeeSource;
+  }
+  if (
+    typeof order.storeLatitude === 'number' &&
+    Number.isFinite(order.storeLatitude) &&
+    typeof order.storeLongitude === 'number' &&
+    Number.isFinite(order.storeLongitude)
+  ) {
+    distanceFields.storeLatitude = Number(order.storeLatitude.toFixed(6));
+    distanceFields.storeLongitude = Number(order.storeLongitude.toFixed(6));
+  }
+  if (typeof order.deliveryFeeBreakdown === 'string' && order.deliveryFeeBreakdown.trim()) {
+    distanceFields.deliveryFeeBreakdown = sanitizeStr(order.deliveryFeeBreakdown, 200);
+  }
 
   return {
     id: order.id,
@@ -519,6 +690,8 @@ function buildCanonicalOrderDoc(order: Order, mode: 'customer_create' | 'admin_b
     subtotal: safeSubtotal,
     deliveryFee: safeDeliveryFee,
     totalAmount: safeTotalAmount,
+    ...distanceFields,
+    ...promoFields,
     fulfillmentType: 'delivery' as const,
     paymentMethod: 'COD' as const,
     paymentStatus: mode === 'customer_create' ? ('pending_collection' as const) : order.paymentStatus,
@@ -641,12 +814,18 @@ async function readDocFresh(pathSegments: [string, string]) {
 }
 
 const ALLOWED_CUSTOMER_ORDER_CREATE_KEYS = new Set([
-  'id', 'orderId', 'orderNumber', 'idempotencyKey',
+  'id', 'orderId', 'orderNumber', 'idempotencyKey', 'checkoutGroupId',
   'storeId', 'storeName', 'storeOwnerUid',
   'customerId', 'customerName',
   'customerPhone', 'customerEmail', 'deliveryAddress', 'barangay',
   'latitude', 'longitude', 'mapAddress', 'locationConfirmed', 'locationUpdatedAt',
-  'deliveryAreaId', 'estimatedDeliveryTime', 'items', 'subtotal', 'deliveryFee', 'totalAmount',
+  'deliveryAreaId', 'estimatedDeliveryTime', 'items', 'subtotal', 'deliveryFee', 'originalDeliveryFee', 'totalAmount',
+  'deliveryDistanceKm', 'deliveryDistanceMeters', 'deliveryDurationMinutes', 'deliveryRouteSource',
+  'deliveryFeeSource', 'storeLatitude', 'storeLongitude', 'deliveryFeeBreakdown',
+  'promoCode', 'promoTitle', 'promoDiscount', 'shippingPromoCode', 'shippingDiscount',
+  'promoFundingSource', 'promoOwnerRole', 'promoScope',
+  'sellerFundedDiscountAmount', 'platformFundedDiscountAmount',
+  'sellerFundedShippingAmount', 'shippingPromoStatus',
   'fulfillmentType', 'paymentMethod', 'paymentStatus', 'status', 'orderStatus',
   'riderId', 'assignedRiderId', 'riderName', 'riderPhone',
   'riderAcknowledged', 'statusHistory', 'cancelReason',
@@ -694,14 +873,28 @@ async function diagnoseCustomerOrderRuleParity(
   if (payload.customerId !== currentUser.uid) {
     issues.push('Account session changed during checkout. Please tap Confirm COD Order again.');
   }
+  if (
+    payload.fulfillmentType !== 'delivery' ||
+    payload.paymentMethod !== 'COD' ||
+    payload.paymentStatus !== 'pending_collection' ||
+    payload.status !== 'placed' ||
+    payload.riderId !== '' ||
+    payload.riderAcknowledged !== false ||
+    payload.codCollectedAtMs !== 0 ||
+    payload.codCollectedBy !== ''
+  ) {
+    issues.push('Invalid initial order status or fulfillment fields.');
+  }
+
   const storeId = String(payload.storeId || '');
   const storeOwnerUid = String(payload.storeOwnerUid || '');
   const storeName = String(payload.storeName || '');
   if (storeId && storeId !== FLAGSHIP_STORE_ID) {
-    if (!idRegex.test(storeId) || !idRegex.test(storeOwnerUid) || storeName.length < 2) {
+    if (!idRegex.test(storeId) || !idRegex.test(storeOwnerUid) || storeName.length < 2 || storeName.length > 100) {
       issues.push('Partner store details are incomplete. Please refresh the menu and try again.');
     }
   }
+
   const addr = (payload.deliveryAddress || null) as Record<string, unknown> | null;
   if (
     !addr ||
@@ -715,43 +908,221 @@ async function diagnoseCustomerOrderRuleParity(
   if (!idRegex.test(areaId)) {
     issues.push('Selected Bailen delivery barangay is invalid. Please re-select your delivery address.');
   }
+
   const subtotal = Number(payload.subtotal);
   const deliveryFee = Number(payload.deliveryFee);
+  const promoDiscount = Number(payload.promoDiscount ?? 0);
+  const shippingDiscount = Number(payload.shippingDiscount ?? 0);
   const totalAmount = Number(payload.totalAmount);
+  const expectedTotal = subtotal - promoDiscount + deliveryFee - shippingDiscount;
   if (
     !Number.isFinite(subtotal) ||
     subtotal <= 0 ||
+    subtotal > 500000 ||
     !Number.isFinite(deliveryFee) ||
     deliveryFee < 0 ||
+    deliveryFee > 10000 ||
+    !Number.isFinite(promoDiscount) ||
+    promoDiscount < 0 ||
+    promoDiscount > subtotal ||
+    !Number.isFinite(shippingDiscount) ||
+    shippingDiscount < 0 ||
+    shippingDiscount > deliveryFee ||
     !Number.isFinite(totalAmount) ||
-    Math.abs(totalAmount - (subtotal + deliveryFee)) > 1
+    totalAmount < 0 ||
+    Math.abs(totalAmount - expectedTotal) > 1
   ) {
     issues.push('Order total calculation mismatch. Please review your bag and try again.');
   }
+
+  const promoCode = typeof payload.promoCode === 'string' ? payload.promoCode : '';
+  const shippingPromoCode = typeof payload.shippingPromoCode === 'string' ? payload.shippingPromoCode : '';
+  if (promoDiscount > 0 && promoCode.length < 3) {
+    issues.push('Applied promo code is missing or invalid.');
+  }
+  if (promoDiscount === 0 && shippingDiscount > 0 && shippingPromoCode.length < 3) {
+    issues.push('Applied free-shipping promo code is missing or invalid.');
+  }
+  const sellerDisc = Number(payload.sellerFundedDiscountAmount ?? 0);
+  const platformDisc = Number(payload.platformFundedDiscountAmount ?? 0);
+  const sellerShip = Number(payload.sellerFundedShippingAmount ?? 0);
+  if (
+    !Number.isFinite(sellerDisc) || sellerDisc < 0 || sellerDisc > 500000 ||
+    !Number.isFinite(platformDisc) || platformDisc < 0 || platformDisc > 500000 ||
+    !Number.isFinite(sellerShip) || sellerShip < 0 || sellerShip > 10000
+  ) {
+    issues.push('Promo funding breakdown is invalid.');
+  }
+  if (
+    'shippingPromoStatus' in payload &&
+    payload.shippingPromoStatus !== 'none' &&
+    payload.shippingPromoStatus !== 'pending_acceptance'
+  ) {
+    issues.push('Invalid shipping promo status.');
+  }
+  if (
+    'promoFundingSource' in payload &&
+    payload.promoFundingSource !== 'platform' &&
+    payload.promoFundingSource !== 'seller'
+  ) {
+    issues.push('Invalid promo funding source.');
+  }
+  if (
+    'promoOwnerRole' in payload &&
+    payload.promoOwnerRole !== 'admin' &&
+    payload.promoOwnerRole !== 'seller'
+  ) {
+    issues.push('Invalid promo owner role.');
+  }
+  if (
+    'promoScope' in payload &&
+    payload.promoScope !== 'platform' &&
+    payload.promoScope !== 'store' &&
+    payload.promoScope !== 'dish'
+  ) {
+    issues.push('Invalid promo scope.');
+  }
+
+  const lat = Number(payload.latitude);
+  const lng = Number(payload.longitude);
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < 14.1314 ||
+    lat > 14.238 ||
+    lng < 120.7717 ||
+    lng > 120.8392
+  ) {
+    issues.push(
+      'Sorry! Bailen Food Hub currently delivers only within the 14 barangays of General Emilio Aguinaldo, Cavite.'
+    );
+  }
+
+  const distanceKm = Number(payload.deliveryDistanceKm);
+  const feeSource = String(payload.deliveryFeeSource || '');
+  if (!Number.isFinite(distanceKm) || distanceKm < 0 || distanceKm > 50) {
+    issues.push('Delivery road distance is invalid. Please re-pin your delivery location and try again.');
+  }
+  if ('deliveryDistanceMeters' in payload) {
+    const m = Number(payload.deliveryDistanceMeters);
+    if (!Number.isFinite(m) || m < 0 || m > 100000) {
+      issues.push('Delivery road distance (meters) is out of range.');
+    }
+  }
+  if ('deliveryDurationMinutes' in payload) {
+    const mins = Number(payload.deliveryDurationMinutes);
+    if (!Number.isFinite(mins) || mins < 0 || mins > 600) {
+      issues.push('Delivery duration estimate is out of range.');
+    }
+  }
+  if (
+    'deliveryRouteSource' in payload &&
+    (typeof payload.deliveryRouteSource !== 'string' || payload.deliveryRouteSource.length > 40)
+  ) {
+    issues.push('Delivery route source metadata is invalid.');
+  }
+  if (!['distance_based', 'distance_bracket', 'distance_formula'].includes(feeSource)) {
+    issues.push('Delivery fee calculation source is invalid. Please refresh checkout and try again.');
+  }
+  if (
+    'deliveryFeeBreakdown' in payload &&
+    (typeof payload.deliveryFeeBreakdown !== 'string' || payload.deliveryFeeBreakdown.length > 200)
+  ) {
+    issues.push('Delivery fee breakdown metadata is invalid.');
+  }
+
   const items = Array.isArray(payload.items) ? (payload.items as Record<string, unknown>[]) : [];
+  let firstItemId = '';
   if (items.length < 1 || items.length > 20) {
     issues.push('Order must contain between 1 and 20 items.');
   } else {
     const first = items[0];
+    firstItemId = typeof first?.menuItemId === 'string' ? first.menuItemId : '';
+    const firstName = typeof first?.name === 'string' ? first.name : '';
     const firstUnit = Number(first?.unitPrice);
     const firstQty = Number(first?.quantity);
     const firstLine = Number(first?.lineTotal);
     if (
       !first ||
-      typeof first.menuItemId !== 'string' ||
-      first.menuItemId.length < 1 ||
-      typeof first.name !== 'string' ||
-      first.name.length < 1 ||
+      firstItemId.length < 1 ||
+      firstItemId.length > 128 ||
+      firstName.length < 1 ||
+      firstName.length > 120 ||
       !Number.isFinite(firstUnit) ||
       firstUnit <= 0 ||
+      firstUnit > 150000 ||
       !Number.isFinite(firstQty) ||
       firstQty < 1 ||
+      firstQty > 50 ||
       !Number.isFinite(firstLine) ||
       Math.abs(firstLine - firstUnit * firstQty) > 1
     ) {
       issues.push('First cart item has invalid pricing or quantity. Please refresh your bag.');
     }
   }
+
+  // Live Firestore document checks (only invoked after a failed order create)
+  try {
+    const launchSnap = await readDocFresh(['platformSettings', 'launch']);
+    if (!launchSnap.exists() || launchSnap.data()?.mode !== 'official_launch') {
+      issues.push('Ordering is currently paused (platform is not in Official Launch mode).');
+    }
+  } catch {
+    // ignore read failure in diagnostic helper
+  }
+  if (storeId && storeId !== FLAGSHIP_STORE_ID) {
+    try {
+      const storeSnap = await readDocFresh(['stores', storeId]);
+      if (!storeSnap.exists()) {
+        issues.push('Referenced partner store document no longer exists.');
+      } else {
+        const s = storeSnap.data() as Record<string, unknown>;
+        if (s.ownerUid !== storeOwnerUid) issues.push('Store owner UID mismatch.');
+        if (s.approvalStatus !== 'APPROVED') issues.push('Partner store is not approved.');
+        if (s.isActive !== true) issues.push('Partner store is inactive.');
+        if (s.isOpen !== true || s.temporaryClosure === true) issues.push('Partner store is currently closed.');
+      }
+    } catch {
+      // ignore
+    }
+    if (firstItemId) {
+      try {
+        const prodSnap = await readDocFresh(['products', firstItemId]);
+        if (!prodSnap.exists()) {
+          issues.push('First ordered product document no longer exists.');
+        } else {
+          const p = prodSnap.data() as Record<string, unknown>;
+          if (p.storeId !== storeId) issues.push('First product belongs to a different store.');
+          if (p.isAvailable !== true) issues.push('First product is marked unavailable.');
+          if ('isPublished' in p && p.isPublished !== true) issues.push('First product is unpublished.');
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (areaId && idRegex.test(areaId)) {
+    try {
+      const areaSnap = await readDocFresh(['deliveryAreas', areaId]);
+      if (areaSnap.exists() && areaSnap.data()?.isActive !== true) {
+        issues.push('Selected delivery barangay is currently inactive.');
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const activePromoId = promoDiscount > 0 ? promoCode : shippingDiscount > 0 ? shippingPromoCode : '';
+  if (activePromoId && activePromoId.length >= 3) {
+    try {
+      const promoSnap = await readDocFresh(['promoCodes', activePromoId]);
+      if (!promoSnap.exists()) {
+        issues.push(`Promo code ${activePromoId} was not found in Firestore.`);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   return issues;
 }
 
@@ -864,6 +1235,31 @@ export async function syncNewCustomerOrderToFirestore(order: Order): Promise<voi
     }
   }
 
+  // Enforce strict General Emilio Aguinaldo (Bailen), Cavite polygon boundary on delivery GPS pin
+  const orderLat = orderToWrite.deliveryAddress?.latitude ?? orderToWrite.latitude;
+  const orderLng = orderToWrite.deliveryAddress?.longitude ?? orderToWrite.longitude;
+  if (typeof orderLat !== 'number' || typeof orderLng !== 'number') {
+    throw new Error(
+      'Please pin and confirm your delivery location inside General Emilio Aguinaldo (Bailen), Cavite.'
+    );
+  }
+  assertPointInsideBailen(orderLat, orderLng, 'delivery');
+
+  const isDistancePriced =
+    orderToWrite.deliveryFeeSource === 'distance_based' ||
+    orderToWrite.deliveryFeeSource === 'distance_bracket' ||
+    orderToWrite.deliveryFeeSource === 'distance_formula';
+  const hasDistanceKm =
+    typeof orderToWrite.deliveryDistanceKm === 'number' &&
+    Number.isFinite(orderToWrite.deliveryDistanceKm) &&
+    orderToWrite.deliveryDistanceKm >= 0;
+  if (!isDistancePriced || !hasDistanceKm) {
+    throw new Error(
+      'Delivery fee must be calculated from actual road distance before placing your order. Please refresh checkout.'
+    );
+  }
+
+  // Verify the selected official Bailen barangay is currently active (coverage toggle ONLY)
   if (canonicalAreaId) {
     try {
       const areaSnap = await readDocFresh(['deliveryAreas', canonicalAreaId]);
@@ -874,24 +1270,10 @@ export async function syncNewCustomerOrderToFirestore(order: Order): Promise<voi
             `Brgy. ${canonicalBarangay} is currently not available for delivery. Please select another available barangay.`
           );
         }
-        const liveFee = Number(areaData.deliveryFee);
-        if (Number.isFinite(liveFee) && liveFee >= 0 && Math.abs(orderToWrite.deliveryFee - liveFee) > 0.5) {
-          orderToWrite = {
-            ...orderToWrite,
-            deliveryFee: liveFee,
-            totalAmount: Number((Number(orderToWrite.subtotal) + liveFee).toFixed(2)),
-          };
-        }
-        const minOrder = Number(areaData.minOrderAmount ?? 0);
-        if (Number.isFinite(minOrder) && minOrder > 0 && Number(orderToWrite.subtotal) < minOrder) {
-          throw new Error(
-            `Brgy. ${canonicalBarangay} requires a minimum food order of ₱${minOrder.toFixed(2)}.`
-          );
-        }
       }
     } catch (areaErr) {
       const msg = areaErr instanceof Error ? areaErr.message : String(areaErr);
-      if (msg.includes('not available for delivery') || msg.includes('minimum food order')) {
+      if (msg.includes('not available for delivery')) {
         throw areaErr;
       }
     }
@@ -975,15 +1357,96 @@ export async function syncNewCustomerOrderToFirestore(order: Order): Promise<voi
     orderToWrite.id
   );
 
+  const rawPayload = payload as unknown as Record<string, unknown>;
+  const rawAddr = (rawPayload.deliveryAddress || {}) as Record<string, unknown>;
+  const firstItem = payload.items[0];
+  let authClaimSummary: Record<string, unknown> = {};
+  if (auth.currentUser) {
+    try {
+      const tr = await auth.currentUser.getIdTokenResult(false);
+      const emailClaim = typeof tr.claims.email === 'string' ? tr.claims.email : '';
+      const phoneClaim = typeof tr.claims.phone_number === 'string' ? tr.claims.phone_number : '';
+      authClaimSummary = {
+        uidMatchesCustomerId: auth.currentUser.uid === payload.customerId,
+        hasEmailClaim: emailClaim.length >= 3,
+        emailClaimLen: emailClaim.length,
+        emailVerifiedClaim: tr.claims.email_verified === true,
+        hasPhoneClaim: phoneClaim.length >= 10,
+      };
+    } catch (tokErr) {
+      authClaimSummary = { tokenError: tokErr instanceof Error ? tokErr.message : String(tokErr) };
+    }
+  }
+  const activePromoId =
+    Number(rawPayload.promoDiscount || 0) > 0
+      ? String(rawPayload.promoCode || '')
+      : Number(rawPayload.shippingDiscount || 0) > 0
+        ? String(rawPayload.shippingPromoCode || '')
+        : '';
+  const liveDocChecks: Record<string, string> = {};
+  const checkLive = async (key: string, segs: [string, string]) => {
+    try {
+      const snap = await readDocFresh(segs);
+      liveDocChecks[key] = snap.exists() ? 'exists' : 'missing';
+    } catch (err) {
+      liveDocChecks[key] = `err:${err instanceof Error ? err.message.slice(0, 60) : String(err).slice(0, 60)}`;
+    }
+  };
+  await Promise.all([
+    checkLive('launch', ['platformSettings', 'launch']),
+    payload.storeId && payload.storeId !== FLAGSHIP_STORE_ID
+      ? checkLive('store', ['stores', payload.storeId])
+      : Promise.resolve(),
+    payload.storeId && payload.storeId !== FLAGSHIP_STORE_ID && firstItem?.menuItemId
+      ? checkLive('product', ['products', firstItem.menuItemId])
+      : Promise.resolve(),
+    payload.deliveryAreaId
+      ? checkLive('area', ['deliveryAreas', payload.deliveryAreaId])
+      : Promise.resolve(),
+    activePromoId.length >= 3
+      ? checkLive('promo', ['promoCodes', activePromoId])
+      : Promise.resolve(),
+  ]);
+  const sdkCode =
+    typeof lastError === 'object' && lastError !== null && 'code' in lastError
+      ? String((lastError as { code?: unknown }).code || '')
+      : '';
   console.error('Firestore order creation sync failed:', lastError, {
+    code: sdkCode,
     orderId: payload.id,
-    storeId: payload.storeId,
-    storeOwnerUid: payload.storeOwnerUid,
-    deliveryAreaId: payload.deliveryAreaId,
-    deliveryFee: payload.deliveryFee,
-    subtotal: payload.subtotal,
-    firstItemId: payload.items[0]?.menuItemId,
+    db: firebaseConfig.firestoreDatabaseId || '(default)',
+    authClaims: authClaimSummary,
+    liveDocs: liveDocChecks,
     parityIssues,
+    extraKeys: Object.keys(rawPayload).filter((k) => !ALLOWED_CUSTOMER_ORDER_CREATE_KEYS.has(k)),
+    keyCount: Object.keys(rawPayload).length,
+    totals: {
+      sub: payload.subtotal,
+      fee: payload.deliveryFee,
+      pd: rawPayload.promoDiscount ?? 0,
+      sd: rawPayload.shippingDiscount ?? 0,
+      tot: payload.totalAmount,
+    },
+    promo: {
+      pc: rawPayload.promoCode ?? '',
+      spc: rawPayload.shippingPromoCode ?? '',
+      sps: rawPayload.shippingPromoStatus ?? '',
+      src: rawPayload.promoFundingSource ?? '',
+      role: rawPayload.promoOwnerRole ?? '',
+      scope: rawPayload.promoScope ?? '',
+    },
+    loc: {
+      brgy: rawAddr.barangay,
+      area: payload.deliveryAreaId,
+      km: rawPayload.deliveryDistanceKm,
+      fSrc: rawPayload.deliveryFeeSource,
+    },
+    item0: {
+      id: firstItem?.menuItemId,
+      u: firstItem?.unitPrice,
+      q: firstItem?.quantity,
+      lt: firstItem?.lineTotal,
+    },
   });
 
   if (parityIssues.length > 0) {
@@ -1336,8 +1799,24 @@ export async function adminUpdateOrderInFirestore(params: {
         pickedUpAt: stageTimes.pickedUpAt,
         deliveredAt: stageTimes.deliveredAt,
         cancelledAt: stageTimes.cancelledAt,
+        ...(action === 'cancel' && Number(current.sellerFundedShippingAmount || 0) > 0
+          ? { shippingPromoStatus: 'reversed' }
+          : {}),
         updatedAt: serverTimestamp(),
       });
+    }
+
+    if (action === 'cancel' && Number(current.sellerFundedShippingAmount || 0) > 0) {
+      try {
+        const { reverseSellerShippingPromoAtomic } = await import('./promoService');
+        await reverseSellerShippingPromoAtomic({
+          order: current,
+          actorUid: adminUid,
+          reason: nextCancelReason || 'Cancelled by admin',
+        });
+      } catch (revErr) {
+        console.warn('Promo shipping reversal on admin cancel note:', revErr);
+      }
     }
 
     return {
@@ -1983,6 +2462,7 @@ export async function sellerUpdateOrderInFirestore(params: {
   storeName: string;
   action: 'accept' | 'preparing' | 'ready' | 'reject';
   cancelReason?: string;
+  shippingPromoStatus?: Order['shippingPromoStatus'];
 }): Promise<OrderUpdateResult> {
   await assertOfficialLaunchModeClient('Seller order management');
   const { order, storeName, action } = params;
@@ -2062,6 +2542,9 @@ export async function sellerUpdateOrderInFirestore(params: {
     patch.status = nextStatus;
     patch.orderStatus = nextStatus;
     patch.statusHistory = nextHistory;
+    if (params.shippingPromoStatus) {
+      patch.shippingPromoStatus = params.shippingPromoStatus;
+    }
 
     await updateDoc(ref, patch);
 

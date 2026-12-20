@@ -98,6 +98,7 @@ interface AuthContextValue {
   isOfficialLaunchMode: boolean;
   launchSettingsLoading: boolean;
   loading: boolean;
+  startupPhase: 'initializing' | 'connecting' | 'ready';
   authError: string | null;
   signInWithGoogle: () => Promise<void>;
   registerWithEmailPassword: (input: ManualSignupInput) => Promise<void>;
@@ -113,6 +114,7 @@ interface AuthContextValue {
   updateProfileContact: (displayName: string, mobileNumber: string) => Promise<void>;
   acknowledgeWelcomeMessage: () => Promise<void>;
   refreshSession: () => Promise<void>;
+  retryStartup: () => Promise<void>;
   clearAuthError: () => void;
 }
 
@@ -231,6 +233,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     useState<PlatformLaunchSettings>(DEFAULT_LAUNCH_SETTINGS);
   const [launchSettingsLoading, setLaunchSettingsLoading] = useState(true);
   const [loading, setLoading] = useState(true);
+  const [startupPhase, setStartupPhase] = useState<'initializing' | 'connecting' | 'ready'>(
+    'initializing'
+  );
   const [authError, setAuthError] = useState<string | null>(null);
   const registrationInFlightRef = useRef(false);
   const nativeSocialInitRef = useRef<Promise<void> | null>(null);
@@ -362,9 +367,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setFirestoreRiderProfile(null);
         setRiderProfileLoading(false);
         setIsAdmin(false);
+        setStartupPhase('ready');
         setLoading(false);
         return;
       }
+
+      setStartupPhase('connecting');
 
       if (firebaseUser.email) {
         setRiderProfileLoading(true);
@@ -403,6 +411,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setAuthError(formatUserFriendlyError(err));
         }
       } finally {
+        setStartupPhase('ready');
         setLoading(false);
       }
     });
@@ -1003,6 +1012,51 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [loadSessionFromServer]);
 
+  const retryStartup = useCallback(async () => {
+    setAuthError(null);
+    const current = auth.currentUser;
+    if (!hasValidAuthenticatedCustomerOrStaffSession(current)) {
+      setStartupPhase('ready');
+      setLoading(false);
+      return;
+    }
+
+    setStartupPhase('connecting');
+    setLoading(true);
+    try {
+      if (isNativeBundledApp()) {
+        await loadSessionFromFirestore(current);
+      } else {
+        const session = await loadSessionFromServer();
+        if (session?.profile) {
+          const fsSync = await syncCustomerProfileToFirestore({
+            uid: current.uid,
+            displayName: session.profile.displayName || current.displayName || 'Customer',
+            email: current.email || session.profile.email || '',
+            mobileNumber: session.profile.mobileNumber || current.phoneNumber || '',
+            photoURL: current.photoURL || '',
+          });
+          setProfile((prev) =>
+            prev && prev.uid === current.uid
+              ? { ...prev, welcome_message_shown: fsSync.welcome_message_shown }
+              : prev
+          );
+        }
+      }
+      setStartupPhase('ready');
+    } catch (err) {
+      try {
+        await loadSessionFromFirestore(current);
+        setStartupPhase('ready');
+      } catch {
+        setAuthError(formatUserFriendlyError(err));
+        setStartupPhase('ready');
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [loadSessionFromFirestore, loadSessionFromServer]);
+
   const riderProfile = firestoreRiderProfile ?? sqlRiderProfile;
   const isRider = Boolean(
     riderProfile &&
@@ -1050,6 +1104,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isOfficialLaunchMode,
         launchSettingsLoading,
         loading,
+        startupPhase,
         authError,
         signInWithGoogle,
         registerWithEmailPassword,
@@ -1061,6 +1116,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         updateProfileContact,
         acknowledgeWelcomeMessage,
         refreshSession,
+        retryStartup,
         clearAuthError,
       }}
     >

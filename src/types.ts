@@ -449,6 +449,31 @@ export interface Order {
   items: OrderLineItem[];
   subtotal: number;
   deliveryFee: number;
+  originalDeliveryFee?: number;
+  deliveryDistanceKm?: number | null;
+  deliveryDistanceMeters?: number | null;
+  deliveryDurationMinutes?: number | null;
+  deliveryRouteSource?: 'google_routes' | 'osrm_road' | 'barangay_flat' | '';
+  deliveryFeeSource?: 'distance_based' | 'distance_bracket' | 'distance_formula' | 'barangay_flat' | '';
+  storeLatitude?: number | null;
+  storeLongitude?: number | null;
+  deliveryFeeBreakdown?: string;
+  promoId?: string;
+  promoCode?: string;
+  promoTitle?: string;
+  promoDiscount?: number;
+  shippingPromoCode?: string;
+  shippingDiscount?: number;
+  promoFundingSource?: PromoFundingSource | '';
+  promoOwnerRole?: PromoOwnerRole | '';
+  promoScope?: PromoScope | '';
+  sellerFundedPromoAmount?: number;
+  platformFundedPromoAmount?: number;
+  sellerFundedDiscountAmount?: number;
+  platformFundedDiscountAmount?: number;
+  sellerFundedShippingAmount?: number;
+  shippingPromoStatus?: ShippingPromoStatus;
+  checkoutGroupId?: string;
   totalAmount: number;
   fulfillmentType: 'delivery';
   paymentMethod: 'COD';
@@ -878,7 +903,9 @@ export type SellerNotificationType =
   | 'cashin_approved'
   | 'cashin_rejected'
   | 'wallet_transfer_completed'
-  | 'insufficient_topup';
+  | 'insufficient_topup'
+  | 'promo_redeemed'
+  | 'promo_expiring';
 
 export interface SellerNotification {
   notificationId: string;
@@ -1005,7 +1032,10 @@ export type WalletTransactionType =
   | 'cash_in_credit'
   | 'earning_to_topup_out'
   | 'earning_to_topup_in'
-  | 'topup_adjustment';
+  | 'topup_adjustment'
+  | 'promo_shipping_reserve'
+  | 'promo_shipping_refund'
+  | 'promo_shipping_settled';
 
 export type WalletTransactionStatus = 'completed' | 'reserved' | 'refunded' | 'reversed';
 
@@ -1020,6 +1050,9 @@ export type WalletAuthorizedSource =
   | 'featured_menu_payment'
   | 'admin_cashin_approval'
   | 'seller_earning_transfer'
+  | 'promo_shipping_reserve'
+  | 'promo_shipping_refund'
+  | 'promo_shipping_settlement'
   | 'cloud_function';
 
 export interface WalletSettings {
@@ -1084,11 +1117,15 @@ export interface SellerWallet {
   topUpBalance: number;
   /** Reserved Payout Balance — held for pending/processing withdrawal requests */
   pendingBalance: number;
+  /** Reserved Promo Balance — held for accepted orders with seller-funded free shipping */
+  reservedPromoBalance?: number;
   totalEarnings: number;
   totalWithdrawals: number;
   totalCommissionPaid: number;
   totalTopUps: number;
   totalPromoSpent: number;
+  /** Cumulative settled seller-funded free shipping promotional expenses */
+  totalPromoShippingSpent?: number;
   walletStatus: SellerWalletStatus;
   suspensionReason: string;
   lastTransactionId: string;
@@ -1140,6 +1177,8 @@ export interface WalletTransaction {
   sourceWallet?: string;
   destinationWallet?: string;
   cashInRequestId?: string;
+  promoCode?: string;
+  originalDeliveryFee?: number;
   idempotencyKey?: string;
   createdAt: TimestampLike;
   createdAtMs: number;
@@ -1496,4 +1535,175 @@ export interface RiderApplication {
   reviewedAt?: TimestampLike;
   createdAt: TimestampLike;
   updatedAt: TimestampLike;
+}
+
+// === Promo Code, Store Discount, Dish Discount & Seller-Funded Free Shipping System ===
+
+export type PromoDiscountType = 'fixed' | 'percentage' | 'free_shipping';
+export type PromoScope = 'platform' | 'store' | 'dish';
+export type PromoFundingSource = 'platform' | 'seller';
+export type PromoOwnerRole = 'admin' | 'seller';
+export type ShippingPromoStatus =
+  | 'none'
+  | 'pending_acceptance'
+  | 'reserved'
+  | 'settled'
+  | 'reversed';
+export type PromoWalletDeductionStatus =
+  | 'not_applicable'
+  | 'pending_acceptance'
+  | 'reserved'
+  | 'settled'
+  | 'reversed'
+  | 'blocked_insufficient_balance';
+
+export interface PromoCode {
+  promoId: string;
+  code: string;
+  title: string;
+  description: string;
+  ownerRole: PromoOwnerRole;
+  fundingSource: PromoFundingSource;
+  ownerUid: string;
+  storeId: string;
+  storeName: string;
+  scope: PromoScope;
+  applicableStoreIds: string[];
+  applicableDishIds: string[];
+  discountType: PromoDiscountType;
+  discountValue: number;
+  minOrderAmount: number;
+  maxDiscountAmount: number;
+  allowStacking: boolean;
+  startAtMs: number;
+  expiresAtMs: number;
+  maxTotalRedemptions: number;
+  maxRedemptionsPerCustomer: number;
+  usedCount: number;
+  totalDiscountGranted: number;
+  totalShippingDiscountGranted: number;
+  isActive: boolean;
+  isPaused: boolean;
+  createdByUid: string;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface PromoRedemption {
+  redemptionId: string;
+  promoId: string;
+  promoCode: string;
+  promoTitle: string;
+  discountType: PromoDiscountType;
+  fundingSource: PromoFundingSource;
+  scope: PromoScope;
+  orderId: string;
+  orderNumber: string;
+  customerId: string;
+  customerName: string;
+  customerEmail: string;
+  storeId: string;
+  storeName: string;
+  sellerUid: string;
+  foodSubtotal: number;
+  originalDeliveryFee: number;
+  foodDiscountAmount: number;
+  shippingDiscountAmount: number;
+  totalDiscountAmount: number;
+  sellerFundedAmount: number;
+  platformFundedAmount: number;
+  walletDeductionStatus: PromoWalletDeductionStatus;
+  walletTransactionId: string;
+  reversalTransactionId: string;
+  status: 'active' | 'cancelled' | 'refunded';
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+  createdAtMs: number;
+}
+
+export interface PromoCustomerUsage {
+  usageId: string;
+  promoId: string;
+  promoCode: string;
+  customerId: string;
+  count: number;
+  lastOrderId: string;
+  updatedAt: TimestampLike;
+}
+
+export interface CartStoreGroup {
+  storeId: string;
+  storeName: string;
+  storeOwnerUid: string;
+  items: CartItem[];
+  subtotal: number;
+  deliveryFee: number;
+  deliveryDistanceKm?: number | null;
+  deliveryDistanceMeters?: number | null;
+  deliveryDurationMinutes?: number | null;
+  deliveryRouteSource?: 'google_routes' | 'osrm_road' | 'barangay_flat' | '';
+  deliveryFeeSource?: 'distance_based' | 'distance_bracket' | 'distance_formula' | 'barangay_flat' | '';
+  deliveryFeeBreakdown?: string;
+  storeLatitude?: number | null;
+  storeLongitude?: number | null;
+}
+
+export interface StorePromoEvaluation {
+  eligible: boolean;
+  reason?: string;
+  storeId: string;
+  storeName: string;
+  eligibleSubtotal: number;
+  foodDiscount: number;
+  shippingDiscount: number;
+  totalSavings: number;
+  sellerFundedAmount: number;
+  platformFundedAmount: number;
+  sellerFundedShippingAmount: number;
+  finalDeliveryFee: number;
+  finalPayable: number;
+  discountedDishIds: string[];
+}
+
+export interface DishPromoBadgeInfo {
+  promo: PromoCode;
+  badgeText: string;
+  originalPrice: number;
+  discountedPrice: number;
+  discountAmount: number;
+  isFreeShipping: boolean;
+}
+
+export type DeliveryFeeMode = 'distance_based';
+
+export interface DeliveryDistanceBracket {
+  id: string;
+  minKm: number;
+  maxKm: number;
+  fee: number;
+}
+
+export interface DeliveryCoverageSettings {
+  feeMode: DeliveryFeeMode;
+  useDistanceBrackets: boolean;
+  baseFee: number;
+  baseKmIncluded: number;
+  perKmRate: number;
+  minDeliveryFee: number;
+  maxDeliveryFee: number;
+  maxDeliveryDistanceKm: number;
+  flagshipStoreLat: number;
+  flagshipStoreLng: number;
+  distanceBrackets: DeliveryDistanceBracket[];
+  updatedByAdminUid?: string;
+  updatedAt?: TimestampLike;
+}
+
+export interface RouteDistanceResult {
+  distanceMeters: number;
+  distanceKm: number;
+  durationSeconds: number;
+  durationMinutes: number;
+  source: 'google_routes' | 'osrm_road';
+  encodedPolyline?: string;
 }

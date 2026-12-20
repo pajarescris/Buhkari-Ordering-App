@@ -103,6 +103,84 @@
   padding-right: max(1rem, env(safe-area-inset-right));
 }
 
+/* === Bailen Food Hub Startup Splash Screen (Compositor-Only + Safe Areas) === */
+.bfh-splash-root {
+  min-height: 100dvh;
+  padding-top: max(1.5rem, env(safe-area-inset-top));
+  padding-bottom: max(1.25rem, env(safe-area-inset-bottom));
+  padding-left: max(1.5rem, env(safe-area-inset-left));
+  padding-right: max(1.5rem, env(safe-area-inset-right));
+}
+
+.bfh-splash-logo-enter {
+  animation: bfh-splash-logo-in 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.bfh-splash-text-enter {
+  animation: bfh-splash-fade-up 460ms cubic-bezier(0.16, 1, 0.3, 1) 90ms both;
+}
+
+.bfh-splash-progress-enter {
+  animation: bfh-splash-fade-up 420ms cubic-bezier(0.16, 1, 0.3, 1) 160ms both;
+}
+
+.bfh-splash-bar-fill {
+  transition: transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+.bfh-splash-shimmer {
+  animation: bfh-splash-sheen 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+.bfh-splash-ambient {
+  animation: bfh-splash-glow 4.5s ease-in-out infinite alternate;
+  will-change: opacity, transform;
+}
+
+@keyframes bfh-splash-logo-in {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes bfh-splash-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes bfh-splash-sheen {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(360%);
+  }
+}
+
+@keyframes bfh-splash-glow {
+  from {
+    opacity: 0.82;
+    transform: translate(-50%, -50%) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.04);
+  }
+}
+
 /* === Global Click & Touch Feedback System (All 4 Dashboards) === */
 :root {
   --bfh-focus-ring: #991B1B;

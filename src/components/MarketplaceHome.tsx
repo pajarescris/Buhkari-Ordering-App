@@ -21,7 +21,11 @@ import {
   subscribeToFeaturedStores,
   subscribeToPopularVendorProducts,
 } from '../lib/marketplace';
-import type { MarketplaceStore, VendorProduct } from '../types';
+import {
+  getBestDishPromoBadge,
+  subscribeToPublicActivePromos,
+} from '../lib/promoService';
+import type { MarketplaceStore, PromoCode, VendorProduct } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { FoodImage } from './FoodImage';
 
@@ -88,12 +92,18 @@ export function MarketplaceHome({
     store: MarketplaceStore;
   } | null>(null);
 
+  const [activePromos, setActivePromos] = useState<PromoCode[]>([]);
+
   useEffect(() => {
     const unsubscribe = subscribeToPopularVendorProducts((items) => {
       setPopularProductsRaw(items);
       setPopularProductsLoaded(true);
     });
-    return () => unsubscribe();
+    const unsubPromos = subscribeToPublicActivePromos(setActivePromos);
+    return () => {
+      unsubscribe();
+      unsubPromos();
+    };
   }, []);
 
   // Only include AVAILABLE products from APPROVED + ACTIVE partner stores
@@ -224,6 +234,7 @@ export function MarketplaceHome({
         }
         products={popularFoodItems}
         storeById={storeById}
+        activePromos={activePromos}
         onSelectProduct={(product, store) => setSelectedFoodDetail({ product, store })}
         emptyState={
           <div className="rounded-xl border border-dashed border-zinc-300 bg-white px-4 py-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -515,6 +526,7 @@ function PopularFoodCarousel({
   subtitle,
   products,
   storeById,
+  activePromos,
   onSelectProduct,
   emptyState,
 }: {
@@ -522,6 +534,7 @@ function PopularFoodCarousel({
   subtitle: string;
   products: VendorProduct[];
   storeById: Map<string, MarketplaceStore>;
+  activePromos: PromoCode[];
   onSelectProduct: (product: VendorProduct, store: MarketplaceStore) => void;
   emptyState: ReactNode;
 }) {
@@ -625,6 +638,12 @@ function PopularFoodCarousel({
               const store = storeById.get(product.storeId);
               if (!store) return null;
               const openNow = isStoreCurrentlyAcceptingOrders(store);
+              const promoBadge = getBestDishPromoBadge(
+                activePromos,
+                product.id,
+                store.storeId,
+                product.price
+              );
               return (
                 <button
                   key={product.id}
@@ -639,6 +658,17 @@ function PopularFoodCarousel({
                       aspectClass="w-full h-full"
                       className="group-hover:scale-105 transition-transform duration-300"
                     />
+                    {promoBadge && (
+                      <span
+                        className={`absolute top-1.5 left-1.5 rounded px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide shadow ${
+                          promoBadge.isFreeShipping
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-[#991B1B] text-white'
+                        }`}
+                      >
+                        {promoBadge.badgeText}
+                      </span>
+                    )}
                   </div>
 
                   <div className="p-2 sm:p-2.5 flex-1 flex flex-col gap-0.5">
@@ -650,9 +680,18 @@ function PopularFoodCarousel({
                     </span>
 
                     <div className="pt-1.5 mt-auto flex items-center justify-between gap-1.5">
-                      <span className="text-xs sm:text-[13px] font-bold text-[#991B1B] tabular-nums leading-none">
-                        {formatPeso(product.price)}
-                      </span>
+                      <div className="flex items-baseline gap-1 min-w-0">
+                        <span className="text-xs sm:text-[13px] font-bold text-[#991B1B] tabular-nums leading-none">
+                          {promoBadge && !promoBadge.isFreeShipping
+                            ? formatPeso(promoBadge.discountedPrice)
+                            : formatPeso(product.price)}
+                        </span>
+                        {promoBadge && !promoBadge.isFreeShipping && (
+                          <span className="text-[9.5px] text-zinc-400 line-through tabular-nums leading-none">
+                            {formatPeso(promoBadge.originalPrice)}
+                          </span>
+                        )}
+                      </div>
                       <span
                         className={`inline-flex items-center gap-1 text-[9.5px] tracking-wide leading-none shrink-0 ${
                           openNow

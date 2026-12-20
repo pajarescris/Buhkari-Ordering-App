@@ -101,6 +101,9 @@ const TX_TYPE_LABELS: Record<WalletTransactionType, string> = {
   earning_to_topup_out: 'Transfer to Top-Up Balance',
   earning_to_topup_in: 'Received from Earning Balance',
   topup_adjustment: 'Top-Up Adjustment',
+  promo_shipping_reserve: 'Free Shipping Reserved',
+  promo_shipping_refund: 'Free Shipping Refunded',
+  promo_shipping_settled: 'Free Shipping Settled',
 };
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -114,6 +117,9 @@ const SOURCE_LABELS: Record<string, string> = {
   featured_menu_payment: 'Featured Menu Promotion Payment',
   admin_cashin_approval: 'Admin Verified GCash Cash-In',
   seller_earning_transfer: 'Earning → Top-Up Transfer',
+  promo_shipping_reserve: 'Seller-Funded Free Shipping Reserve',
+  promo_shipping_refund: 'Cancelled Order Free Shipping Refund',
+  promo_shipping_settlement: 'Delivered Free Shipping Settlement',
   cloud_function: 'Platform Settlement',
 };
 
@@ -1068,6 +1074,11 @@ export function SellerWalletView({
             <p className="text-xs font-mono text-zinc-300 tabular-nums">
               {formatPesoAmount(wallet?.totalPromoSpent ?? 0)}
             </p>
+            <p className="text-[10px] text-zinc-500 mt-1">Free Ship Reserved / Spent</p>
+            <p className="text-[11px] font-mono text-amber-300 tabular-nums">
+              {formatPesoAmount(wallet?.reservedPromoBalance ?? 0)} /{' '}
+              {formatPesoAmount(wallet?.totalPromoShippingSpent ?? 0)}
+            </p>
           </div>
         </div>
 
@@ -1353,6 +1364,15 @@ export function SellerWalletView({
                             <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
                               {tx.description}
                             </p>
+                            {(tx.promoCode || (tx.originalDeliveryFee ?? 0) > 0) && (
+                              <p className="text-[10px] font-mono text-amber-300 mt-0.5">
+                                {tx.promoCode ? `Promo: ${tx.promoCode}` : ''}
+                                {tx.promoCode && (tx.originalDeliveryFee ?? 0) > 0 ? ' · ' : ''}
+                                {(tx.originalDeliveryFee ?? 0) > 0
+                                  ? `Orig. Delivery Fee: ${formatPesoAmount(tx.originalDeliveryFee || 0)}`
+                                  : ''}
+                              </p>
+                            )}
                             {tx.payoutReference && (
                               <p className="text-[11px] font-mono text-emerald-300 mt-0.5">
                                 Ref: {tx.payoutReference}

@@ -31,9 +31,9 @@ function buildCanonicalDeliveryAreaPayload(area: DeliveryArea) {
   if (!canonicalBarangay) return null;
 
   const barangayId = getBailenAreaId(canonicalBarangay);
-  const deliveryFee = Number(Number(area.deliveryFee ?? 0).toFixed(2));
-  const feeConfigured =
-    area.feeConfigured !== undefined ? Boolean(area.feeConfigured) : deliveryFee > 0;
+  // Flat deliveryFee / minOrderAmount fields are retained as 0 only for backward compatibility
+  // with existing Firestore document shape; all active fees use road distance in kilometers.
+  const deliveryFee = 0;
 
   return {
     barangayId,
@@ -45,8 +45,8 @@ function buildCanonicalDeliveryAreaPayload(area: DeliveryArea) {
       city: BAILEN_MUNICIPALITY,
       barangay: canonicalBarangay,
       deliveryFee,
-      feeConfigured,
-      minOrderAmount: Number(Number(area.minOrderAmount ?? 0).toFixed(2)),
+      feeConfigured: true,
+      minOrderAmount: 0,
       estimatedTime:
         String(area.estimatedTime || '30–45 mins').trim().slice(0, 60) || '30–45 mins',
       isActive: Boolean(area.isActive),
@@ -57,7 +57,7 @@ function buildCanonicalDeliveryAreaPayload(area: DeliveryArea) {
 /**
  * Writes an admin-updated Bailen delivery area document into Firebase Firestore
  * under its canonical barangayId so all connected customer devices & installed PWAs
- * receive real-time availability and fee updates immediately.
+ * receive real-time barangay coverage availability updates immediately.
  * Throws on Firestore write failure so Admin UI never shows a false success state.
  */
 export async function syncDeliveryAreaToFirestore(area: DeliveryArea): Promise<void> {
@@ -81,11 +81,10 @@ export async function syncDeliveryAreaToFirestore(area: DeliveryArea): Promise<v
         curr.province === payload.province &&
         curr.city === payload.city &&
         curr.barangay === payload.barangay &&
-        curr.deliveryFee === payload.deliveryFee &&
-        curr.feeConfigured === payload.feeConfigured &&
-        curr.minOrderAmount === payload.minOrderAmount &&
         curr.estimatedTime === payload.estimatedTime &&
-        curr.isActive === payload.isActive
+        curr.isActive === payload.isActive &&
+        curr.feeConfigured === true &&
+        curr.deliveryFee === 0
       ) {
         return;
       }
@@ -109,8 +108,7 @@ export async function syncDeliveryAreaToFirestore(area: DeliveryArea): Promise<v
 /**
  * Reconciles all 14 official Bailen barangays from the trusted backend into canonical
  * Firestore `/deliveryAreas/{barangayId}` documents and cleans up any legacy duplicate
- * documents (such as mismatched IDs or old `bailen_dalusag` docs) so Firestore holds
- * exactly one authoritative document per barangay.
+ * documents so Firestore holds exactly one authoritative document per barangay.
  */
 export async function syncAllBailenAreasToFirestore(areas: DeliveryArea[]): Promise<void> {
   if (!Array.isArray(areas) || areas.length === 0) return;
@@ -132,15 +130,14 @@ export async function syncAllBailenAreasToFirestore(areas: DeliveryArea[]): Prom
     const curr = existingByDocId.get(barangayId);
 
     // Never clobber an already-canonical Firestore document during automatic mount backfill;
-    // explicit Admin Save / Activate / Deactivate writes go through syncDeliveryAreaToFirestore().
+    // explicit Admin Activate / Deactivate writes go through syncDeliveryAreaToFirestore().
     if (
       curr &&
       curr.barangayId === payload.barangayId &&
       curr.barangayName === payload.barangayName &&
       curr.municipality === payload.municipality &&
       curr.province === payload.province &&
-      typeof curr.isActive === 'boolean' &&
-      typeof curr.deliveryFee === 'number'
+      typeof curr.isActive === 'boolean'
     ) {
       continue;
     }
@@ -158,7 +155,7 @@ export async function syncAllBailenAreasToFirestore(areas: DeliveryArea[]): Prom
     }
   }
 
-  // Clean up duplicate / non-canonical legacy Firestore docs (e.g. area_mx93... or bailen_dalusag)
+  // Clean up duplicate / non-canonical legacy Firestore docs
   for (const [docId] of existingByDocId.entries()) {
     if (!canonicalIdsWritten.has(docId)) {
       try {
@@ -177,8 +174,7 @@ export interface LiveDeliveryAreasSnapshot {
 
 /**
  * Real-time listener on Firestore `/deliveryAreas` keyed by canonical `barangayId`.
- * Preserves `isActive` faithfully without falsely forcing it to false when legacy
- * documents omit `feeConfigured`, and prefers canonical documents over legacy duplicates.
+ * Tracks strictly the 14 official Bailen barangays' active/inactive coverage state.
  */
 export function subscribeToBailenDeliveryAreas(
   onUpdate: (snapshot: LiveDeliveryAreasSnapshot) => void
@@ -207,11 +203,6 @@ export function subscribeToBailenDeliveryAreas(
         );
         if (!canonicalName || !barangayId) continue;
 
-        const deliveryFee = Number(raw.deliveryFee ?? 0);
-        const feeConfigured =
-          raw.feeConfigured !== undefined
-            ? Boolean(raw.feeConfigured)
-            : Number.isFinite(deliveryFee) && deliveryFee > 0;
         const isCanonicalDoc = docSnap.id === barangayId;
         const hasCanonicalSchema = Boolean(raw.barangayId && raw.barangayName);
 
@@ -223,9 +214,9 @@ export function subscribeToBailenDeliveryAreas(
           province: BAILEN_PROVINCE,
           city: BAILEN_MUNICIPALITY,
           barangay: canonicalName,
-          deliveryFee: Number.isFinite(deliveryFee) ? deliveryFee : 0,
-          feeConfigured,
-          minOrderAmount: Number(raw.minOrderAmount ?? 0),
+          deliveryFee: 0,
+          feeConfigured: true,
+          minOrderAmount: 0,
           estimatedTime: String(raw.estimatedTime || '30–45 mins'),
           isActive: Boolean(raw.isActive),
           createdAt: raw.createdAt ?? null,

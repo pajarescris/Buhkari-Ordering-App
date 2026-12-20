@@ -10,7 +10,7 @@ import { RiderPortal } from './components/RiderPortal';
 import { SellerDashboard } from './components/SellerDashboard';
 import { OfflineStatusBanner } from './components/PWAInstallButton';
 import { AppUpdatePrompt } from './components/AppUpdatePrompt';
-import { BRAND_LOGO_URL } from './lib/catalog';
+import { AppSplashScreen, type SplashStage } from './components/AppSplashScreen';
 import { apiRequest, isNativeBundledApp, isTransientNetworkError } from './lib/api';
 import { GOOGLE_MAPS_API_KEY } from './lib/maps';
 import { isAdminOnlyBuild, useAppRoute } from './lib/router';
@@ -33,13 +33,29 @@ import {
 import type { AdSlide, AppPortal, DeliveryArea, MenuCategoryItem, MenuItem } from './types';
 
 function BuhkariHouseShell() {
-  const { loading: authLoading, isAdmin, authError, clearAuthError } = useAuth();
+  const {
+    user,
+    profile,
+    loading: authLoading,
+    startupPhase,
+    riderProfileLoading,
+    sellerLoading,
+    isAdmin,
+    authError,
+    clearAuthError,
+    retryStartup,
+  } = useAuth();
   const { route, navigate } = useAppRoute();
   const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
   const [categories, setCategories] = useState<MenuCategoryItem[]>(getDefaultCategoryItems);
   const [deliveryAreas, setDeliveryAreas] = useState<DeliveryArea[]>([]);
   const [adSlides, setAdSlides] = useState<AdSlide[]>([]);
   const [menuLoading, setMenuLoading] = useState(true);
+  const [startupTimedOut, setStartupTimedOut] = useState(false);
+  const [startupBypassed, setStartupBypassed] = useState(false);
+  const [splashExiting, setSplashExiting] = useState(false);
+  const [splashDismissed, setSplashDismissed] = useState(false);
+  const [startupAttempt, setStartupAttempt] = useState(0);
 
   const firestoreMenuLiveRef = useRef(false);
   const firestoreAdsLiveRef = useRef(false);
@@ -158,14 +174,19 @@ function BuhkariHouseShell() {
       setCategories(liveCategories);
     });
 
-    const unsubAdSlides = subscribeToLiveAdSlides((liveSlides, hasDocs) => {
-      if (hasDocs) {
-        firestoreAdsLiveRef.current = true;
-        setAdSlides(liveSlides.filter((s) => s.isActive));
-      } else if (firestoreAdsLiveRef.current) {
-        setAdSlides([]);
+    const unsubAdSlides = subscribeToLiveAdSlides(
+      (liveSlides, hasDocs) => {
+        if (hasDocs) {
+          firestoreAdsLiveRef.current = true;
+          setAdSlides(liveSlides.filter((s) => s.isActive));
+        } else if (firestoreAdsLiveRef.current) {
+          setAdSlides([]);
+        }
+      },
+      (err) => {
+        console.warn('Customer adSlides live listener error:', err);
       }
-    });
+    );
 
     const unsubBailenAreas = subscribeToBailenDeliveryAreas((snapshot) => {
       firestoreAreasRef.current = snapshot;
@@ -251,26 +272,82 @@ function BuhkariHouseShell() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  if (authLoading) {
-    return (
-      <div className="min-h-screen bg-[#141416] text-white flex flex-col items-center justify-center p-6 gap-4">
-        <img
-          src={BRAND_LOGO_URL}
-          alt="Bailen Food Hub logo"
-          className="w-24 h-24 rounded-full object-cover border-2 border-amber-500/60"
-        />
-        <div className="text-center space-y-1">
-          <p className="font-display text-2xl font-bold tracking-tight">Bailen Food Hub</p>
-          <p className="text-xs text-zinc-400">Loading delivery operations and account session...</p>
-        </div>
-      </div>
-    );
+  const roleCheckPending =
+    Boolean(user) && !authLoading && (riderProfileLoading || sellerLoading);
+  const startupFailed =
+    !splashDismissed &&
+    !startupBypassed &&
+    (startupTimedOut || (startupPhase === 'ready' && Boolean(authError) && Boolean(user) && !profile));
+  const startupReady = startupBypassed || (!authLoading && !roleCheckPending && !startupFailed);
+
+  // Prevent the splash screen from hanging indefinitely if Firebase or network stalls
+  useEffect(() => {
+    if (splashDismissed || startupReady || startupFailed) return;
+    const timer = window.setTimeout(() => {
+      setStartupTimedOut(true);
+    }, 12000);
+    return () => window.clearTimeout(timer);
+  }, [splashDismissed, startupReady, startupFailed, startupAttempt]);
+
+  // Smooth compositor-only fade-out as soon as real startup checks complete (no artificial delay)
+  useEffect(() => {
+    if (!startupReady || splashDismissed) return;
+    setSplashExiting(true);
+    const timer = window.setTimeout(() => {
+      setSplashDismissed(true);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [startupReady, splashDismissed]);
+
+  const handleRetryStartup = useCallback(() => {
+    setStartupTimedOut(false);
+    setStartupBypassed(false);
+    setStartupAttempt((n) => n + 1);
+    void retryStartup();
+  }, [retryStartup]);
+
+  const handleContinueFromSplash = useCallback(() => {
+    setStartupTimedOut(false);
+    setStartupBypassed(true);
+    clearAuthError();
+  }, [clearAuthError]);
+
+  const splashStage: SplashStage = startupFailed
+    ? 'error'
+    : startupReady
+    ? 'ready'
+    : startupPhase === 'initializing'
+    ? 'initializing'
+    : authLoading
+    ? 'connecting'
+    : roleCheckPending
+    ? 'loading_account'
+    : 'ready';
+
+  const splashOverlay = !splashDismissed ? (
+    <AppSplashScreen
+      stage={splashStage}
+      exiting={splashExiting}
+      errorMessage={
+        startupTimedOut
+          ? 'The connection is taking longer than expected. Please check your internet connection and try again.'
+          : authError
+      }
+      canContinueAsGuest={!isAdminOnlyBuild()}
+      onRetry={handleRetryStartup}
+      onContinue={handleContinueFromSplash}
+    />
+  ) : null;
+
+  if (!startupReady) {
+    return splashOverlay;
   }
 
   // Independent Rider Portal (/rider/login, /rider/dashboard, /rider/orders, /rider/history, /rider/profile, /rider/notifications)
   if (route.section === 'rider') {
     return (
       <>
+        {splashOverlay}
         <OfflineStatusBanner />
         <RiderPortal
           route={route.riderRoute || 'dashboard'}
@@ -283,6 +360,7 @@ function BuhkariHouseShell() {
 
   return (
     <>
+      {splashOverlay}
       <OfflineStatusBanner />
 
       {authError && (

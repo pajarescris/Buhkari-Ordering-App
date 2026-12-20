@@ -16,8 +16,14 @@ import {
   BAILEN_BARANGAYS,
   BAILEN_MUNICIPALITY,
   BAILEN_PROVINCE,
+  OUTSIDE_SERVICE_AREA_MESSAGE,
   normalizeBailenBarangay,
 } from './bailen';
+import {
+  BAILEN_MUNICIPAL_CENTER,
+  BAILEN_TIGHT_BOUNDS,
+  isPointInBailenPolygon,
+} from './deliveryCoverage';
 import { sanitizeStr } from './catalog';
 import { FIELD_LIMITS, type DeliveryAddressFields, type Order, type SavedDeliveryAddress } from '../types';
 
@@ -29,18 +35,10 @@ export const GOOGLE_MAPS_API_KEY = String(
 export const GMP_ATTRIBUTION_IDS = ['gmp_mcp_codeassist_v1_aistudio'];
 
 // General Emilio Aguinaldo (Bailen), Cavite municipal center (Poblacion)
-export const BAILEN_DEFAULT_CENTER = {
-  lat: 14.1856,
-  lng: 120.7964,
-} as const;
+export const BAILEN_DEFAULT_CENTER = BAILEN_MUNICIPAL_CENTER;
 
-// Geographic envelope enclosing all 14 barangays of General Emilio Aguinaldo (Bailen), Cavite
-export const BAILEN_COVERAGE_BOUNDS = {
-  south: 14.132,
-  north: 14.238,
-  west: 120.742,
-  east: 120.848,
-} as const;
+// Tight geographic envelope matching official General Emilio Aguinaldo (Bailen), Cavite boundary
+export const BAILEN_COVERAGE_BOUNDS = BAILEN_TIGHT_BOUNDS;
 
 export interface ReverseGeocodeComponent {
   longText: string;
@@ -135,12 +133,7 @@ export function buildGoogleMapsNavigationUrl(lat: number, lng: number): string {
 }
 
 export function isWithinBailenBounds(lat: number, lng: number): boolean {
-  return (
-    lat >= BAILEN_COVERAGE_BOUNDS.south &&
-    lat <= BAILEN_COVERAGE_BOUNDS.north &&
-    lng >= BAILEN_COVERAGE_BOUNDS.west &&
-    lng <= BAILEN_COVERAGE_BOUNDS.east
-  );
+  return isPointInBailenPolygon(lat, lng);
 }
 
 function normalizeGeoToken(value: string): string {
@@ -214,16 +207,13 @@ export function validatePinAgainstBailenCoverage(
     Boolean(detectedProvince) && !normalizeGeoToken(detectedProvince).includes('cavite');
 
   if (!withinBounds || mentionsDifferentProvince || (mentionsDifferentCaviteTown && !mentionsBailen)) {
-    const placeLabel = [detectedLocality, detectedProvince].filter(Boolean).join(', ');
     return {
       status: 'outside_coverage',
       withinBailenBounds: withinBounds,
       detectedBarangay,
       detectedLocality,
       detectedProvince,
-      warningMessage: placeLabel
-        ? `This map pin appears to be in ${placeLabel}, outside Bailen Food Hub's approved General Emilio Aguinaldo (Bailen), Cavite delivery area. Please verify or drag the pin closer to your exact delivery entrance.`
-        : `This map pin appears to be outside General Emilio Aguinaldo (Bailen), Cavite. Please verify or drag the pin to your exact delivery entrance in Bailen, Cavite.`,
+      warningMessage: OUTSIDE_SERVICE_AREA_MESSAGE,
     };
   }
 

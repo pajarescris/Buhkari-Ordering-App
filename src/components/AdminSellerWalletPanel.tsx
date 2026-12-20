@@ -191,6 +191,9 @@ const TX_TYPE_LABEL: Record<WalletTransaction['type'], string> = {
   earning_to_topup_out: 'Transfer to Top-Up',
   earning_to_topup_in: 'Top-Up from Earnings',
   topup_adjustment: 'Top-Up Adjustment',
+  promo_shipping_reserve: 'Free Shipping Reserved',
+  promo_shipping_refund: 'Free Shipping Refunded',
+  promo_shipping_settled: 'Free Shipping Settled',
 };
 
 const CASHIN_STATUS_STYLE: Record<

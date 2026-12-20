@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   onSnapshot,
   serverTimestamp,
@@ -479,16 +480,46 @@ export async function resolveMediaAssetUrl(src: string): Promise<string | null> 
   if (inflight) return inflight;
 
   const promise = (async () => {
+    const assetRef = doc(db, 'mediaAssets', assetId);
+    const extractValidDataUrl = (rawData: unknown): string | null => {
+      const candidate = String((rawData as { dataUrl?: unknown } | undefined)?.dataUrl || '').trim();
+      return /^data:image\/(jpeg|jpg|png|webp);base64,/.test(candidate) ? candidate : null;
+    };
+
     try {
-      const snap = await getDoc(doc(db, 'mediaAssets', assetId));
-      if (!snap.exists()) return null;
-      const dataUrl = String((snap.data() as { dataUrl?: unknown }).dataUrl || '');
-      if (dataUrl.startsWith('data:image/')) {
-        mediaDataUrlCache.set(assetId, dataUrl);
-        return dataUrl;
+      const snap = await getDoc(assetRef);
+      if (snap.exists()) {
+        const valid = extractValidDataUrl(snap.data());
+        if (valid) {
+          mediaDataUrlCache.set(assetId, valid);
+          return valid;
+        }
+      }
+      // Fallback to server read if local cache was empty/stale
+      const serverSnap = await getDocFromServer(assetRef);
+      if (serverSnap.exists()) {
+        const valid = extractValidDataUrl(serverSnap.data());
+        if (valid) {
+          mediaDataUrlCache.set(assetId, valid);
+          return valid;
+        }
       }
       return null;
     } catch (err) {
+      // One short retry directly against the server on transient offline/network blips
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        const retrySnap = await getDocFromServer(assetRef);
+        if (retrySnap.exists()) {
+          const valid = extractValidDataUrl(retrySnap.data());
+          if (valid) {
+            mediaDataUrlCache.set(assetId, valid);
+            return valid;
+          }
+        }
+      } catch (retryErr) {
+        console.warn('Media asset server retry warning:', retryErr);
+      }
       console.warn('Media asset fetch warning:', err);
       return null;
     } finally {

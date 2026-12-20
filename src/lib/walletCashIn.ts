@@ -1287,7 +1287,9 @@ export async function adminRunWalletReconciliation(): Promise<WalletReconciliati
         txType === 'withdrawal_refund' ||
         txType === 'admin_adjustment' ||
         txType === 'earning_to_topup_out' ||
-        txType === 'commission_refund'
+        txType === 'commission_refund' ||
+        txType === 'promo_shipping_reserve' ||
+        txType === 'promo_shipping_refund'
       ) {
         ledgerEarning = roundPeso(ledgerEarning + amt);
       }

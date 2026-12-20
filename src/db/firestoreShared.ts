@@ -11,7 +11,12 @@ import {
   normalizeCustomizationGroups,
   normalizeOrderLineItem,
 } from '../lib/customization.ts';
+import {
+  DEFAULT_DELIVERY_COVERAGE_SETTINGS,
+  normalizeDeliveryCoverageSettings,
+} from '../lib/deliveryCoverageMath.ts';
 import type {
+  DeliveryCoverageSettings,
   ProductCustomizationGroup,
   SelectedCustomizationOptionSnapshot,
 } from '../types.ts';
@@ -296,6 +301,29 @@ function isRateLimitError(err: unknown): boolean {
   return msg.includes('HTTP 429') || msg.toLowerCase().includes('resource_exhausted') || msg.toLowerCase().includes('quota');
 }
 
+const COVERAGE_SETTINGS_CACHE_TTL_MS = 30_000;
+const STORE_COORDS_CACHE_TTL_MS = 60_000;
+let cachedCoverageSettings: DeliveryCoverageSettings | null = null;
+let cachedCoverageSettingsAtMs = 0;
+let coverageSettingsRateLimitedUntilMs = 0;
+
+export interface SharedStoreCoordinates {
+  latitude: number | null;
+  longitude: number | null;
+  barangay: string;
+}
+const cachedStoreCoordsById = new Map<
+  string,
+  { coords: SharedStoreCoordinates | null; fetchedAtMs: number }
+>();
+
+export function invalidateSharedDeliveryCoverageCache(): void {
+  cachedCoverageSettings = null;
+  cachedCoverageSettingsAtMs = 0;
+  coverageSettingsRateLimitedUntilMs = 0;
+  cachedStoreCoordsById.clear();
+}
+
 export function invalidateSharedDeliveryAreasCache(): void {
   cachedDeliveryAreasMap = null;
   cachedDeliveryAreasAtMs = 0;
@@ -304,6 +332,87 @@ export function invalidateSharedDeliveryAreasCache(): void {
 
 export function invalidateSharedMenuItemsCache(): void {
   cachedMenuItemById.clear();
+}
+
+/**
+ * Reads the authoritative road-distance pricing settings from shared Firestore
+ * `/platformSettings/delivery_coverage`. Falls back to safe defaults if missing.
+ */
+export async function fetchSharedDeliveryCoverageSettings(): Promise<DeliveryCoverageSettings> {
+  const now = Date.now();
+  if (cachedCoverageSettings && now - cachedCoverageSettingsAtMs < COVERAGE_SETTINGS_CACHE_TTL_MS) {
+    return cachedCoverageSettings;
+  }
+  if (now < coverageSettingsRateLimitedUntilMs) {
+    return cachedCoverageSettings ?? { ...DEFAULT_DELIVERY_COVERAGE_SETTINGS };
+  }
+  try {
+    const docData = await fetchFirestoreRestJson<FirestoreRestDocument>(
+      'platformSettings/delivery_coverage'
+    );
+    if (!docData) {
+      cachedCoverageSettings = { ...DEFAULT_DELIVERY_COVERAGE_SETTINGS };
+      cachedCoverageSettingsAtMs = now;
+      return cachedCoverageSettings;
+    }
+    const normalized = normalizeDeliveryCoverageSettings(fromFirestoreRestFields(docData.fields));
+    cachedCoverageSettings = normalized;
+    cachedCoverageSettingsAtMs = now;
+    return normalized;
+  } catch (err) {
+    if (isRateLimitError(err)) {
+      coverageSettingsRateLimitedUntilMs = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+    } else if (isTransientNetworkOrTimeoutError(err)) {
+      coverageSettingsRateLimitedUntilMs = Date.now() + TRANSIENT_FAILURE_COOLDOWN_MS;
+    } else {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.info(`Shared Firestore delivery_coverage lookup using defaults: ${detail}`);
+    }
+    return cachedCoverageSettings ?? { ...DEFAULT_DELIVERY_COVERAGE_SETTINGS };
+  }
+}
+
+/**
+ * Reads a seller store's authoritative registered GPS coordinates from shared Firestore
+ * `/stores/{storeId}` so server-side delivery fee calculation never trusts client coordinates.
+ */
+export async function fetchSharedStoreCoordinates(
+  storeId: string
+): Promise<SharedStoreCoordinates | null> {
+  const cleanId = String(storeId || '').trim();
+  if (!cleanId) return null;
+
+  const now = Date.now();
+  const cached = cachedStoreCoordsById.get(cleanId);
+  if (cached && now - cached.fetchedAtMs < STORE_COORDS_CACHE_TTL_MS) {
+    return cached.coords;
+  }
+
+  try {
+    const docData = await fetchFirestoreRestJson<FirestoreRestDocument>(
+      `stores/${encodeURIComponent(cleanId)}`
+    );
+    if (!docData) {
+      cachedStoreCoordsById.set(cleanId, { coords: null, fetchedAtMs: now });
+      return null;
+    }
+    const raw = fromFirestoreRestFields(docData.fields);
+    const latRaw = raw.latitude ?? raw.storeLatitude;
+    const lngRaw = raw.longitude ?? raw.storeLongitude;
+    const latNum = latRaw !== null && latRaw !== undefined && latRaw !== '' ? Number(latRaw) : NaN;
+    const lngNum = lngRaw !== null && lngRaw !== undefined && lngRaw !== '' ? Number(lngRaw) : NaN;
+    const coords: SharedStoreCoordinates = {
+      latitude: Number.isFinite(latNum) && latNum >= -90 && latNum <= 90 ? Number(latNum.toFixed(6)) : null,
+      longitude: Number.isFinite(lngNum) && lngNum >= -180 && lngNum <= 180 ? Number(lngNum.toFixed(6)) : null,
+      barangay: String(raw.barangay || raw.storeBarangay || '').trim(),
+    };
+    cachedStoreCoordsById.set(cleanId, { coords, fetchedAtMs: now });
+    return coords;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.info(`Shared Firestore stores/${cleanId} lookup skipped: ${detail}`);
+    return cached?.coords ?? null;
+  }
 }
 
 /**
@@ -549,6 +658,14 @@ export interface ServerOrderSyncInput {
   subtotal: number;
   deliveryFee: number;
   totalAmount: number;
+  deliveryDistanceKm?: number | null;
+  deliveryDistanceMeters?: number | null;
+  deliveryDurationMinutes?: number | null;
+  deliveryRouteSource?: string;
+  deliveryFeeSource?: string;
+  storeLatitude?: number | null;
+  storeLongitude?: number | null;
+  deliveryFeeBreakdown?: string;
   createdAt?: Date | string | number | null;
   deliveryAddress: {
     fullName: string;
@@ -744,6 +861,31 @@ export async function syncCustomerOrderToSharedFirestore(
     docData.mapAddress = pinMapAddress;
     docData.locationConfirmed = pinConfirmed;
     docData.locationUpdatedAt = pinUpdatedAtIso;
+  }
+
+  if (typeof order.deliveryDistanceKm === 'number' && Number.isFinite(order.deliveryDistanceKm)) {
+    docData.deliveryDistanceKm = Number(order.deliveryDistanceKm.toFixed(2));
+  }
+  if (typeof order.deliveryDistanceMeters === 'number' && Number.isFinite(order.deliveryDistanceMeters)) {
+    docData.deliveryDistanceMeters = Math.round(order.deliveryDistanceMeters);
+  }
+  if (typeof order.deliveryDurationMinutes === 'number' && Number.isFinite(order.deliveryDurationMinutes)) {
+    docData.deliveryDurationMinutes = Math.max(1, Math.round(order.deliveryDurationMinutes));
+  }
+  if (order.deliveryRouteSource) {
+    docData.deliveryRouteSource = clampClean(order.deliveryRouteSource, 40);
+  }
+  if (order.deliveryFeeSource) {
+    docData.deliveryFeeSource = clampClean(order.deliveryFeeSource, 40);
+  }
+  if (typeof order.storeLatitude === 'number' && Number.isFinite(order.storeLatitude)) {
+    docData.storeLatitude = Number(order.storeLatitude.toFixed(6));
+  }
+  if (typeof order.storeLongitude === 'number' && Number.isFinite(order.storeLongitude)) {
+    docData.storeLongitude = Number(order.storeLongitude.toFixed(6));
+  }
+  if (order.deliveryFeeBreakdown) {
+    docData.deliveryFeeBreakdown = clampClean(order.deliveryFeeBreakdown, 200);
   }
 
   const fields: Record<string, FirestoreRestValue> = {};

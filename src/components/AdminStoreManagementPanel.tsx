@@ -20,7 +20,8 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { BAILEN_BARANGAYS } from '../lib/bailen';
+import { BAILEN_BARANGAYS, formatBailenBarangayDisplay, OUTSIDE_SERVICE_AREA_MESSAGE } from '../lib/bailen';
+import { isPointInBailenPolygon } from '../lib/deliveryCoverage';
 import { buildGoogleMapsPinUrl } from '../lib/maps';
 import {
   adminApproveStoreApplication,
@@ -495,32 +496,43 @@ export function AdminStoreManagementPanel({
                     </button>
 
                     <div className="flex items-center gap-1.5">
-                      {store.approvalStatus === 'PENDING' && (
-                        <button
-                          type="button"
-                          disabled={busyAction === `approve_${store.storeId}`}
-                          onClick={() =>
-                            void runAction(
-                              `approve_${store.storeId}`,
-                              () =>
-                                adminApproveStoreApplication({
-                                  store,
-                                  application: app,
-                                  adminUid,
-                                }),
-                              `"${store.name}" approved and Seller Dashboard activated!`
-                            )
-                          }
-                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 transition-colors"
-                        >
-                          {busyAction === `approve_${store.storeId}` ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                          )}
-                          Approve
-                        </button>
-                      )}
+                      {store.approvalStatus === 'PENDING' && (() => {
+                        const storeGpsInside =
+                          typeof store.latitude === 'number' &&
+                          typeof store.longitude === 'number' &&
+                          isPointInBailenPolygon(store.latitude, store.longitude);
+                        return (
+                          <button
+                            type="button"
+                            disabled={!storeGpsInside || busyAction === `approve_${store.storeId}`}
+                            title={
+                              storeGpsInside
+                                ? 'Approve store'
+                                : OUTSIDE_SERVICE_AREA_MESSAGE
+                            }
+                            onClick={() =>
+                              void runAction(
+                                `approve_${store.storeId}`,
+                                () =>
+                                  adminApproveStoreApplication({
+                                    store,
+                                    application: app,
+                                    adminUid,
+                                  }),
+                                `"${store.name}" approved and Seller Dashboard activated!`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+                          >
+                            {busyAction === `approve_${store.storeId}` ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            )}
+                            {storeGpsInside ? 'Approve' : 'Outside Bailen'}
+                          </button>
+                        );
+                      })()}
 
                       {eligible && (
                         <button
@@ -809,28 +821,41 @@ export function AdminStoreManagementPanel({
 
               {/* Governance Action Buttons */}
               <div className="flex flex-wrap items-center gap-2">
-                {selectedStore.approvalStatus !== 'APPROVED' && (
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() =>
-                      void runAction(
-                        'approve_modal',
-                        () =>
-                          adminApproveStoreApplication({
-                            store: selectedStore,
-                            application: selectedApp,
-                            adminUid,
-                          }),
-                        `"${selectedStore.name}" approved! Seller role & dashboard are now active.`
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    Approve Store
-                  </button>
-                )}
+                {selectedStore.approvalStatus !== 'APPROVED' && (() => {
+                  const modalGpsInside =
+                    typeof selectedStore.latitude === 'number' &&
+                    typeof selectedStore.longitude === 'number' &&
+                    isPointInBailenPolygon(selectedStore.latitude, selectedStore.longitude);
+                  return (
+                    <div className="flex flex-col gap-1.5">
+                      {!modalGpsInside && (
+                        <p className="text-[11px] font-medium text-red-400">
+                          {OUTSIDE_SERVICE_AREA_MESSAGE} (Store GPS pin is missing or outside municipality.)
+                        </p>
+                      )}
+                      <button
+                        type="button"
+                        disabled={!modalGpsInside || busyAction !== null}
+                        onClick={() =>
+                          void runAction(
+                            'approve_modal',
+                            () =>
+                              adminApproveStoreApplication({
+                                store: selectedStore,
+                                application: selectedApp,
+                                adminUid,
+                              }),
+                            `"${selectedStore.name}" approved! Seller role & dashboard are now active.`
+                          )
+                        }
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-45 disabled:cursor-not-allowed"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        {modalGpsInside ? 'Approve Store' : 'Blocked: Outside Bailen GPS'}
+                      </button>
+                    </div>
+                  );
+                })()}
 
                 {selectedStore.approvalStatus === 'PENDING' && (
                   <>
@@ -1068,7 +1093,7 @@ export function AdminStoreManagementPanel({
                     >
                       {BAILEN_BARANGAYS.map((b) => (
                         <option key={b} value={b}>
-                          Brgy. {b}
+                          Brgy. {formatBailenBarangayDisplay(b)}
                         </option>
                       ))}
                     </select>

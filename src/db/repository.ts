@@ -34,6 +34,11 @@ import {
   invalidateSharedDeliveryAreasCache,
   invalidateSharedMenuItemsCache,
 } from './firestoreShared.ts';
+import { isPointInBailenPolygon } from '../lib/deliveryCoverageMath.ts';
+import {
+  calculateAuthoritativeDeliveryQuote,
+  DeliveryPricingError,
+} from './deliveryPricing.ts';
 import {
   buildCartItemSignature,
   normalizeCustomizationGroups,
@@ -689,23 +694,14 @@ export async function upsertDeliveryArea(input: {
     }
 
     const estimatedTime = clampStr(input.estimatedTime || '30–45 mins', 60) || '30–45 mins';
-    const deliveryFee = Number(input.deliveryFee);
-    const minOrderAmount = Number(input.minOrderAmount ?? 0);
-    const feeConfigured = input.feeConfigured !== undefined ? Boolean(input.feeConfigured) : true;
+    // Legacy flat fee columns are kept solely for historical SQL schema FK compatibility.
+    // All active delivery fees are calculated strictly by actual road distance in km.
+    const rawFee = Number(input.deliveryFee ?? 0);
+    const deliveryFee = Number.isFinite(rawFee) && rawFee >= 0 && rawFee <= 10000 ? rawFee : 0;
+    const rawMin = Number(input.minOrderAmount ?? 0);
+    const minOrderAmount = Number.isFinite(rawMin) && rawMin >= 0 && rawMin <= 50000 ? rawMin : 0;
+    const feeConfigured = true;
     const isActive = Boolean(input.isActive);
-
-    if (!Number.isFinite(deliveryFee) || deliveryFee < 0 || deliveryFee > 10000) {
-      throw new ApiBusinessError(400, 'Delivery fee must be between ₱0 and ₱10,000.');
-    }
-    if (!Number.isFinite(minOrderAmount) || minOrderAmount < 0 || minOrderAmount > 50000) {
-      throw new ApiBusinessError(400, 'Minimum order amount must be valid.');
-    }
-    if (isActive && !feeConfigured) {
-      throw new ApiBusinessError(
-        400,
-        `Please configure a delivery fee for Brgy. ${canonicalBarangay} before activating it.`
-      );
-    }
 
     const allBailen = await ensureBailenDeliveryAreas();
     const matchedExisting =
@@ -828,6 +824,9 @@ export async function upsertUserAddress(
     const hasCoords = lat !== null && lng !== null;
     if ((input.latitude != null || input.longitude != null) && !hasCoords) {
       throw new ApiBusinessError(400, 'Selected map coordinates are invalid. Please re-pin your location.');
+    }
+    if (hasCoords && !isPointInBailenPolygon(lat, lng)) {
+      throw new ApiBusinessError(400, OUTSIDE_SERVICE_AREA_MESSAGE);
     }
 
     const locationConfirmed = Boolean(input.locationConfirmed && hasCoords);
@@ -1235,9 +1234,12 @@ export async function createServerValidatedOrder(params: {
       throw new ApiBusinessError(400, OUTSIDE_SERVICE_AREA_MESSAGE);
     }
 
-    // Server-side Delivery Area & Fee validation directly against shared Firestore
-    // `/deliveryAreas/{barangayId}` (authoritative source of truth across dev & published PWA)
-    // with automatic mirror to local Cloud SQL so foreign keys stay consistent.
+    // Validate actual customer GPS pin strictly against the 90-point Bailen boundary polygon
+    if (!isPointInBailenPolygon(pinLat, pinLng)) {
+      throw new ApiBusinessError(400, OUTSIDE_SERVICE_AREA_MESSAGE);
+    }
+
+    // Coverage check: 14 official barangays (active/inactive toggle ONLY — NO flat barangay fees)
     const [bailenAreas, sharedArea] = await Promise.all([
       ensureBailenDeliveryAreas(),
       fetchSharedDeliveryAreaById(approvedLocation.barangayId),
@@ -1252,14 +1254,10 @@ export async function createServerValidatedOrder(params: {
 
     let matchedArea = sqlMatchedArea;
     if (sharedArea && sqlMatchedArea) {
-      const differs =
+      if (
         sqlMatchedArea.isActive !== sharedArea.isActive ||
-        sqlMatchedArea.feeConfigured !== sharedArea.feeConfigured ||
-        Number(sqlMatchedArea.deliveryFee) !== Number(sharedArea.deliveryFee) ||
-        Number(sqlMatchedArea.minOrderAmount) !== Number(sharedArea.minOrderAmount) ||
-        sqlMatchedArea.estimatedTime !== sharedArea.estimatedTime;
-
-      if (differs) {
+        sqlMatchedArea.estimatedTime !== sharedArea.estimatedTime
+      ) {
         try {
           await sqlDb
             .update(deliveryAreas)
@@ -1267,9 +1265,6 @@ export async function createServerValidatedOrder(params: {
               province: BAILEN_PROVINCE,
               city: BAILEN_MUNICIPALITY,
               barangay: sharedArea.barangayName,
-              deliveryFee: sharedArea.deliveryFee,
-              feeConfigured: sharedArea.feeConfigured,
-              minOrderAmount: sharedArea.minOrderAmount,
               estimatedTime: sharedArea.estimatedTime,
               isActive: sharedArea.isActive,
               updatedAt: new Date(),
@@ -1285,9 +1280,6 @@ export async function createServerValidatedOrder(params: {
         barangay: sharedArea.barangayName,
         barangayName: sharedArea.barangayName,
         barangayId: sharedArea.barangayId,
-        deliveryFee: sharedArea.deliveryFee,
-        feeConfigured: sharedArea.feeConfigured,
-        minOrderAmount: sharedArea.minOrderAmount,
         estimatedTime: sharedArea.estimatedTime,
         isActive: sharedArea.isActive,
       };
@@ -1299,10 +1291,26 @@ export async function createServerValidatedOrder(params: {
         `Brgy. ${approvedLocation.barangay}, ${BAILEN_MUNICIPALITY} is Currently Not Available for delivery. Please choose another available barangay.`
       );
     }
-    if (!matchedArea.feeConfigured) {
+
+    // Authoritative road-distance delivery fee calculation (ONLY active pricing system)
+    let deliveryQuote;
+    try {
+      deliveryQuote = await calculateAuthoritativeDeliveryQuote({
+        storeId: 'buhkari_house',
+        customerLat: pinLat,
+        customerLng: pinLng,
+        barangay: approvedLocation.barangay,
+      });
+    } catch (pricingErr) {
+      if (pricingErr instanceof DeliveryPricingError) {
+        throw new ApiBusinessError(pricingErr.status, pricingErr.message);
+      }
+      throw pricingErr;
+    }
+    if (!deliveryQuote.allowed) {
       throw new ApiBusinessError(
         400,
-        `Admin configuration required: delivery fee for Brgy. ${approvedLocation.barangay} has not been set yet.`
+        deliveryQuote.reason || OUTSIDE_SERVICE_AREA_MESSAGE
       );
     }
 
@@ -1488,14 +1496,8 @@ export async function createServerValidatedOrder(params: {
     const subtotal = Number(
       validatedLines.reduce((sum, l) => sum + l.lineTotal, 0).toFixed(2)
     );
-    if (subtotal < matchedArea.minOrderAmount) {
-      throw new ApiBusinessError(
-        400,
-        `Minimum food order for Brgy. ${matchedArea.barangay} is ₱${matchedArea.minOrderAmount.toFixed(2)}.`
-      );
-    }
 
-    const deliveryFee = Number(matchedArea.deliveryFee);
+    const deliveryFee = Number(deliveryQuote.fee.toFixed(2));
     const totalAmount = Number((subtotal + deliveryFee).toFixed(2));
     const orderNumber = generateOrderNumber();
 
@@ -1582,7 +1584,17 @@ export async function createServerValidatedOrder(params: {
     });
 
     const [hydrated] = await hydrateOrders([createdOrder]);
-    return hydrated;
+    return {
+      ...hydrated,
+      deliveryDistanceKm: deliveryQuote.distanceKm,
+      deliveryDistanceMeters: deliveryQuote.distanceMeters,
+      deliveryDurationMinutes: deliveryQuote.durationMinutes,
+      deliveryRouteSource: deliveryQuote.routeSource,
+      deliveryFeeSource: deliveryQuote.feeSource,
+      storeLatitude: deliveryQuote.storeLatitude,
+      storeLongitude: deliveryQuote.storeLongitude,
+      deliveryFeeBreakdown: deliveryQuote.breakdown,
+    };
   } catch (error) {
     wrapDbError('createServerValidatedOrder', error);
   }
