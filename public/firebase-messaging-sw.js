@@ -37,12 +37,19 @@ self.addEventListener('push', (event) => {
       vibrate: [200, 100, 200],
       data: {
         actionTarget: data.actionTarget || data.tab || 'notifications',
+        tab: data.tab || data.actionTarget || 'notifications',
+        subTab: data.subTab || '',
+        category: data.category || '',
         relatedOrderId: data.relatedOrderId || data.orderId || '',
         relatedPromotionId: data.relatedPromotionId || '',
         customerId: data.customerId || '',
         notificationId: data.notificationId || '',
         conversationId: data.conversationId || '',
         storeId: data.storeId || '',
+        applicationId: data.applicationId || '',
+        requestId: data.requestId || '',
+        referenceNumber: data.referenceNumber || '',
+        sellerUid: data.sellerUid || '',
         portal: data.portal || '',
       },
     })
@@ -52,30 +59,71 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = event.notification.data || {};
-  const tab = data.actionTarget || data.tab || 'notifications';
+  const actionTarget = data.actionTarget || '';
+  const tab = data.tab || actionTarget || 'notifications';
+  const subTab = data.subTab || '';
+  const category = data.category || '';
   const orderId = data.relatedOrderId || data.orderId || '';
   const promotionId = data.relatedPromotionId || '';
   const customerId = data.customerId || '';
   const notificationId = data.notificationId || '';
   const conversationId = data.conversationId || '';
   const storeId = data.storeId || '';
-  const portal = data.portal || (tab === 'seller' || tab === 'seller_messages' ? 'seller' : 'customer');
+  const applicationId = data.applicationId || '';
+  const requestId = data.requestId || '';
+  const referenceNumber = data.referenceNumber || '';
+  const sellerUid = data.sellerUid || '';
+  const portal =
+    data.portal ||
+    (actionTarget === 'store_registration' ||
+    actionTarget === 'withdrawal_request' ||
+    actionTarget === 'cash_in_verification' ||
+    actionTarget === 'seller_conversation' ||
+    actionTarget === 'customer_conversation'
+      ? 'admin'
+      : tab === 'seller' || tab === 'seller_messages'
+        ? 'seller'
+        : 'customer');
 
   const params = new URLSearchParams();
-  if (tab === 'seller_messages') {
-    params.set('tab', 'messages');
-  } else if (tab === 'customer_messages') {
+  if (portal === 'admin') {
+    const resolvedAdminTab =
+      actionTarget === 'store_registration'
+        ? 'stores'
+        : actionTarget === 'withdrawal_request'
+          ? 'withdrawals'
+          : actionTarget === 'cash_in_verification'
+            ? 'cashin'
+            : actionTarget === 'seller_conversation' || actionTarget === 'customer_conversation'
+              ? 'messages'
+              : tab;
+    if (resolvedAdminTab) params.set('tab', resolvedAdminTab);
+    if (subTab) {
+      params.set('subTab', subTab);
+    } else if (actionTarget === 'seller_conversation') {
+      params.set('subTab', 'seller_messages');
+    } else if (actionTarget === 'customer_conversation') {
+      params.set('subTab', 'support');
+    }
+  } else if (tab === 'seller_messages' || tab === 'customer_messages') {
     params.set('tab', 'messages');
   } else if (tab) {
     params.set('tab', tab);
   }
+  if (subTab && !params.has('subTab')) params.set('subTab', subTab);
+  if (category) params.set('category', category);
   if (orderId) params.set('orderId', orderId);
   if (promotionId) params.set('promotionId', promotionId);
   if (customerId) params.set('customerId', customerId);
   if (conversationId) params.set('conversationId', conversationId);
   if (storeId) params.set('storeId', storeId);
+  if (applicationId) params.set('applicationId', applicationId);
+  if (requestId) params.set('requestId', requestId);
+  if (referenceNumber) params.set('referenceNumber', referenceNumber);
+  if (sellerUid) params.set('sellerUid', sellerUid);
+  if (notificationId) params.set('notificationId', notificationId);
 
-  const basePath = portal === 'seller' ? '/seller' : '/';
+  const basePath = portal === 'admin' ? '/admin' : portal === 'seller' ? '/seller' : '/';
   const targetUrl = params.toString() ? `${basePath}?${params.toString()}` : basePath;
 
   event.waitUntil(
@@ -84,13 +132,19 @@ self.addEventListener('notificationclick', (event) => {
         if ('focus' in client) {
           client.postMessage({
             type: 'BUHKARI_NOTIFICATION_NAVIGATE',
-            tab,
+            tab: actionTarget || tab,
+            subTab: subTab || undefined,
+            category: category || undefined,
             orderId: orderId || undefined,
             promotionId: promotionId || undefined,
             customerId: customerId || undefined,
             notificationId: notificationId || undefined,
             conversationId: conversationId || undefined,
             storeId: storeId || undefined,
+            applicationId: applicationId || undefined,
+            requestId: requestId || undefined,
+            referenceNumber: referenceNumber || undefined,
+            sellerUid: sellerUid || undefined,
             portal: portal || undefined,
           });
           return client.focus();

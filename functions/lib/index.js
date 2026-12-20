@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.scheduledWalletBalanceReconciliation = exports.runWalletBalanceReconciliation = exports.adminUpdateGcashPaymentSettings = exports.transferEarningToTopUp = exports.adminRejectCashInRequest = exports.adminApproveCashInRequest = exports.submitSellerCashInRequest = exports.onStoreUpdatedSyncFeaturedDishes = exports.onProductDeletedRemoveFeaturedDishes = exports.onProductUpdatedSyncFeaturedDishes = exports.processFeaturedDishSubscriptions = exports.adminUpdateFeaturedMenuSettings = exports.renewFeaturedDishSlot = exports.purchaseFeaturedDishSlot = exports.adminUpdateSellerCommissionSetting = exports.onOrderCancelledReverseCommission = exports.adminAdjustSellerWallet = exports.adminProcessWithdrawal = exports.submitSellerWithdrawal = exports.onRiderCollectionVerifiedCreditWallet = exports.onStoreApprovedSyncWallet = exports.onStoreApplicationNotifyAdmins = exports.onSellerNotificationSendPush = exports.onCustomerNotificationSendPush = exports.onCustomerMessageNotifyAdmins = exports.onOrderUpdatedNotifyAdmins = exports.onNewOrderNotifyAdmins = void 0;
+exports.scheduledWalletBalanceReconciliation = exports.runWalletBalanceReconciliation = exports.adminUpdateGcashPaymentSettings = exports.transferEarningToTopUp = exports.adminRejectCashInRequest = exports.adminApproveCashInRequest = exports.submitSellerCashInRequest = exports.onStoreUpdatedSyncFeaturedDishes = exports.onProductDeletedRemoveFeaturedDishes = exports.onProductUpdatedSyncFeaturedDishes = exports.processFeaturedDishSubscriptions = exports.adminUpdateFeaturedMenuSettings = exports.renewFeaturedDishSlot = exports.purchaseFeaturedDishSlot = exports.adminUpdateSellerCommissionSetting = exports.onOrderCancelledReverseCommission = exports.adminAdjustSellerWallet = exports.adminProcessWithdrawal = exports.submitSellerWithdrawal = exports.onRiderCollectionVerifiedCreditWallet = exports.onStoreApprovedSyncWallet = exports.onSellerAdminMessageNotifyAdmins = exports.onCashInRequestUpdatedSync = exports.onCashInRequestNotifyAdmins = exports.onWithdrawalRequestUpdatedSync = exports.onWithdrawalRequestNotifyAdmins = exports.onStoreApplicationReviewedSync = exports.onStoreApplicationNotifyAdmins = exports.onSellerNotificationSendPush = exports.onCustomerNotificationSendPush = exports.onCustomerMessageNotifyAdmins = exports.onOrderUpdatedNotifyAdmins = exports.onNewOrderNotifyAdmins = void 0;
 const app_1 = require("firebase-admin/app");
 const firestore_1 = require("firebase-admin/firestore");
 const messaging_1 = require("firebase-admin/messaging");
@@ -143,14 +143,65 @@ function formatIsoTimestamp(value) {
     }
     return new Date().toISOString();
 }
+function resolveAdminDeepLinkRoute(actionTarget) {
+    switch (actionTarget) {
+        case 'store_registration':
+            return { tab: 'stores', subTab: 'pending' };
+        case 'withdrawal_request':
+            return { tab: 'withdrawals', subTab: 'requests' };
+        case 'cash_in_verification':
+            return { tab: 'cashin', subTab: 'cashin' };
+        case 'seller_conversation':
+            return { tab: 'messages', subTab: 'seller_messages' };
+        case 'customer_conversation':
+        case 'conversation':
+            return { tab: 'messages', subTab: 'support' };
+        case 'order':
+        default:
+            return { tab: 'orders', subTab: '' };
+    }
+}
+function toTimestampMs(value) {
+    if (value &&
+        typeof value === 'object' &&
+        'toMillis' in value &&
+        typeof value.toMillis === 'function') {
+        return value.toMillis();
+    }
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+        return value;
+    }
+    return Date.now();
+}
 /**
- * Atomically records a deduplicated admin notification in /admin_notifications/{notificationId}
- * and broadcasts a high-priority FCM push notification to all authorized admin devices
- * registered in /admin_fcm_tokens.
+ * Updates an existing Admin notification record status when Admin reviews a store
+ * application, withdrawal request, or cash-in verification without issuing a new push.
+ */
+async function syncAdminNotificationRecordStatus(params) {
+    const cleanId = sanitizeDocId(params.notificationId);
+    const notifRef = db.collection('admin_notifications').doc(cleanId);
+    const snap = await notifRef.get();
+    if (!snap.exists)
+        return;
+    const nextRecordStatus = clampString(params.recordStatus, 60);
+    const nextNewStatus = clampString(params.newStatus ?? params.recordStatus, 60);
+    await notifRef.update({
+        recordStatus: nextRecordStatus,
+        newStatus: nextNewStatus,
+        updatedAt: firestore_1.FieldValue.serverTimestamp(),
+    });
+}
+/**
+ * Atomically records a deduplicated admin notification in /admin_notifications/{notificationId},
+ * verifies authorized admin device tokens, broadcasts a high-priority FCM push notification,
+ * and records an admin notification delivery log in /admin_notification_logs.
  */
 async function dispatchAdminNotification(input) {
     const notificationId = sanitizeDocId(input.notificationId);
     const notifRef = db.collection('admin_notifications').doc(notificationId);
+    const eventTimestampMs = typeof input.eventTimestampMs === 'number' && Number.isFinite(input.eventTimestampMs) && input.eventTimestampMs > 0
+        ? Math.floor(input.eventTimestampMs)
+        : Date.now();
     const shouldSend = await db.runTransaction(async (tx) => {
         const existingSnap = await tx.get(notifRef);
         if (existingSnap.exists) {
@@ -173,6 +224,18 @@ async function dispatchAdminNotification(input) {
             totalAmount: typeof input.totalAmount === 'number' && Number.isFinite(input.totalAmount) && input.totalAmount >= 0
                 ? Number(input.totalAmount.toFixed(2))
                 : 0,
+            storeId: clampString(input.storeId, 128),
+            storeName: clampString(input.storeName, 100),
+            sellerName: clampString(input.sellerName, 100),
+            sellerUid: clampString(input.sellerUid, 128),
+            applicationId: clampString(input.applicationId, 128),
+            requestId: clampString(input.requestId, 128),
+            referenceNumber: clampString(input.referenceNumber, 80),
+            conversationId: clampString(input.conversationId, 128),
+            paymentMethod: clampString(input.paymentMethod, 40),
+            messagePreview: clampString(input.messagePreview, 240),
+            recordStatus: clampString(input.recordStatus || input.newStatus || '', 60),
+            eventTimestampMs,
             actionTarget: input.actionTarget,
             isRead: false,
             source: 'cloud_function',
@@ -189,33 +252,93 @@ async function dispatchAdminNotification(input) {
         .collection('admin_fcm_tokens')
         .where('isActive', '==', true)
         .get();
+    const logId = sanitizeDocId(`admlog_${notificationId}`);
     if (tokensSnap.empty) {
+        await db.collection('admin_notification_logs').doc(logId).set({
+            logId,
+            notificationId,
+            dedupeKey: clampString(input.dedupeKey || notificationId, 160),
+            category: input.category,
+            actionTarget: input.actionTarget,
+            recipientCount: 0,
+            successCount: 0,
+            failureCount: 0,
+            staleTokensRemoved: 0,
+            channel: 'in_app_only',
+            createdAt: firestore_1.FieldValue.serverTimestamp(),
+            createdAtMs: Date.now(),
+        });
         logger.info('Admin notification saved; no active admin FCM tokens registered yet', {
             notificationId,
             category: input.category,
         });
         return;
     }
+    // Verify every token belongs to an authorized Admin before broadcasting
+    const verifiedAdminCache = new Map();
     const tokenDocs = [];
     const seenTokens = new Set();
     for (const docSnap of tokensSnap.docs) {
-        const data = docSnap.data();
+        const data = docSnap.data() || {};
+        const adminUid = clampString(data.adminUid, 128);
+        const adminEmail = clampString(data.adminEmail, 160).toLowerCase();
         const token = clampString(data.token, 512);
-        if (!token || seenTokens.has(token))
+        if (!token || token.length < 20 || seenTokens.has(token))
             continue;
+        let isAuthorized = adminEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+        if (!isAuthorized && adminUid) {
+            if (verifiedAdminCache.has(adminUid)) {
+                isAuthorized = verifiedAdminCache.get(adminUid) === true;
+            }
+            else {
+                try {
+                    const adminDoc = await db.collection('admins').doc(adminUid).get();
+                    isAuthorized = adminDoc.exists;
+                }
+                catch {
+                    isAuthorized = false;
+                }
+                verifiedAdminCache.set(adminUid, isAuthorized);
+            }
+        }
+        if (!isAuthorized) {
+            logger.warn('Blocked unverified token from receiving admin push', { docId: docSnap.id, adminUid });
+            continue;
+        }
         seenTokens.add(token);
         tokenDocs.push({ docId: docSnap.id, token });
     }
-    if (tokenDocs.length === 0)
+    if (tokenDocs.length === 0) {
+        await db.collection('admin_notification_logs').doc(logId).set({
+            logId,
+            notificationId,
+            dedupeKey: clampString(input.dedupeKey || notificationId, 160),
+            category: input.category,
+            actionTarget: input.actionTarget,
+            recipientCount: 0,
+            successCount: 0,
+            failureCount: 0,
+            staleTokensRemoved: 0,
+            channel: 'in_app_only',
+            createdAt: firestore_1.FieldValue.serverTimestamp(),
+            createdAtMs: Date.now(),
+        });
         return;
-    const navTab = input.actionTarget === 'conversation' ? 'messages' : 'orders';
+    }
+    const route = resolveAdminDeepLinkRoute(input.actionTarget);
     const payloadData = {
+        portal: 'admin',
         notificationId,
         dedupeKey: clampString(input.dedupeKey || notificationId, 160),
         category: input.category,
-        notificationType: input.category === 'customer_message' ? 'message' : 'order',
-        actionTarget: navTab,
-        tab: navTab,
+        notificationType: input.category === 'customer_message'
+            ? 'customer_message'
+            : input.category === 'seller_message'
+                ? 'seller_message'
+                : 'order',
+        actionTarget: input.actionTarget,
+        tab: route.tab,
+        subTab: route.subTab,
         title: clampString(input.title, 140),
         body: clampString(input.message, 600),
         customerName: clampString(input.customerName, 100),
@@ -226,13 +349,26 @@ async function dispatchAdminNotification(input) {
         riderName: clampString(input.riderName, 100),
         previousStatus: clampString(input.previousStatus, 60),
         newStatus: clampString(input.newStatus, 60),
+        storeId: clampString(input.storeId, 128),
+        storeName: clampString(input.storeName, 100),
+        sellerName: clampString(input.sellerName, 100),
+        sellerUid: clampString(input.sellerUid, 128),
+        applicationId: clampString(input.applicationId, 128),
+        requestId: clampString(input.requestId, 128),
+        referenceNumber: clampString(input.referenceNumber, 80),
+        conversationId: clampString(input.conversationId, 128),
+        paymentMethod: clampString(input.paymentMethod, 40),
+        messagePreview: clampString(input.messagePreview, 240),
+        recordStatus: clampString(input.recordStatus || input.newStatus || '', 60),
         totalAmount: typeof input.totalAmount === 'number' && Number.isFinite(input.totalAmount)
             ? String(input.totalAmount)
             : '0',
-        orderDate: clampString(input.orderDate || new Date().toISOString(), 64),
+        orderDate: clampString(input.orderDate || new Date(eventTimestampMs).toISOString(), 64),
     };
     // FCM multicast accepts up to 500 tokens per batch
     const invalidDocIds = [];
+    let totalSuccess = 0;
+    let totalFailure = 0;
     for (let i = 0; i < tokenDocs.length; i += 500) {
         const chunk = tokenDocs.slice(i, i + 500);
         const multicast = {
@@ -248,8 +384,9 @@ async function dispatchAdminNotification(input) {
                     channelId: ADMIN_NOTIFICATION_CHANNEL_ID,
                     sound: 'default',
                     defaultVibrateTimings: true,
-                    notificationPriority: 'PRIORITY_MAX',
-                    visibility: 'PUBLIC',
+                    priority: 'max',
+                    visibility: 'public',
+                    tag: notificationId,
                 },
             },
             webpush: {
@@ -259,11 +396,16 @@ async function dispatchAdminNotification(input) {
                 notification: {
                     title: clampString(input.title, 140),
                     body: clampString(input.message, 600),
+                    icon: '/pwa-192x192.png',
+                    badge: '/pwa-192x192.png',
+                    tag: notificationId,
                     requireInteraction: true,
                 },
             },
         };
         const response = await messaging.sendEachForMulticast(multicast);
+        totalSuccess += response.successCount;
+        totalFailure += response.failureCount;
         logger.info('Dispatched admin FCM multicast', {
             notificationId,
             category: input.category,
@@ -296,6 +438,28 @@ async function dispatchAdminNotification(input) {
         }
         await batch.commit();
         logger.info('Removed stale admin FCM tokens', { count: invalidDocIds.length });
+    }
+    try {
+        await db.collection('admin_notification_logs').doc(logId).set({
+            logId,
+            notificationId,
+            dedupeKey: clampString(input.dedupeKey || notificationId, 160),
+            category: input.category,
+            actionTarget: input.actionTarget,
+            recipientCount: tokenDocs.length,
+            successCount: totalSuccess,
+            failureCount: totalFailure,
+            staleTokensRemoved: invalidDocIds.length,
+            channel: 'fcm',
+            createdAt: firestore_1.FieldValue.serverTimestamp(),
+            createdAtMs: Date.now(),
+        });
+    }
+    catch (logErr) {
+        logger.warn('Failed to write admin notification delivery log', {
+            notificationId,
+            error: String(logErr),
+        });
     }
 }
 /**
@@ -757,7 +921,7 @@ exports.onCustomerMessageNotifyAdmins = (0, firestore_2.onDocumentCreated)({
     const preview = rawText.length > 140 ? `${rawText.slice(0, 137)}...` : rawText || 'Sent a new message';
     const relatedOrderId = clampString(msg.relatedOrderId, 128);
     // Resolve customer name from existing CONVERSATIONS or users document
-    let customerName = 'Customer';
+    let customerName = clampString(msg.senderName, 100) || 'Customer';
     try {
         const convSnap = await db.collection('CONVERSATIONS').doc(customerId).get();
         if (convSnap.exists) {
@@ -782,18 +946,22 @@ exports.onCustomerMessageNotifyAdmins = (0, firestore_2.onDocumentCreated)({
         notificationId: msgKey,
         dedupeKey: msgKey,
         category: 'customer_message',
-        title: 'NEW CUSTOMER MESSAGE',
-        message: `${customerName} sent you a message: ${preview}`,
+        title: 'New Customer Message!',
+        message: 'You have received a new message from a customer.',
         customerName,
         customerId,
+        conversationId: customerId,
+        messagePreview: preview,
         orderId: relatedOrderId,
         orderNumber: '',
         riderName: '',
         previousStatus: '',
         newStatus: 'unread',
+        recordStatus: 'unread',
         totalAmount: 0,
         orderDate: formatIsoTimestamp(msg.timestamp),
-        actionTarget: 'conversation',
+        eventTimestampMs: toTimestampMs(msg.timestamp),
+        actionTarget: 'customer_conversation',
     });
 });
 function isCustomerRegistrationAlert(entry) {
@@ -1005,8 +1173,8 @@ exports.onCustomerNotificationSendPush = (0, firestore_2.onDocumentCreated)({
                     channelId: CUSTOMER_NOTIFICATION_CHANNEL_ID,
                     sound: 'default',
                     defaultVibrateTimings: true,
-                    notificationPriority: 'PRIORITY_MAX',
-                    visibility: 'PUBLIC',
+                    priority: 'max',
+                    visibility: 'public',
                     tag: notificationId,
                 },
             },
@@ -1098,19 +1266,23 @@ exports.onSellerNotificationSendPush = (0, firestore_2.onDocumentCreated)({
     if (!recipientUid)
         return;
     const notifType = clampString(notif.type || 'new_order', 40);
+    const senderRole = clampString(notif.senderRole, 20).toLowerCase();
     const storeId = clampString(notif.storeId, 128);
     const storeName = clampString(notif.storeName, 100);
     const relatedOrderId = clampString(notif.relatedOrderId, 128);
     const conversationId = clampString(notif.conversationId, 128);
     const senderName = clampString(notif.senderName, 100);
-    const isSellerReplyToCustomer = notifType === 'seller_message';
+    const isAdminReplyToSeller = notifType === 'seller_message' && senderRole === 'admin';
+    const isSellerReplyToCustomer = notifType === 'seller_message' && !isAdminReplyToSeller;
     const isCustomerMsgToSeller = notifType === 'customer_message';
     const title = clampString(notif.title, 140) ||
-        (isSellerReplyToCustomer
-            ? `Reply from ${storeName || 'Partner Store'}`
-            : isCustomerMsgToSeller
-                ? `New message from ${senderName || 'Customer'}`
-                : 'BUHKARI HOUSE Seller Alert');
+        (isAdminReplyToSeller
+            ? 'Reply from Bailen Food Hub Admin'
+            : isSellerReplyToCustomer
+                ? `Reply from ${storeName || 'Partner Store'}`
+                : isCustomerMsgToSeller
+                    ? `New message from ${senderName || 'Customer'}`
+                    : 'BUHKARI HOUSE Seller Alert');
     const message = clampString(notif.message, 600);
     if (!message)
         return;
@@ -1188,14 +1360,14 @@ exports.onSellerNotificationSendPush = (0, firestore_2.onDocumentCreated)({
     const portal = isSellerReplyToCustomer ? 'customer' : 'seller';
     const actionTarget = isSellerReplyToCustomer
         ? 'messages'
-        : isCustomerMsgToSeller
+        : isCustomerMsgToSeller || isAdminReplyToSeller
             ? 'seller_messages'
             : isFeaturedNotif
                 ? 'featured_menu'
                 : isWalletNotif
                     ? 'wallet'
                     : 'seller';
-    const tab = isSellerReplyToCustomer || isCustomerMsgToSeller
+    const tab = isSellerReplyToCustomer || isCustomerMsgToSeller || isAdminReplyToSeller
         ? 'messages'
         : isFeaturedNotif
             ? 'featured'
@@ -1229,8 +1401,8 @@ exports.onSellerNotificationSendPush = (0, firestore_2.onDocumentCreated)({
                     channelId: CUSTOMER_NOTIFICATION_CHANNEL_ID,
                     sound: 'default',
                     defaultVibrateTimings: true,
-                    notificationPriority: 'PRIORITY_MAX',
-                    visibility: 'PUBLIC',
+                    priority: 'max',
+                    visibility: 'public',
                     tag: conversationId || notificationId,
                 },
             },
@@ -1276,7 +1448,7 @@ exports.onSellerNotificationSendPush = (0, firestore_2.onDocumentCreated)({
     }
 });
 /**
- * 7. NEW STORE REGISTRATION APPLICATION ALERT FOR ADMINS
+ * 7. NEW STORE REGISTRATION APPLICATION ALERT & REVIEW STATUS SYNC FOR ADMINS
  * Fires when a Bailen food store submits a store registration in /storeApplications/{applicationId}.
  */
 exports.onStoreApplicationNotifyAdmins = (0, firestore_2.onDocumentCreated)({
@@ -1287,28 +1459,294 @@ exports.onStoreApplicationNotifyAdmins = (0, firestore_2.onDocumentCreated)({
     if (!appData)
         return;
     const applicationId = event.params.applicationId;
+    const status = clampString(appData.status, 40).toUpperCase() || 'PENDING';
+    if (status !== 'PENDING')
+        return;
+    const storeId = clampString(appData.storeId, 128);
     const storeName = clampString(appData.storeName, 100) || 'New Store';
     const ownerName = clampString(appData.ownerName, 100) || 'Store Owner';
-    const barangay = clampString(appData.barangay, 80) || 'Bailen';
     const ownerUid = clampString(appData.ownerUid, 128);
     const key = `adm_store_app_${applicationId}`;
     await dispatchAdminNotification({
         notificationId: key,
         dedupeKey: key,
-        category: 'order_status',
-        title: 'NEW STORE APPLICATION',
-        message: `${storeName} (by ${ownerName}, Brgy. ${barangay}) applied to join the Bailen Marketplace.`,
+        category: 'store_registration',
+        title: 'New Store Registration!',
+        message: 'A new store has registered and is waiting for your approval.',
         customerName: ownerName,
         customerId: ownerUid,
+        storeId,
+        storeName,
+        sellerName: ownerName,
+        sellerUid: ownerUid,
+        applicationId,
+        recordStatus: status,
         orderId: '',
         orderNumber: '',
         riderName: '',
         previousStatus: '',
-        newStatus: 'PENDING',
+        newStatus: status,
         totalAmount: 0,
         orderDate: formatIsoTimestamp(appData.createdAt),
-        actionTarget: 'orders',
+        eventTimestampMs: toTimestampMs(appData.createdAt),
+        actionTarget: 'store_registration',
     });
+});
+exports.onStoreApplicationReviewedSync = (0, firestore_2.onDocumentUpdated)({
+    document: 'storeApplications/{applicationId}',
+    database: FIRESTORE_DATABASE_ID,
+}, async (event) => {
+    const before = (event.data?.before?.data() || {});
+    const after = (event.data?.after?.data() || {});
+    const prevStatus = clampString(before.status, 40).toUpperCase();
+    const nextStatus = clampString(after.status, 40).toUpperCase();
+    if (!nextStatus || prevStatus === nextStatus)
+        return;
+    await syncAdminNotificationRecordStatus({
+        notificationId: `adm_store_app_${event.params.applicationId}`,
+        recordStatus: nextStatus,
+        newStatus: nextStatus,
+    });
+});
+/**
+ * 7B. SELLER WITHDRAWAL REQUEST ALERT & STATUS SYNC FOR ADMINS
+ * Fires ONLY on valid pending withdrawal requests from /withdrawalRequests/{requestId}.
+ */
+exports.onWithdrawalRequestNotifyAdmins = (0, firestore_2.onDocumentCreated)({
+    document: 'withdrawalRequests/{requestId}',
+    database: FIRESTORE_DATABASE_ID,
+}, async (event) => {
+    const reqData = event.data?.data();
+    if (!reqData)
+        return;
+    const requestId = event.params.requestId;
+    const status = clampString(reqData.status, 40).toLowerCase();
+    const requestedAmount = roundMoney(Number(reqData.requestedAmount) || 0);
+    const sellerUid = clampString(reqData.sellerUid, 128);
+    const storeId = clampString(reqData.storeId, 128);
+    if (status !== 'pending' || requestedAmount <= 0 || !sellerUid || !storeId) {
+        logger.info('Skipped invalid or non-pending withdrawal admin notification', {
+            requestId,
+            status,
+            requestedAmount,
+        });
+        return;
+    }
+    const storeName = clampString(reqData.storeName, 100) || 'Partner Store';
+    const sellerName = clampString(reqData.sellerName, 100) || 'Partner Seller';
+    const methodLabel = reqData.withdrawalMethod === 'bank_transfer' ? 'Bank Transfer' : 'GCash';
+    const key = `adm_withdrawal_${requestId}`;
+    await dispatchAdminNotification({
+        notificationId: key,
+        dedupeKey: key,
+        category: 'withdrawal_request',
+        title: 'New Seller Withdrawal Request!',
+        message: 'A seller has submitted a withdrawal request. Please review and process it.',
+        customerName: sellerName,
+        customerId: sellerUid,
+        storeId,
+        storeName,
+        sellerName,
+        sellerUid,
+        requestId,
+        referenceNumber: requestId,
+        paymentMethod: methodLabel,
+        recordStatus: status,
+        orderId: '',
+        orderNumber: requestId,
+        riderName: '',
+        previousStatus: '',
+        newStatus: status,
+        totalAmount: requestedAmount,
+        orderDate: formatIsoTimestamp(reqData.createdAt || reqData.requestedAtMs),
+        eventTimestampMs: toTimestampMs(reqData.requestedAtMs || reqData.createdAt),
+        actionTarget: 'withdrawal_request',
+    });
+});
+exports.onWithdrawalRequestUpdatedSync = (0, firestore_2.onDocumentUpdated)({
+    document: 'withdrawalRequests/{requestId}',
+    database: FIRESTORE_DATABASE_ID,
+}, async (event) => {
+    const before = (event.data?.before?.data() || {});
+    const after = (event.data?.after?.data() || {});
+    const prevStatus = clampString(before.status, 40).toLowerCase();
+    const nextStatus = clampString(after.status, 40).toLowerCase();
+    if (!nextStatus || prevStatus === nextStatus)
+        return;
+    await syncAdminNotificationRecordStatus({
+        notificationId: `adm_withdrawal_${event.params.requestId}`,
+        recordStatus: nextStatus,
+        newStatus: nextStatus,
+    });
+});
+/**
+ * 7C. SELLER CASH-IN VERIFICATION ALERT & STATUS SYNC FOR ADMINS
+ * Fires ONLY on valid pending Cash-In requests with uploaded GCash payment proof.
+ */
+exports.onCashInRequestNotifyAdmins = (0, firestore_2.onDocumentCreated)({
+    document: 'cashInRequests/{requestId}',
+    database: FIRESTORE_DATABASE_ID,
+}, async (event) => {
+    const reqData = event.data?.data();
+    if (!reqData)
+        return;
+    const requestId = event.params.requestId;
+    const status = clampString(reqData.status, 40).toLowerCase();
+    const requestedAmount = roundMoney(Number(reqData.requestedAmount) || 0);
+    const proofImageUrl = clampString(reqData.proofImageUrl, 1024);
+    const sellerUid = clampString(reqData.sellerUid, 128);
+    const storeId = clampString(reqData.storeId, 128);
+    if (status !== 'pending_verification' ||
+        requestedAmount <= 0 ||
+        proofImageUrl.length < 4 ||
+        !sellerUid ||
+        !storeId) {
+        logger.info('Skipped invalid cash-in admin notification', {
+            requestId,
+            status,
+            requestedAmount,
+            hasProof: proofImageUrl.length >= 4,
+        });
+        return;
+    }
+    const storeName = clampString(reqData.storeName, 100) || 'Partner Store';
+    const sellerName = clampString(reqData.sellerName, 100) || 'Partner Seller';
+    const referenceNumber = clampString(reqData.referenceNumber, 80) || clampString(reqData.gcashReferenceNumber, 80) || requestId;
+    const key = `adm_cashin_${requestId}`;
+    await dispatchAdminNotification({
+        notificationId: key,
+        dedupeKey: key,
+        category: 'cash_in_verification',
+        title: 'Cash-In Verification Required!',
+        message: 'A seller has submitted a cash-in payment proof. Please verify the payment.',
+        customerName: sellerName,
+        customerId: sellerUid,
+        storeId,
+        storeName,
+        sellerName,
+        sellerUid,
+        requestId,
+        referenceNumber,
+        paymentMethod: 'GCash',
+        recordStatus: status,
+        orderId: '',
+        orderNumber: referenceNumber,
+        riderName: '',
+        previousStatus: '',
+        newStatus: status,
+        totalAmount: requestedAmount,
+        orderDate: formatIsoTimestamp(reqData.createdAt || reqData.submittedAtMs),
+        eventTimestampMs: toTimestampMs(reqData.submittedAtMs || reqData.createdAt),
+        actionTarget: 'cash_in_verification',
+    });
+});
+exports.onCashInRequestUpdatedSync = (0, firestore_2.onDocumentUpdated)({
+    document: 'cashInRequests/{requestId}',
+    database: FIRESTORE_DATABASE_ID,
+}, async (event) => {
+    const before = (event.data?.before?.data() || {});
+    const after = (event.data?.after?.data() || {});
+    const prevStatus = clampString(before.status, 40).toLowerCase();
+    const nextStatus = clampString(after.status, 40).toLowerCase();
+    if (!nextStatus || prevStatus === nextStatus)
+        return;
+    await syncAdminNotificationRecordStatus({
+        notificationId: `adm_cashin_${event.params.requestId}`,
+        recordStatus: nextStatus,
+        newStatus: nextStatus,
+    });
+});
+/**
+ * 7D. SELLER-TO-ADMIN DIRECT SUPPORT MESSAGE NOTIFICATIONS
+ * Fires when a partner store sends a message in /seller_admin_messages/{messageId}.
+ * Seller -> Admin notifies Admin & sends FCM push.
+ * Admin -> Seller creates Seller notification in /notifications so Seller receives real-time alert & push.
+ */
+exports.onSellerAdminMessageNotifyAdmins = (0, firestore_2.onDocumentCreated)({
+    document: 'seller_admin_messages/{messageId}',
+    database: FIRESTORE_DATABASE_ID,
+}, async (event) => {
+    const msg = event.data?.data();
+    if (!msg)
+        return;
+    const messageId = event.params.messageId;
+    const senderRole = clampString(msg.senderRole, 20).toLowerCase();
+    const storeId = clampString(msg.storeId, 128);
+    const sellerUid = clampString(msg.sellerUid, 128);
+    const conversationId = clampString(msg.conversationId, 128) || (storeId ? `conv_seller_${storeId}` : '');
+    if (!storeId || !sellerUid || !conversationId)
+        return;
+    let storeName = clampString(msg.storeName, 100) || 'Partner Store';
+    let sellerName = clampString(msg.sellerName, 100) || clampString(msg.senderName, 100) || 'Partner Seller';
+    try {
+        const storeSnap = await db.collection('stores').doc(storeId).get();
+        if (storeSnap.exists) {
+            const s = storeSnap.data() || {};
+            storeName = clampString(s.name, 100) || storeName;
+            sellerName = clampString(s.ownerName, 100) || sellerName;
+        }
+    }
+    catch {
+        // Non-fatal fallback
+    }
+    const rawText = clampString(msg.messageText, 400);
+    const preview = rawText.length > 140 ? `${rawText.slice(0, 137)}...` : rawText || 'Sent a new message';
+    const createdAtMs = toTimestampMs(msg.createdAtMs || msg.createdAt);
+    if (senderRole === 'seller') {
+        const key = `adm_seller_msg_${messageId}`;
+        await dispatchAdminNotification({
+            notificationId: key,
+            dedupeKey: key,
+            category: 'seller_message',
+            title: 'New Seller Message!',
+            message: 'You have received a new message from a partner store.',
+            customerName: sellerName,
+            customerId: sellerUid,
+            storeId,
+            storeName,
+            sellerName,
+            sellerUid,
+            conversationId,
+            messagePreview: preview,
+            recordStatus: 'unread',
+            orderId: '',
+            orderNumber: '',
+            riderName: '',
+            previousStatus: '',
+            newStatus: 'unread',
+            totalAmount: 0,
+            orderDate: formatIsoTimestamp(msg.createdAt || createdAtMs),
+            eventTimestampMs: createdAtMs,
+            actionTarget: 'seller_conversation',
+        });
+        return;
+    }
+    if (senderRole === 'admin') {
+        const sellerNotifId = sanitizeDocId(`sadmsg_${messageId}`);
+        const notifRef = db.collection('notifications').doc(sellerNotifId);
+        const existing = await notifRef.get();
+        if (!existing.exists) {
+            await notifRef.set({
+                notificationId: sellerNotifId,
+                recipientUid: sellerUid,
+                storeId,
+                storeName,
+                type: 'seller_message',
+                title: 'Reply from Bailen Food Hub Admin',
+                message: preview,
+                relatedOrderId: '',
+                orderNumber: '',
+                conversationId,
+                senderUid: clampString(msg.senderUid, 128),
+                senderName: clampString(msg.senderName, 100) || 'Bailen Food Hub Admin',
+                senderRole: 'admin',
+                actionTarget: 'seller_messages',
+                isRead: false,
+                createdAt: firestore_1.FieldValue.serverTimestamp(),
+                updatedAt: firestore_1.FieldValue.serverTimestamp(),
+            });
+        }
+    }
 });
 // ============================================================================
 // 8. BUHKARI HOUSE — SELLER WALLET & WITHDRAWAL MANAGEMENT CLOUD FUNCTIONS
@@ -1365,10 +1803,13 @@ async function getPlatformWalletSettings() {
     }
 }
 async function emitSellerWalletNotification(params) {
-    const cleanId = makeSafeId('wnotif', params.notificationId);
+    const targetUid = clampString(params.sellerUid || params.recipientUid || '', 128);
+    const rawNotifId = params.notificationId ||
+        `${params.type}_${params.orderNumber || params.relatedOrderId || Date.now().toString(36)}`;
+    const cleanId = makeSafeId('wnotif', rawNotifId);
     await db.collection('notifications').doc(cleanId).set({
         notificationId: cleanId,
-        recipientUid: params.sellerUid,
+        recipientUid: targetUid,
         storeId: clampString(params.storeId, 128),
         storeName: clampString(params.storeName, 100),
         type: params.type,
@@ -1892,15 +2333,16 @@ exports.submitSellerWithdrawal = (0, https_1.onCall)(async (request) => {
         });
         notifMeta = { storeId, storeName, bankName, accountNumber };
     });
-    if (notifMeta) {
+    const resolvedMeta = notifMeta;
+    if (resolvedMeta) {
         await emitSellerWalletNotification({
             notificationId: `sub_${requestId}`,
             sellerUid,
-            storeId: notifMeta.storeId,
-            storeName: notifMeta.storeName,
+            storeId: resolvedMeta.storeId,
+            storeName: resolvedMeta.storeName,
             type: 'withdrawal_submitted',
             title: `Withdrawal Submitted: ₱${formatPhpAmount(requestedAmount)}`,
-            message: `Your withdrawal request (${requestId}) for ₱${formatPhpAmount(requestedAmount)} via ${notifMeta.bankName} (${notifMeta.accountNumber}) is pending Admin review.`,
+            message: `Your withdrawal request (${requestId}) for ₱${formatPhpAmount(requestedAmount)} via ${resolvedMeta.bankName} (${resolvedMeta.accountNumber}) is pending Admin review.`,
         });
     }
     return { ok: true, requestId };
@@ -2885,8 +3327,8 @@ exports.purchaseFeaturedDishSlot = (0, https_1.onCall)(async (request) => {
             planKey,
             durationDays: plan.durationDays,
             feePaid: fee,
-            previousBalance: prevAvail,
-            newBalance: nextAvail,
+            previousBalance: prevTopUp,
+            newBalance: nextTopUp,
             expiresAtMs,
             storeName,
             dishName,
@@ -3195,8 +3637,8 @@ exports.renewFeaturedDishSlot = (0, https_1.onCall)(async (request) => {
             planKey,
             durationDays: plan.durationDays,
             feePaid: fee,
-            previousBalance: prevAvail,
-            newBalance: nextAvail,
+            previousBalance: prevTopUp,
+            newBalance: nextTopUp,
             expiresAtMs: newExpiresAtMs,
             extendedExisting: isStillActiveBeforeExpiry,
             storeName,

@@ -679,9 +679,20 @@ export type AdminNotificationCategory =
   | 'new_order'
   | 'order_status'
   | 'rider_update'
-  | 'customer_message';
+  | 'customer_message'
+  | 'store_registration'
+  | 'withdrawal_request'
+  | 'cash_in_verification'
+  | 'seller_message';
 
-export type AdminNotificationActionTarget = 'order' | 'conversation';
+export type AdminNotificationActionTarget =
+  | 'order'
+  | 'conversation'
+  | 'customer_conversation'
+  | 'store_registration'
+  | 'withdrawal_request'
+  | 'cash_in_verification'
+  | 'seller_conversation';
 
 export interface AdminFcmToken {
   tokenId: string;
@@ -710,11 +721,74 @@ export interface AdminNotification {
   previousStatus: string;
   newStatus: string;
   totalAmount: number;
+  storeId?: string;
+  storeName?: string;
+  sellerName?: string;
+  sellerUid?: string;
+  applicationId?: string;
+  requestId?: string;
+  referenceNumber?: string;
+  conversationId?: string;
+  paymentMethod?: string;
+  messagePreview?: string;
+  recordStatus?: string;
+  eventTimestampMs?: number;
   actionTarget: AdminNotificationActionTarget;
   isRead: boolean;
   source: 'cloud_function' | 'client_sync';
   createdAt: TimestampLike;
   updatedAt: TimestampLike;
+}
+
+export interface AdminNotificationLog {
+  logId: string;
+  notificationId: string;
+  dedupeKey: string;
+  category: AdminNotificationCategory;
+  actionTarget: AdminNotificationActionTarget;
+  recipientCount: number;
+  successCount: number;
+  failureCount: number;
+  staleTokensRemoved: number;
+  channel: 'fcm' | 'in_app_only';
+  createdAt: TimestampLike;
+  createdAtMs: number;
+}
+
+export interface SellerAdminConversation {
+  conversationId: string;
+  storeId: string;
+  storeName: string;
+  storeLogoUrl: string;
+  sellerUid: string;
+  sellerName: string;
+  sellerEmail: string;
+  lastMessage: string;
+  lastMessageSenderUid: string;
+  lastMessageSenderRole: 'seller' | 'admin';
+  lastMessageAt: TimestampLike;
+  lastMessageAtMs: number;
+  unreadAdminCount: number;
+  unreadSellerCount: number;
+  status: 'open' | 'resolved';
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface SellerAdminMessage {
+  messageId: string;
+  conversationId: string;
+  storeId: string;
+  storeName: string;
+  sellerUid: string;
+  sellerName: string;
+  senderUid: string;
+  senderName: string;
+  senderRole: 'seller' | 'admin';
+  messageText: string;
+  readStatus: 'sent' | 'read';
+  createdAt: TimestampLike;
+  createdAtMs: number;
 }
 
 export type ReceiptPaperSize = 'a4' | '80mm' | '58mm';
@@ -855,6 +929,8 @@ export interface VendorProduct extends MenuItem {
   storeName: string;
   ownerUid: string;
   orderCount?: number;
+  isHidden?: boolean;
+  isDeleted?: boolean;
 }
 
 export interface VendorCategory {

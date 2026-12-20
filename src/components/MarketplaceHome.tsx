@@ -8,7 +8,6 @@ import {
   UtensilsCrossed,
   X,
 } from 'lucide-react';
-import { getTimestampMs } from '../lib/catalog';
 import {
   FSMEDIA_PREFIX,
   getCachedMediaDataUrl,
@@ -19,8 +18,13 @@ import {
   isStoreEligibleForMarketplace,
   isStoreFeaturedOnHomepage,
   subscribeToFeaturedStores,
-  subscribeToPopularVendorProducts,
 } from '../lib/marketplace';
+import {
+  isEligiblePopularFoodDish,
+  POPULAR_FOOD_MAX_ITEMS,
+  POPULAR_FOOD_REFRESH_INTERVAL_MS,
+  selectRandomizedPopularDishes,
+} from '../lib/popularFoodRandomizer';
 import {
   getBestDishPromoBadge,
   subscribeToPublicActivePromos,
@@ -84,9 +88,8 @@ export function MarketplaceHome({
 
   // Section 2: All Stores in Bailen — separate real-time Firebase query (all APPROVED + ACTIVE stores)
 
-  // Section 3: Popular Food from Bailen Partner Stores — dedicated live Firebase query (AVAILABLE only)
-  const [popularProductsRaw, setPopularProductsRaw] = useState<VendorProduct[]>([]);
-  const [popularProductsLoaded, setPopularProductsLoaded] = useState(false);
+  // Section 3: Popular Food from Bailen Partner Stores — diversified randomized discovery from live cached partner catalog
+  const [popularRefreshEpoch, setPopularRefreshEpoch] = useState(0);
   const [selectedFoodDetail, setSelectedFoodDetail] = useState<{
     product: VendorProduct;
     store: MarketplaceStore;
@@ -95,54 +98,39 @@ export function MarketplaceHome({
   const [activePromos, setActivePromos] = useState<PromoCode[]>([]);
 
   useEffect(() => {
-    const unsubscribe = subscribeToPopularVendorProducts((items) => {
-      setPopularProductsRaw(items);
-      setPopularProductsLoaded(true);
-    });
     const unsubPromos = subscribeToPublicActivePromos(setActivePromos);
+    const refreshTimer = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        setPopularRefreshEpoch((prev) => prev + 1);
+      }
+    }, POPULAR_FOOD_REFRESH_INTERVAL_MS);
     return () => {
-      unsubscribe();
+      window.clearInterval(refreshTimer);
       unsubPromos();
     };
   }, []);
 
-  // Only include AVAILABLE products from APPROVED + ACTIVE partner stores
-  const eligiblePopularProducts = useMemo(() => {
-    const source = popularProductsLoaded ? popularProductsRaw : vendorProducts;
-    return source
-      .filter((p) => {
-        if (!p.isAvailable) return false;
-        const s = storeById.get(p.storeId);
-        return Boolean(s && isStoreEligibleForMarketplace(s));
-      })
-      .sort(
-        (a, b) =>
-          Number(b.orderCount || 0) - Number(a.orderCount || 0) ||
-          getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt) ||
-          a.name.localeCompare(b.name)
-      );
-  }, [popularProductsLoaded, popularProductsRaw, vendorProducts, storeById]);
-
-  const hasCompletedOrderHistory = useMemo(
-    () => eligiblePopularProducts.some((p) => Number(p.orderCount || 0) > 0),
-    [eligiblePopularProducts]
-  );
-
   const popularFoodItems = useMemo(
-    () => eligiblePopularProducts.slice(0, 24),
-    [eligiblePopularProducts]
+    () =>
+      selectRandomizedPopularDishes({
+        products: vendorProducts,
+        storeById,
+        epoch: popularRefreshEpoch,
+        maxItems: POPULAR_FOOD_MAX_ITEMS,
+      }),
+    [vendorProducts, storeById, popularRefreshEpoch]
   );
 
   // Keep open Product Details modal synced with live Firebase updates (or close if unavailable/store removed)
   const activeFoodDetail = useMemo(() => {
     if (!selectedFoodDetail) return null;
     const liveStore = storeById.get(selectedFoodDetail.store.storeId);
-    const liveProduct = eligiblePopularProducts.find(
-      (p) => p.id === selectedFoodDetail.product.id
+    const liveProduct = vendorProducts.find(
+      (p) => p.id === selectedFoodDetail.product.id && isEligiblePopularFoodDish(p, storeById)
     );
     if (!liveStore || !liveProduct) return null;
     return { product: liveProduct, store: liveStore };
-  }, [selectedFoodDetail, storeById, eligiblePopularProducts]);
+  }, [selectedFoodDetail, storeById, vendorProducts]);
 
   return (
     <section className="space-y-7 pb-6 border-b border-zinc-200">
@@ -227,9 +215,7 @@ export function MarketplaceHome({
         title="Popular Food from Bailen Partner Stores"
         subtitle={
           popularFoodItems.length > 0
-            ? hasCompletedOrderHistory
-              ? 'Ranked by completed orders across approved Bailen stores'
-              : 'Recently added available dishes from approved Bailen stores'
+            ? 'Explore dishes from approved Bailen partner stores'
             : 'Available dishes from approved Bailen partner stores'
         }
         products={popularFoodItems}

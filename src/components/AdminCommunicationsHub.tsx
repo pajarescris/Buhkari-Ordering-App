@@ -5,6 +5,7 @@ import {
   Calendar,
   Check,
   CheckCheck,
+  CheckCircle2,
   Edit3,
   ExternalLink,
   History,
@@ -13,6 +14,7 @@ import {
   Megaphone,
   MessageSquare,
   Package,
+  Receipt,
   RefreshCw,
   Search,
   Send,
@@ -23,6 +25,7 @@ import {
   Truck,
   Upload,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
@@ -62,6 +65,13 @@ import {
   subscribeToConversationMessages,
 } from '../lib/storeMessaging';
 import {
+  getSellerAdminConversationId,
+  markSellerAdminConversationRead,
+  sendAdminReplyToSeller,
+  setSellerAdminConversationStatus,
+  subscribeToSellerAdminMessages,
+} from '../lib/sellerAdminMessaging';
+import {
   FIELD_LIMITS,
   type AdminCustomerRecord,
   type AdminNotification,
@@ -72,6 +82,8 @@ import {
   type Promotion,
   type PromotionTargetAudience,
   type PushDispatchLog,
+  type SellerAdminConversation,
+  type SellerAdminMessage,
   type StoreAnnouncement,
   type StoreConversation,
   type StoreMessage,
@@ -83,13 +95,21 @@ interface AdminCommunicationsHubProps {
   mode: AdminCommsMode;
   adminUid: string;
   conversations: Conversation[];
+  sellerConversations?: SellerAdminConversation[];
   promotions: Promotion[];
   adminNotifications?: AdminNotification[];
   adminDeviceCount?: number;
   externalSelectedCustomerId?: string | null;
+  externalMessagesSubTab?: 'support' | 'seller_messages' | 'store_moderation' | null;
+  externalSelectedSellerStoreId?: string | null;
   onClearExternalSelectedCustomer?: () => void;
+  onClearExternalSellerDeepLink?: () => void;
   onOpenOrder?: (orderId: string) => void;
   onOpenConversation?: (customerId: string) => void;
+  onOpenStoreApplication?: (params: { storeId?: string; applicationId?: string }) => void;
+  onOpenWithdrawalRequest?: (requestId: string) => void;
+  onOpenCashInRequest?: (requestId: string) => void;
+  onOpenSellerConversation?: (storeId: string) => void;
   onNotify: (text: string, tone?: 'success' | 'error') => void;
 }
 
@@ -128,13 +148,21 @@ export function AdminCommunicationsHub({
   mode,
   adminUid,
   conversations,
+  sellerConversations = [],
   promotions,
   adminNotifications = [],
   adminDeviceCount = 0,
   externalSelectedCustomerId = null,
+  externalMessagesSubTab = null,
+  externalSelectedSellerStoreId = null,
   onClearExternalSelectedCustomer,
+  onClearExternalSellerDeepLink,
   onOpenOrder,
   onOpenConversation,
+  onOpenStoreApplication,
+  onOpenWithdrawalRequest,
+  onOpenCashInRequest,
+  onOpenSellerConversation,
   onNotify,
 }: AdminCommunicationsHubProps) {
   const [customers, setCustomers] = useState<AdminCustomerRecord[]>([]);
@@ -143,11 +171,12 @@ export function AdminCommunicationsHub({
   const [historyLogs, setHistoryLogs] = useState<PushDispatchLog[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [adminAlertFilter, setAdminAlertFilter] = useState<'all' | AdminNotificationCategory>('all');
+  const [showAllAdminAlerts, setShowAllAdminAlerts] = useState(false);
   const [markingAllAdminRead, setMarkingAllAdminRead] = useState(false);
   const [markingSingleNotifId, setMarkingSingleNotifId] = useState<string | null>(null);
 
   // Messaging state
-  const [messagesSubTab, setMessagesSubTab] = useState<'support' | 'store_moderation'>('support');
+  const [messagesSubTab, setMessagesSubTab] = useState<'support' | 'seller_messages' | 'store_moderation'>('support');
   const [convFilter, setConvFilter] = useState<'all' | 'unread' | 'open' | 'resolved'>('all');
   const [convSearch, setConvSearch] = useState('');
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
@@ -159,6 +188,16 @@ export function AdminCommunicationsHub({
   const [showNewChatPicker, setShowNewChatPicker] = useState(false);
   const [newChatSearch, setNewChatSearch] = useState('');
   const threadBottomRef = useRef<HTMLDivElement | null>(null);
+
+  // Seller <-> Admin Direct Conversations
+  const [sellerConvFilter, setSellerConvFilter] = useState<'all' | 'unread' | 'open' | 'resolved'>('all');
+  const [sellerConvSearch, setSellerConvSearch] = useState('');
+  const [selectedSellerConvId, setSelectedSellerConvId] = useState<string | null>(null);
+  const [sellerMsgs, setSellerMsgs] = useState<SellerAdminMessage[]>([]);
+  const [loadingSellerMsgs, setLoadingSellerMsgs] = useState(false);
+  const [sellerReplyDraft, setSellerReplyDraft] = useState('');
+  const [sendingSellerReply, setSendingSellerReply] = useState(false);
+  const sellerThreadBottomRef = useRef<HTMLDivElement | null>(null);
 
   // Admin Moderation: Customer <-> Partner Store conversations
   const [storeConvs, setStoreConvs] = useState<StoreConversation[]>([]);
@@ -280,6 +319,107 @@ export function AdminCommunicationsHub({
       onClearExternalSelectedCustomer?.();
     }
   }, [mode, externalSelectedCustomerId, onClearExternalSelectedCustomer]);
+
+  // Honor deep-link navigation to Seller <-> Admin direct conversation or specific sub-tab
+  useEffect(() => {
+    if (mode !== 'messages') return;
+    if (!externalMessagesSubTab && !externalSelectedSellerStoreId) return;
+    if (externalMessagesSubTab) {
+      setMessagesSubTab(externalMessagesSubTab);
+    }
+    if (externalSelectedSellerStoreId) {
+      setMessagesSubTab('seller_messages');
+      setSellerConvFilter('all');
+      setSelectedSellerConvId(getSellerAdminConversationId(externalSelectedSellerStoreId));
+    }
+    onClearExternalSellerDeepLink?.();
+  }, [
+    mode,
+    externalMessagesSubTab,
+    externalSelectedSellerStoreId,
+    onClearExternalSellerDeepLink,
+  ]);
+
+  const activeSellerConversation = useMemo(
+    () =>
+      sellerConversations.find((c) => c.conversationId === selectedSellerConvId) ||
+      sellerConversations[0] ||
+      null,
+    [sellerConversations, selectedSellerConvId]
+  );
+
+  useEffect(() => {
+    if (mode === 'messages' && messagesSubTab === 'seller_messages' && !selectedSellerConvId && sellerConversations[0]) {
+      setSelectedSellerConvId(sellerConversations[0].conversationId);
+    }
+  }, [mode, messagesSubTab, selectedSellerConvId, sellerConversations]);
+
+  // Real-time messages for selected Seller <-> Admin conversation
+  useEffect(() => {
+    if (mode !== 'messages' || messagesSubTab !== 'seller_messages' || !activeSellerConversation?.conversationId) {
+      setSellerMsgs([]);
+      return;
+    }
+    setLoadingSellerMsgs(true);
+    const unsub = subscribeToSellerAdminMessages(
+      activeSellerConversation.conversationId,
+      (list) => {
+        setSellerMsgs(list);
+        setLoadingSellerMsgs(false);
+      },
+      (err) => {
+        setLoadingSellerMsgs(false);
+        onNotify(formatUserFriendlyError(err), 'error');
+      }
+    );
+    return () => unsub();
+  }, [mode, messagesSubTab, activeSellerConversation?.conversationId, onNotify]);
+
+  // Auto-mark seller messages as read when Admin views thread
+  useEffect(() => {
+    if (mode !== 'messages' || messagesSubTab !== 'seller_messages' || !activeSellerConversation?.conversationId) {
+      return;
+    }
+    const hasUnreadSellerMsgs = sellerMsgs.some(
+      (m) => m.senderRole === 'seller' && m.readStatus !== 'read'
+    );
+    if (!hasUnreadSellerMsgs && !(activeSellerConversation.unreadAdminCount > 0)) return;
+    void markSellerAdminConversationRead({
+      conversationId: activeSellerConversation.conversationId,
+      readerRole: 'admin',
+      messages: sellerMsgs,
+    });
+  }, [mode, messagesSubTab, activeSellerConversation, sellerMsgs]);
+
+  useEffect(() => {
+    if (mode === 'messages' && messagesSubTab === 'seller_messages') {
+      sellerThreadBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [mode, messagesSubTab, sellerMsgs.length]);
+
+  const handleSendSellerReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSellerConversation || !sellerReplyDraft.trim() || sendingSellerReply) return;
+    setSendingSellerReply(true);
+    try {
+      await sendAdminReplyToSeller({
+        storeId: activeSellerConversation.storeId,
+        storeName: activeSellerConversation.storeName,
+        storeLogoUrl: activeSellerConversation.storeLogoUrl,
+        sellerUid: activeSellerConversation.sellerUid,
+        sellerName: activeSellerConversation.sellerName,
+        sellerEmail: activeSellerConversation.sellerEmail,
+        adminUid,
+        adminName: 'Bailen Food Hub Admin',
+        messageText: sellerReplyDraft.trim(),
+      });
+      setSellerReplyDraft('');
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setSendingSellerReply(false);
+    }
+  };
 
   // Real-time moderation subscription to all partner store conversations for Admin
   useEffect(() => {
@@ -704,6 +844,29 @@ export function AdminCommunicationsHub({
       );
     });
 
+    const filteredSellerConvs = sellerConversations
+      .filter((c) => {
+        if (sellerConvFilter === 'unread' && c.unreadAdminCount <= 0) return false;
+        if (sellerConvFilter === 'open' && c.status !== 'open') return false;
+        if (sellerConvFilter === 'resolved' && c.status !== 'resolved') return false;
+        const q = sellerConvSearch.trim().toLowerCase();
+        if (!q) return true;
+        return (
+          c.storeName.toLowerCase().includes(q) ||
+          c.sellerName.toLowerCase().includes(q) ||
+          c.lastMessage.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (a.unreadAdminCount > 0 && b.unreadAdminCount === 0) return -1;
+        if (a.unreadAdminCount === 0 && b.unreadAdminCount > 0) return 1;
+        return (b.lastMessageAtMs || getTimestampMs(b.lastMessageAt)) - (a.lastMessageAtMs || getTimestampMs(a.lastMessageAt));
+      });
+    const totalUnreadSellerConvs = sellerConversations.reduce(
+      (sum, c) => sum + (c.unreadAdminCount || 0),
+      0
+    );
+
     const filteredStoreConvs = storeConvs.filter((c) => {
       const q = storeConvSearch.trim().toLowerCase();
       if (!q) return true;
@@ -723,14 +886,14 @@ export function AdminCommunicationsHub({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h1 className="font-display text-2xl font-bold text-zinc-900">
-              Customer Messaging Center
+              Admin Messaging Center
             </h1>
             <p className="text-xs sm:text-sm text-zinc-500 mt-0.5">
-              Reply to Bailen Food Hub customer inquiries or moderate customer-to-seller chats across Bailen.
+              Reply directly to customer inquiries, partner seller support threads, and inspect store chats across Bailen.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-xl border border-zinc-200 bg-white p-1">
+            <div className="inline-flex flex-wrap rounded-xl border border-zinc-200 bg-white p-1 gap-1">
               <button
                 type="button"
                 onClick={() => setMessagesSubTab('support')}
@@ -741,14 +904,31 @@ export function AdminCommunicationsHub({
                 }`}
               >
                 <MessageSquare className="w-3.5 h-3.5" />
-                <span>Support Inbox</span>
+                <span>Customer Conversations</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMessagesSubTab('seller_messages')}
+                className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                  messagesSubTab === 'seller_messages'
+                    ? 'bg-[#991B1B] text-white'
+                    : 'text-zinc-600 hover:text-zinc-900'
+                }`}
+              >
+                <Store className="w-3.5 h-3.5" />
+                <span>Seller Conversations</span>
+                {totalUnreadSellerConvs > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
+                    {totalUnreadSellerConvs > 99 ? '99+' : totalUnreadSellerConvs}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
                 onClick={() => setMessagesSubTab('store_moderation')}
                 className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
                   messagesSubTab === 'store_moderation'
-                    ? 'bg-[#991B1B] text-white'
+                    ? 'bg-[#141416] text-white'
                     : 'text-zinc-600 hover:text-zinc-900'
                 }`}
               >
@@ -770,8 +950,208 @@ export function AdminCommunicationsHub({
           </div>
         </div>
 
-        {/* PARTNER STORE CHATS MODERATION VIEW */}
-        {messagesSubTab === 'store_moderation' ? (
+        {/* SELLER <-> ADMIN DIRECT CONVERSATIONS */}
+        {messagesSubTab === 'seller_messages' ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 h-[620px]">
+            <div className="lg:col-span-4 bg-white border border-zinc-200 rounded-2xl flex flex-col overflow-hidden">
+              <div className="p-3 border-b border-zinc-200 bg-zinc-50 space-y-2.5">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="search"
+                    value={sellerConvSearch}
+                    onChange={(e) => setSellerConvSearch(e.target.value)}
+                    placeholder="Search store or seller name..."
+                    className="w-full min-h-[38px] pl-9 pr-3 py-1.5 rounded-xl border border-zinc-200 bg-white text-xs text-zinc-900 focus:outline-none focus:border-[#991B1B]"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {(['all', 'unread', 'open', 'resolved'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setSellerConvFilter(f)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold capitalize whitespace-nowrap ${
+                        sellerConvFilter === f
+                          ? 'bg-[#991B1B] text-white'
+                          : 'bg-white border border-zinc-200 text-zinc-600 hover:bg-zinc-100'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto divide-y divide-zinc-100">
+                {filteredSellerConvs.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-zinc-500">
+                    No partner store messages match this view yet.
+                  </div>
+                ) : (
+                  filteredSellerConvs.map((conv) => {
+                    const isSelected =
+                      activeSellerConversation?.conversationId === conv.conversationId;
+                    return (
+                      <button
+                        key={conv.conversationId}
+                        type="button"
+                        onClick={() => setSelectedSellerConvId(conv.conversationId)}
+                        className={`w-full text-left p-3.5 transition-colors border-l-4 ${
+                          isSelected
+                            ? 'bg-red-50/70 border-l-[#991B1B]'
+                            : conv.unreadAdminCount > 0
+                              ? 'bg-amber-50/40 hover:bg-amber-50/70 border-l-amber-500'
+                              : 'hover:bg-zinc-50 border-l-transparent'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-zinc-900 truncate">
+                            {conv.storeName}
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {conv.unreadAdminCount > 0 && (
+                              <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                                {conv.unreadAdminCount}
+                              </span>
+                            )}
+                            <span className="text-[10px] text-zinc-400">
+                              {formatDateTime(conv.lastMessageAt || conv.updatedAt)}
+                            </span>
+                          </div>
+                        </div>
+                        <p className="text-[11px] font-medium text-zinc-600 truncate mt-0.5">
+                          Seller: {conv.sellerName}
+                        </p>
+                        <p className="text-xs text-zinc-500 truncate mt-0.5">
+                          {conv.lastMessageSenderRole === 'admin' ? 'You: ' : ''}
+                          {conv.lastMessage}
+                        </p>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <div className="lg:col-span-8 bg-white border border-zinc-200 rounded-2xl flex flex-col overflow-hidden">
+              {!activeSellerConversation ? (
+                <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-xs text-zinc-500 space-y-2">
+                  <Store className="w-8 h-8 text-zinc-300" />
+                  <p>Select a partner store conversation to read or reply directly.</p>
+                </div>
+              ) : (
+                <>
+                  <div className="px-4 py-3 border-b border-zinc-200 bg-[#141416] text-white flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <h2 className="text-sm font-bold truncate">
+                        {activeSellerConversation.storeName}
+                      </h2>
+                      <p className="text-[11px] text-zinc-400 truncate">
+                        Seller: {activeSellerConversation.sellerName}
+                        {activeSellerConversation.sellerEmail
+                          ? ` · ${activeSellerConversation.sellerEmail}`
+                          : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextStatus =
+                          activeSellerConversation.status === 'resolved' ? 'open' : 'resolved';
+                        void setSellerAdminConversationStatus(
+                          activeSellerConversation.conversationId,
+                          nextStatus
+                        ).catch((err) => onNotify(formatUserFriendlyError(err), 'error'));
+                      }}
+                      className={`min-h-[34px] px-3 py-1 rounded-lg text-[11px] font-semibold shrink-0 transition-colors ${
+                        activeSellerConversation.status === 'resolved'
+                          ? 'bg-emerald-600/20 text-emerald-300 hover:bg-emerald-600/30'
+                          : 'bg-white/10 text-zinc-200 hover:bg-white/20'
+                      }`}
+                    >
+                      {activeSellerConversation.status === 'resolved' ? 'Resolved (Reopen)' : 'Mark Resolved'}
+                    </button>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#FAFAFA]">
+                    {loadingSellerMsgs ? (
+                      <p className="text-xs text-zinc-500 text-center py-8">
+                        Loading seller conversation...
+                      </p>
+                    ) : sellerMsgs.length === 0 ? (
+                      <p className="text-xs text-zinc-500 text-center py-8">
+                        No messages recorded in this partner store thread yet.
+                      </p>
+                    ) : (
+                      sellerMsgs.map((msg) => {
+                        const isAdminMsg = msg.senderRole === 'admin';
+                        return (
+                          <div
+                            key={msg.messageId}
+                            className={`flex ${isAdminMsg ? 'justify-end' : 'justify-start'}`}
+                          >
+                            <div
+                              className={`max-w-[80%] rounded-2xl px-3.5 py-2.5 space-y-1 border ${
+                                isAdminMsg
+                                  ? 'bg-[#991B1B] text-white border-[#991B1B]'
+                                  : 'bg-white text-zinc-900 border-zinc-200'
+                              }`}
+                            >
+                              <div
+                                className={`text-[10px] font-bold uppercase tracking-wide ${
+                                  isAdminMsg ? 'text-amber-200' : 'text-zinc-500'
+                                }`}
+                              >
+                                {isAdminMsg ? 'Admin' : `${msg.sellerName} (${msg.storeName})`}
+                              </div>
+                              <p className="text-sm whitespace-pre-wrap break-words">
+                                {msg.messageText}
+                              </p>
+                              <div
+                                className={`text-[10px] flex items-center justify-end gap-1.5 ${
+                                  isAdminMsg ? 'text-red-100/80' : 'text-zinc-400'
+                                }`}
+                              >
+                                <span>{formatDateTime(msg.createdAt)}</span>
+                                {isAdminMsg && (
+                                  <span>· {msg.readStatus === 'read' ? 'Seen' : 'Sent'}</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                    <div ref={sellerThreadBottomRef} />
+                  </div>
+
+                  <form
+                    onSubmit={handleSendSellerReply}
+                    className="p-3.5 bg-white border-t border-zinc-200 flex items-center gap-2 shrink-0"
+                  >
+                    <input
+                      type="text"
+                      maxLength={FIELD_LIMITS.messageText}
+                      value={sellerReplyDraft}
+                      onChange={(e) => setSellerReplyDraft(e.target.value)}
+                      placeholder={`Reply to ${activeSellerConversation.storeName}...`}
+                      className="flex-1 min-h-[44px] px-4 py-2 rounded-xl bg-zinc-50 border border-zinc-200 text-sm focus:outline-none focus:bg-white focus:border-[#991B1B]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={sendingSellerReply || !sellerReplyDraft.trim()}
+                      className="min-h-[44px] px-4 sm:px-5 rounded-xl bg-[#991B1B] text-white text-sm font-semibold hover:bg-[#7F1D1D] disabled:bg-zinc-200 disabled:text-zinc-500 flex items-center gap-1.5 shrink-0"
+                    >
+                      <Send className="w-4 h-4" />
+                      <span>{sendingSellerReply ? 'Sending...' : 'Send'}</span>
+                    </button>
+                  </form>
+                </>
+              )}
+            </div>
+          </div>
+        ) : messagesSubTab === 'store_moderation' ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 h-[620px]">
             <div className="lg:col-span-4 bg-white border border-zinc-200 rounded-2xl flex flex-col overflow-hidden">
               <div className="p-3 border-b border-zinc-200 bg-zinc-50 space-y-2">
@@ -1771,6 +2151,9 @@ export function AdminCommunicationsHub({
   const filteredAdminNotifications = adminNotifications.filter((item) =>
     adminAlertFilter === 'all' ? true : item.category === adminAlertFilter
   );
+  const visibleAdminNotifications = showAllAdminAlerts
+    ? filteredAdminNotifications
+    : filteredAdminNotifications.slice(0, 20);
 
   const handleMarkSingleAdminNotificationRead = async (notificationId: string) => {
     if (markingSingleNotifId === notificationId) return;
@@ -1799,6 +2182,30 @@ export function AdminCommunicationsHub({
 
   const getCategoryMeta = (category: AdminNotificationCategory) => {
     switch (category) {
+      case 'store_registration':
+        return {
+          label: 'Store Registration',
+          badgeClass: 'bg-amber-50 text-amber-800 border border-amber-200',
+          icon: <Store className="w-3.5 h-3.5 text-amber-700" />,
+        };
+      case 'withdrawal_request':
+        return {
+          label: 'Withdrawal Request',
+          badgeClass: 'bg-purple-50 text-purple-800 border border-purple-200',
+          icon: <Wallet className="w-3.5 h-3.5 text-purple-700" />,
+        };
+      case 'cash_in_verification':
+        return {
+          label: 'Cash-In Verification',
+          badgeClass: 'bg-cyan-50 text-cyan-800 border border-cyan-200',
+          icon: <Receipt className="w-3.5 h-3.5 text-cyan-700" />,
+        };
+      case 'seller_message':
+        return {
+          label: 'Seller Message',
+          badgeClass: 'bg-indigo-50 text-indigo-800 border border-indigo-200',
+          icon: <Store className="w-3.5 h-3.5 text-indigo-700" />,
+        };
       case 'new_order':
         return {
           label: 'New Order',
@@ -1834,7 +2241,7 @@ export function AdminCommunicationsHub({
             Notification Management & History
           </h1>
           <p className="text-xs sm:text-sm text-zinc-500 mt-0.5">
-            Monitor real-time admin alerts for orders, riders, and customer messages, send store announcements, and register this admin device for push notifications.
+            Monitor real-time admin alerts for store registrations, withdrawals, cash-in proofs, seller and customer messages, orders, and register this admin device for push notifications.
           </p>
         </div>
 
@@ -1877,7 +2284,7 @@ export function AdminCommunicationsHub({
         </div>
       </div>
 
-      {/* Real-Time Admin Notification History Inbox (Orders, Status Changes, Rider Updates, Customer Messages) */}
+      {/* Real-Time Admin Notification History Inbox */}
       <section className="bg-white border border-zinc-200 rounded-2xl p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 flex-wrap">
@@ -1892,15 +2299,28 @@ export function AdminCommunicationsHub({
             )}
           </div>
 
-          <button
-            type="button"
-            disabled={unreadAdminAlerts === 0 || markingAllAdminRead}
-            onClick={() => void handleMarkAllAdminAlertsRead()}
-            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto"
-          >
-            <CheckCheck className="w-3.5 h-3.5" />
-            <span>{markingAllAdminRead ? 'Marking...' : 'Mark All as Read'}</span>
-          </button>
+          <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
+            {filteredAdminNotifications.length > 20 && (
+              <button
+                type="button"
+                onClick={() => setShowAllAdminAlerts((v) => !v)}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 whitespace-nowrap"
+              >
+                {showAllAdminAlerts
+                  ? 'Show Recent (20)'
+                  : `View All (${filteredAdminNotifications.length})`}
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={unreadAdminAlerts === 0 || markingAllAdminRead}
+              onClick={() => void handleMarkAllAdminAlertsRead()}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-zinc-200 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <CheckCheck className="w-3.5 h-3.5" />
+              <span>{markingAllAdminRead ? 'Marking...' : 'Mark All as Read'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Category Filters */}
@@ -1908,6 +2328,26 @@ export function AdminCommunicationsHub({
           {(
             [
               ['all', `All (${adminNotifications.length})`],
+              [
+                'store_registration',
+                `Store Registrations (${adminNotifications.filter((n) => n.category === 'store_registration').length})`,
+              ],
+              [
+                'withdrawal_request',
+                `Withdrawal Requests (${adminNotifications.filter((n) => n.category === 'withdrawal_request').length})`,
+              ],
+              [
+                'cash_in_verification',
+                `Cash-In Verification (${adminNotifications.filter((n) => n.category === 'cash_in_verification').length})`,
+              ],
+              [
+                'customer_message',
+                `Customer Messages (${adminNotifications.filter((n) => n.category === 'customer_message').length})`,
+              ],
+              [
+                'seller_message',
+                `Seller Messages (${adminNotifications.filter((n) => n.category === 'seller_message').length})`,
+              ],
               [
                 'new_order',
                 `New Orders (${adminNotifications.filter((n) => n.category === 'new_order').length})`,
@@ -1919,10 +2359,6 @@ export function AdminCommunicationsHub({
               [
                 'rider_update',
                 `Rider Updates (${adminNotifications.filter((n) => n.category === 'rider_update').length})`,
-              ],
-              [
-                'customer_message',
-                `Customer Messages (${adminNotifications.filter((n) => n.category === 'customer_message').length})`,
               ],
             ] as const
           ).map(([key, label]) => (
@@ -1948,13 +2384,14 @@ export function AdminCommunicationsHub({
               No admin notifications in this view yet
             </p>
             <p className="text-xs text-zinc-500 max-w-md mx-auto">
-              New customer orders, order status updates, rider delivery milestones, and incoming customer messages will appear here in real time.
+              Store registrations, seller withdrawal requests, cash-in payment proofs, incoming seller & customer messages, and live order updates will appear here in real time.
             </p>
           </div>
         ) : (
-          <div className="divide-y divide-zinc-100 max-h-[460px] overflow-y-auto pr-1">
-            {filteredAdminNotifications.map((item) => {
+          <div className="divide-y divide-zinc-100 max-h-[540px] overflow-y-auto pr-1">
+            {visibleAdminNotifications.map((item) => {
               const meta = getCategoryMeta(item.category);
+              const statusBadge = item.recordStatus || item.newStatus;
               return (
                 <div
                   key={item.notificationId}
@@ -1987,22 +2424,56 @@ export function AdminCommunicationsHub({
                         >
                           {item.isRead ? 'Read' : 'Unread'}
                         </span>
+                        {statusBadge && item.category !== 'order_status' && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-md bg-zinc-100 text-zinc-700">
+                            <CheckCircle2 className="w-3 h-3 text-zinc-500" />
+                            <span>{statusBadge.replace(/_/g, ' ')}</span>
+                          </span>
+                        )}
                       </div>
 
                       <p className="text-xs sm:text-sm text-zinc-700 leading-relaxed">
                         {item.message}
                       </p>
 
+                      {item.messagePreview && (
+                        <p className="text-xs text-zinc-600 bg-zinc-50 border border-zinc-200/80 rounded-lg px-2.5 py-1.5 italic">
+                          "{item.messagePreview}"
+                        </p>
+                      )}
+
                       {/* Metadata row */}
                       <div className="flex items-center gap-x-3 gap-y-1 flex-wrap text-[11px] text-zinc-500">
-                        {item.customerName && (
+                        {item.storeName && (
+                          <span>
+                            Store: <strong className="text-zinc-700">{item.storeName}</strong>
+                          </span>
+                        )}
+                        {item.sellerName && (
+                          <span>
+                            Seller: <strong className="text-zinc-700">{item.sellerName}</strong>
+                          </span>
+                        )}
+                        {item.customerName && !item.sellerName && (
                           <span>
                             Customer: <strong className="text-zinc-700">{item.customerName}</strong>
                           </span>
                         )}
-                        {item.orderNumber && (
+                        {item.orderNumber &&
+                          item.category !== 'withdrawal_request' &&
+                          item.category !== 'cash_in_verification' && (
+                            <span className="font-mono-num">
+                              Order: <strong className="text-zinc-700">#{item.orderNumber}</strong>
+                            </span>
+                          )}
+                        {item.referenceNumber && (
                           <span className="font-mono-num">
-                            Order: <strong className="text-zinc-700">#{item.orderNumber}</strong>
+                            Ref: <strong className="text-zinc-700">{item.referenceNumber}</strong>
+                          </span>
+                        )}
+                        {item.paymentMethod && (
+                          <span>
+                            Method: <strong className="text-zinc-700">{item.paymentMethod}</strong>
                           </span>
                         )}
                         {item.riderName && (
@@ -2010,11 +2481,14 @@ export function AdminCommunicationsHub({
                             Rider: <strong className="text-zinc-700">{item.riderName}</strong>
                           </span>
                         )}
-                        {item.totalAmount > 0 && item.category === 'new_order' && (
-                          <span className="font-mono-num font-semibold text-[#991B1B]">
-                            {formatPHP(item.totalAmount)}
-                          </span>
-                        )}
+                        {item.totalAmount > 0 &&
+                          (item.category === 'new_order' ||
+                            item.category === 'withdrawal_request' ||
+                            item.category === 'cash_in_verification') && (
+                            <span className="font-mono-num font-semibold text-[#991B1B]">
+                              {formatPHP(item.totalAmount)}
+                            </span>
+                          )}
                         {item.previousStatus && item.newStatus && item.category === 'order_status' && (
                           <span>
                             {formatAdminOrderStatusLabel(item.previousStatus)} →{' '}
@@ -2023,7 +2497,11 @@ export function AdminCommunicationsHub({
                             </strong>
                           </span>
                         )}
-                        <span>{formatDateTime(item.createdAt)}</span>
+                        <span>
+                          {item.eventTimestampMs
+                            ? formatDateTime(new Date(item.eventTimestampMs).toISOString())
+                            : formatDateTime(item.createdAt)}
+                        </span>
                       </div>
                     </div>
 
@@ -2047,6 +2525,99 @@ export function AdminCommunicationsHub({
                         </button>
                       )}
 
+                      {item.category === 'store_registration' && onOpenStoreApplication && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!item.isRead) {
+                              void handleMarkSingleAdminNotificationRead(item.notificationId);
+                            }
+                            onOpenStoreApplication({
+                              storeId: item.storeId,
+                              applicationId: item.applicationId,
+                            });
+                          }}
+                          className="min-h-[34px] px-3 py-1 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] flex items-center gap-1.5"
+                        >
+                          <Store className="w-3.5 h-3.5" />
+                          <span>Review Store Application</span>
+                        </button>
+                      )}
+
+                      {item.category === 'withdrawal_request' &&
+                        item.requestId &&
+                        onOpenWithdrawalRequest && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!item.isRead) {
+                                void handleMarkSingleAdminNotificationRead(item.notificationId);
+                              }
+                              onOpenWithdrawalRequest(item.requestId!);
+                            }}
+                            className="min-h-[34px] px-3 py-1 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] flex items-center gap-1.5"
+                          >
+                            <Wallet className="w-3.5 h-3.5" />
+                            <span>Review Withdrawal</span>
+                          </button>
+                        )}
+
+                      {item.category === 'cash_in_verification' &&
+                        item.requestId &&
+                        onOpenCashInRequest && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!item.isRead) {
+                                void handleMarkSingleAdminNotificationRead(item.notificationId);
+                              }
+                              onOpenCashInRequest(item.requestId!);
+                            }}
+                            className="min-h-[34px] px-3 py-1 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] flex items-center gap-1.5"
+                          >
+                            <Receipt className="w-3.5 h-3.5" />
+                            <span>Verify Cash-In Proof</span>
+                          </button>
+                        )}
+
+                      {(item.actionTarget === 'seller_conversation' ||
+                        item.category === 'seller_message') &&
+                        item.storeId &&
+                        onOpenSellerConversation && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!item.isRead) {
+                                void handleMarkSingleAdminNotificationRead(item.notificationId);
+                              }
+                              onOpenSellerConversation(item.storeId!);
+                            }}
+                            className="min-h-[34px] px-3 py-1 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] flex items-center gap-1.5"
+                          >
+                            <Store className="w-3.5 h-3.5" />
+                            <span>Open Seller Chat</span>
+                          </button>
+                        )}
+
+                      {item.customerId &&
+                        (item.actionTarget === 'conversation' ||
+                          item.actionTarget === 'customer_conversation') &&
+                        onOpenConversation && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!item.isRead) {
+                                void handleMarkSingleAdminNotificationRead(item.notificationId);
+                              }
+                              onOpenConversation(item.customerId);
+                            }}
+                            className="min-h-[34px] px-3 py-1 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] flex items-center gap-1.5"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            <span>Open Customer Chat</span>
+                          </button>
+                        )}
+
                       {item.orderId && onOpenOrder && (
                         <button
                           type="button"
@@ -2060,22 +2631,6 @@ export function AdminCommunicationsHub({
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
                           <span>Open Related Order</span>
-                        </button>
-                      )}
-
-                      {item.customerId && item.actionTarget === 'conversation' && onOpenConversation && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!item.isRead) {
-                              void handleMarkSingleAdminNotificationRead(item.notificationId);
-                            }
-                            onOpenConversation(item.customerId);
-                          }}
-                          className="min-h-[34px] px-3 py-1 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] flex items-center gap-1.5"
-                        >
-                          <MessageSquare className="w-3.5 h-3.5" />
-                          <span>Open Customer Conversation</span>
                         </button>
                       )}
                     </div>

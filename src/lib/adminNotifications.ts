@@ -17,8 +17,13 @@ import type {
   AdminNotification,
   AdminNotificationActionTarget,
   AdminNotificationCategory,
+  AdminNotificationLog,
+  CashInRequest,
   Conversation,
   Order,
+  SellerAdminConversation,
+  StoreApplication,
+  WithdrawalRequest,
 } from '../types';
 
 export interface AdminAlertDraft {
@@ -35,6 +40,18 @@ export interface AdminAlertDraft {
   previousStatus: string;
   newStatus: string;
   totalAmount: number;
+  storeId?: string;
+  storeName?: string;
+  sellerName?: string;
+  sellerUid?: string;
+  applicationId?: string;
+  requestId?: string;
+  referenceNumber?: string;
+  conversationId?: string;
+  paymentMethod?: string;
+  messagePreview?: string;
+  recordStatus?: string;
+  eventTimestampMs?: number;
   actionTarget: AdminNotificationActionTarget;
 }
 
@@ -226,6 +243,23 @@ export function subscribeToAdminNotifications(
   );
 }
 
+export function subscribeToAdminNotificationLogs(
+  onUpdate: (logs: AdminNotificationLog[]) => void
+): () => void {
+  return onSnapshot(
+    query(collection(db, 'admin_notification_logs'), limit(80)),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as AdminNotificationLog)
+        .sort((a, b) => (b.createdAtMs || getTimestampMs(b.createdAt)) - (a.createdAtMs || getTimestampMs(a.createdAt)));
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Admin notification logs listener note:', err);
+    }
+  );
+}
+
 /**
  * Deterministic write helper so real-time client listeners and Firebase Cloud Functions
  * share the exact same notificationId and NEVER create duplicate admin_notifications records.
@@ -235,6 +269,10 @@ export async function recordAdminNotificationIfMissing(
 ): Promise<boolean> {
   const notificationId = sanitizeDocId(draft.notificationId);
   const ref = doc(db, 'admin_notifications', notificationId);
+  const eventTimestampMs =
+    typeof draft.eventTimestampMs === 'number' && Number.isFinite(draft.eventTimestampMs) && draft.eventTimestampMs > 0
+      ? Math.floor(draft.eventTimestampMs)
+      : Date.now();
   try {
     const existing = await getDoc(ref);
     if (existing.exists()) {
@@ -249,7 +287,7 @@ export async function recordAdminNotificationIfMissing(
       customerName: clampString(draft.customerName, 100),
       customerId: clampString(draft.customerId, 128),
       orderId: clampString(draft.orderId, 128),
-      orderNumber: clampString(draft.orderNumber, 40),
+      orderNumber: clampString(draft.orderNumber, 80),
       riderName: clampString(draft.riderName, 100),
       previousStatus: clampString(draft.previousStatus, 60),
       newStatus: clampString(draft.newStatus, 60),
@@ -257,6 +295,18 @@ export async function recordAdminNotificationIfMissing(
         typeof draft.totalAmount === 'number' && Number.isFinite(draft.totalAmount) && draft.totalAmount >= 0
           ? Number(draft.totalAmount.toFixed(2))
           : 0,
+      storeId: clampString(draft.storeId, 128),
+      storeName: clampString(draft.storeName, 100),
+      sellerName: clampString(draft.sellerName, 100),
+      sellerUid: clampString(draft.sellerUid, 128),
+      applicationId: clampString(draft.applicationId, 128),
+      requestId: clampString(draft.requestId, 128),
+      referenceNumber: clampString(draft.referenceNumber, 80),
+      conversationId: clampString(draft.conversationId, 128),
+      paymentMethod: clampString(draft.paymentMethod, 40),
+      messagePreview: clampString(draft.messagePreview, 240),
+      recordStatus: clampString(draft.recordStatus || draft.newStatus || '', 60),
+      eventTimestampMs,
       actionTarget: draft.actionTarget,
       isRead: false,
       source: 'client_sync',
@@ -267,6 +317,29 @@ export async function recordAdminNotificationIfMissing(
   } catch {
     // Non-fatal: Cloud Function may have written concurrently or rules may reject duplicate
     return false;
+  }
+}
+
+export async function syncAdminNotificationRecordStatusClient(params: {
+  notificationId: string;
+  recordStatus: string;
+}): Promise<void> {
+  const cleanId = sanitizeDocId(params.notificationId);
+  if (!cleanId) return;
+  try {
+    const ref = doc(db, 'admin_notifications', cleanId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const data = snap.data() as Partial<AdminNotification>;
+    const nextStatus = clampString(params.recordStatus, 60);
+    if (!nextStatus || data.recordStatus === nextStatus) return;
+    await updateDoc(ref, {
+      recordStatus: nextStatus,
+      newStatus: nextStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal if Cloud Function already updated or doc missing
   }
 }
 
@@ -570,16 +643,177 @@ export function buildCustomerMessageAdminAlert(conv: Conversation): AdminAlertDr
     notificationId: id,
     dedupeKey: id,
     category: 'customer_message',
-    title: 'NEW CUSTOMER MESSAGE',
-    message: `${customerName} sent you a message: ${preview}`,
+    title: 'New Customer Message!',
+    message: 'You have received a new message from a customer.',
     customerName,
     customerId,
+    conversationId: customerId,
+    messagePreview: preview,
+    recordStatus: 'unread',
+    eventTimestampMs: msgTs,
     orderId: '',
     orderNumber: '',
     riderName: '',
     previousStatus: '',
     newStatus: 'unread',
     totalAmount: 0,
-    actionTarget: 'conversation',
+    actionTarget: 'customer_conversation',
   };
 }
+
+export function buildStoreRegistrationAdminAlert(
+  app: StoreApplication
+): AdminAlertDraft | null {
+  if (!app?.applicationId) return null;
+  const status = clampString(app.status, 40).toUpperCase() || 'PENDING';
+  if (status !== 'PENDING') return null;
+
+  const id = sanitizeDocId(`adm_store_app_${app.applicationId}`);
+  const storeName = clampString(app.storeName, 100) || 'New Store';
+  const ownerName = clampString(app.ownerName, 100) || 'Store Owner';
+  const ownerUid = clampString(app.ownerUid, 128);
+
+  return {
+    notificationId: id,
+    dedupeKey: id,
+    category: 'store_registration',
+    title: 'New Store Registration!',
+    message: 'A new store has registered and is waiting for your approval.',
+    customerName: ownerName,
+    customerId: ownerUid,
+    storeId: clampString(app.storeId, 128),
+    storeName,
+    sellerName: ownerName,
+    sellerUid: ownerUid,
+    applicationId: app.applicationId,
+    recordStatus: status,
+    eventTimestampMs: getTimestampMs(app.createdAt) || Date.now(),
+    orderId: '',
+    orderNumber: '',
+    riderName: '',
+    previousStatus: '',
+    newStatus: status,
+    totalAmount: 0,
+    actionTarget: 'store_registration',
+  };
+}
+
+export function buildWithdrawalRequestAdminAlert(
+  req: WithdrawalRequest
+): AdminAlertDraft | null {
+  if (!req?.requestId || req.status !== 'pending' || !(Number(req.requestedAmount) > 0)) {
+    return null;
+  }
+  const id = sanitizeDocId(`adm_withdrawal_${req.requestId}`);
+  const storeName = clampString(req.storeName, 100) || 'Partner Store';
+  const sellerName = clampString(req.sellerName, 100) || 'Partner Seller';
+
+  return {
+    notificationId: id,
+    dedupeKey: id,
+    category: 'withdrawal_request',
+    title: 'New Seller Withdrawal Request!',
+    message: 'A seller has submitted a withdrawal request. Please review and process it.',
+    customerName: sellerName,
+    customerId: clampString(req.sellerUid, 128),
+    storeId: clampString(req.storeId, 128),
+    storeName,
+    sellerName,
+    sellerUid: clampString(req.sellerUid, 128),
+    requestId: req.requestId,
+    referenceNumber: req.requestId,
+    paymentMethod: req.withdrawalMethod === 'bank_transfer' ? 'Bank Transfer' : 'GCash',
+    recordStatus: req.status,
+    eventTimestampMs: req.requestedAtMs || getTimestampMs(req.createdAt) || Date.now(),
+    orderId: '',
+    orderNumber: req.requestId,
+    riderName: '',
+    previousStatus: '',
+    newStatus: req.status,
+    totalAmount: Number(req.requestedAmount),
+    actionTarget: 'withdrawal_request',
+  };
+}
+
+export function buildCashInRequestAdminAlert(
+  req: CashInRequest
+): AdminAlertDraft | null {
+  if (
+    !req?.requestId ||
+    req.status !== 'pending_verification' ||
+    !(Number(req.requestedAmount) > 0) ||
+    !clampString(req.proofImageUrl, 1024)
+  ) {
+    return null;
+  }
+  const id = sanitizeDocId(`adm_cashin_${req.requestId}`);
+  const storeName = clampString(req.storeName, 100) || 'Partner Store';
+  const sellerName = clampString(req.sellerName, 100) || 'Partner Seller';
+  const refNum =
+    clampString(req.referenceNumber, 80) ||
+    clampString(req.gcashReferenceNumber, 80) ||
+    req.requestId;
+
+  return {
+    notificationId: id,
+    dedupeKey: id,
+    category: 'cash_in_verification',
+    title: 'Cash-In Verification Required!',
+    message: 'A seller has submitted a cash-in payment proof. Please verify the payment.',
+    customerName: sellerName,
+    customerId: clampString(req.sellerUid, 128),
+    storeId: clampString(req.storeId, 128),
+    storeName,
+    sellerName,
+    sellerUid: clampString(req.sellerUid, 128),
+    requestId: req.requestId,
+    referenceNumber: refNum,
+    paymentMethod: 'GCash',
+    recordStatus: req.status,
+    eventTimestampMs: req.submittedAtMs || getTimestampMs(req.createdAt) || Date.now(),
+    orderId: '',
+    orderNumber: refNum,
+    riderName: '',
+    previousStatus: '',
+    newStatus: req.status,
+    totalAmount: Number(req.requestedAmount),
+    actionTarget: 'cash_in_verification',
+  };
+}
+
+export function buildSellerMessageAdminAlert(
+  conv: SellerAdminConversation
+): AdminAlertDraft | null {
+  if (!conv?.storeId || conv.lastMessageSenderRole !== 'seller') return null;
+  const msgTs = conv.lastMessageAtMs || getTimestampMs(conv.lastMessageAt) || Date.now();
+  const id = sanitizeDocId(`adm_seller_conv_${conv.storeId}_${msgTs}`);
+  const rawText = clampString(conv.lastMessage, 400);
+  const preview =
+    rawText.length > 140 ? `${rawText.slice(0, 137)}...` : rawText || 'Sent a new message';
+
+  return {
+    notificationId: id,
+    dedupeKey: id,
+    category: 'seller_message',
+    title: 'New Seller Message!',
+    message: 'You have received a new message from a partner store.',
+    customerName: clampString(conv.sellerName, 100) || 'Partner Seller',
+    customerId: clampString(conv.sellerUid, 128),
+    storeId: clampString(conv.storeId, 128),
+    storeName: clampString(conv.storeName, 100) || 'Partner Store',
+    sellerName: clampString(conv.sellerName, 100) || 'Partner Seller',
+    sellerUid: clampString(conv.sellerUid, 128),
+    conversationId: clampString(conv.conversationId, 128),
+    messagePreview: preview,
+    recordStatus: 'unread',
+    eventTimestampMs: msgTs,
+    orderId: '',
+    orderNumber: '',
+    riderName: '',
+    previousStatus: '',
+    newStatus: 'unread',
+    totalAmount: 0,
+    actionTarget: 'seller_conversation',
+  };
+}
+

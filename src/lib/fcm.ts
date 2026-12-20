@@ -22,14 +22,25 @@ export interface ForegroundPushPayload {
     | 'menu'
     | 'notifications'
     | 'seller'
-    | 'seller_messages';
+    | 'seller_messages'
+    | 'store_registration'
+    | 'withdrawal_request'
+    | 'cash_in_verification'
+    | 'customer_conversation'
+    | 'seller_conversation';
   notificationType: 'order' | 'message' | 'promotion' | 'account' | 'customer_message' | 'seller_message';
+  category?: string;
+  subTab?: string;
   relatedOrderId?: string;
   relatedPromotionId?: string;
   customerId?: string;
   notificationId?: string;
   conversationId?: string;
   storeId?: string;
+  applicationId?: string;
+  requestId?: string;
+  referenceNumber?: string;
+  sellerUid?: string;
   portal?: 'customer' | 'seller' | 'admin';
 }
 
@@ -52,13 +63,24 @@ export interface NativeDeviceNotificationInput {
     | 'menu'
     | 'notifications'
     | 'seller'
-    | 'seller_messages';
+    | 'seller_messages'
+    | 'store_registration'
+    | 'withdrawal_request'
+    | 'cash_in_verification'
+    | 'customer_conversation'
+    | 'seller_conversation';
+  subTab?: string;
+  category?: string;
   relatedOrderId?: string;
   relatedPromotionId?: string;
   customerId?: string;
   notificationId?: string;
   conversationId?: string;
   storeId?: string;
+  applicationId?: string;
+  requestId?: string;
+  referenceNumber?: string;
+  sellerUid?: string;
   portal?: 'customer' | 'seller' | 'admin';
   channelId?: string;
 }
@@ -285,12 +307,19 @@ export async function showNativeDeviceNotification(
           smallIcon: 'ic_launcher',
           extra: {
             tab: input.actionTarget || 'notifications',
+            actionTarget: input.actionTarget || 'notifications',
+            subTab: input.subTab || '',
+            category: input.category || '',
             orderId: input.relatedOrderId || '',
             promotionId: input.relatedPromotionId || '',
             customerId: input.customerId || '',
             notificationId: input.notificationId || '',
             conversationId: input.conversationId || '',
             storeId: input.storeId || '',
+            applicationId: input.applicationId || '',
+            requestId: input.requestId || '',
+            referenceNumber: input.referenceNumber || '',
+            sellerUid: input.sellerUid || '',
             portal: input.portal || '',
           },
         },
@@ -618,12 +647,18 @@ export function subscribeToForegroundPush(
   onReceive: (payload: ForegroundPushPayload) => void,
   onNavigate?: (target: {
     tab: string;
+    subTab?: string;
+    category?: string;
     orderId?: string;
     promotionId?: string;
     customerId?: string;
     notificationId?: string;
     conversationId?: string;
     storeId?: string;
+    applicationId?: string;
+    requestId?: string;
+    referenceNumber?: string;
+    sellerUid?: string;
     portal?: 'customer' | 'seller' | 'admin';
   }) => void
 ): () => void {
@@ -637,13 +672,19 @@ export function subscribeToForegroundPush(
       if (!active || !onNavigate) return;
       const extra = (event.notification?.extra || {}) as Record<string, string | undefined>;
       onNavigate({
-        tab: extra.tab || 'notifications',
+        tab: extra.actionTarget || extra.tab || 'notifications',
+        subTab: extra.subTab || undefined,
+        category: extra.category || undefined,
         orderId: extra.orderId || undefined,
         promotionId: extra.promotionId || undefined,
         customerId: extra.customerId || undefined,
         notificationId: extra.notificationId || undefined,
         conversationId: extra.conversationId || undefined,
         storeId: extra.storeId || undefined,
+        applicationId: extra.applicationId || undefined,
+        requestId: extra.requestId || undefined,
+        referenceNumber: extra.referenceNumber || undefined,
+        sellerUid: extra.sellerUid || undefined,
         portal: (extra.portal as 'customer' | 'seller' | 'admin' | undefined) || undefined,
       });
     })
@@ -671,12 +712,18 @@ export function subscribeToForegroundPush(
           dedupeKey,
           actionTarget,
           notificationType,
+          category: data.category || undefined,
+          subTab: data.subTab || undefined,
           relatedOrderId: data.relatedOrderId || data.orderId || undefined,
           relatedPromotionId: data.relatedPromotionId || undefined,
           customerId: data.customerId || undefined,
           notificationId: data.notificationId || undefined,
           conversationId: data.conversationId || undefined,
           storeId: data.storeId || undefined,
+          applicationId: data.applicationId || undefined,
+          requestId: data.requestId || undefined,
+          referenceNumber: data.referenceNumber || undefined,
+          sellerUid: data.sellerUid || undefined,
           portal: (data.portal as 'customer' | 'seller' | 'admin' | undefined) || undefined,
         });
       })
@@ -691,12 +738,18 @@ export function subscribeToForegroundPush(
         const data = (event.notification?.data || {}) as Record<string, string | undefined>;
         onNavigate({
           tab: data.actionTarget || data.tab || 'notifications',
+          subTab: data.subTab || undefined,
+          category: data.category || undefined,
           orderId: data.relatedOrderId || data.orderId || undefined,
           promotionId: data.relatedPromotionId || data.promotionId || undefined,
           customerId: data.customerId || undefined,
           notificationId: data.notificationId || undefined,
           conversationId: data.conversationId || undefined,
           storeId: data.storeId || undefined,
+          applicationId: data.applicationId || undefined,
+          requestId: data.requestId || undefined,
+          referenceNumber: data.referenceNumber || undefined,
+          sellerUid: data.sellerUid || undefined,
           portal: (data.portal as 'customer' | 'seller' | 'admin' | undefined) || undefined,
         });
       })
@@ -714,24 +767,36 @@ export function subscribeToForegroundPush(
       | {
           type?: string;
           tab?: string;
+          subTab?: string;
+          category?: string;
           orderId?: string;
           promotionId?: string;
           customerId?: string;
           notificationId?: string;
           conversationId?: string;
           storeId?: string;
+          applicationId?: string;
+          requestId?: string;
+          referenceNumber?: string;
+          sellerUid?: string;
           portal?: 'customer' | 'seller' | 'admin';
         }
       | undefined;
     if (data?.type === 'BUHKARI_NOTIFICATION_NAVIGATE' && data.tab && onNavigate) {
       onNavigate({
         tab: data.tab,
+        subTab: data.subTab,
+        category: data.category,
         orderId: data.orderId,
         promotionId: data.promotionId,
         customerId: data.customerId,
         notificationId: data.notificationId,
         conversationId: data.conversationId,
         storeId: data.storeId,
+        applicationId: data.applicationId,
+        requestId: data.requestId,
+        referenceNumber: data.referenceNumber,
+        sellerUid: data.sellerUid,
         portal: data.portal,
       });
     }
@@ -762,12 +827,18 @@ export function subscribeToForegroundPush(
             dedupeKey,
             actionTarget,
             notificationType,
+            category: data.category || undefined,
+            subTab: data.subTab || undefined,
             relatedOrderId: data.relatedOrderId || data.orderId || undefined,
             relatedPromotionId: data.relatedPromotionId || undefined,
             customerId: data.customerId || undefined,
             notificationId: data.notificationId || undefined,
             conversationId: data.conversationId || undefined,
             storeId: data.storeId || undefined,
+            applicationId: data.applicationId || undefined,
+            requestId: data.requestId || undefined,
+            referenceNumber: data.referenceNumber || undefined,
+            sellerUid: data.sellerUid || undefined,
             portal: (data.portal as 'customer' | 'seller' | 'admin' | undefined) || undefined,
           });
         });

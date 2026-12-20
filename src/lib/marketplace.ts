@@ -165,6 +165,9 @@ export function normalizeFirestoreVendorProduct(
     servingSize: String(raw.servingSize || 'Good for 1'),
     imageUrl: String(raw.imageUrl || ''),
     isAvailable: Boolean(raw.isAvailable ?? true),
+    isPublished: raw.isPublished === undefined ? undefined : Boolean(raw.isPublished),
+    isHidden: Boolean(raw.isHidden),
+    isDeleted: Boolean(raw.isDeleted),
     isFeatured: Boolean(raw.isFeatured ?? false),
     sortOrder: Number(raw.sortOrder ?? 10),
     customizationEnabled: Boolean(raw.customizationEnabled),
@@ -853,13 +856,7 @@ export function subscribeToPopularVendorProducts(
     (snap) => {
       const list = snap.docs
         .map((d) => normalizeFirestoreVendorProduct(d.id, d.data() as Record<string, unknown>))
-        .filter((p) => p.isAvailable)
-        .sort(
-          (a, b) =>
-            Number(b.orderCount || 0) - Number(a.orderCount || 0) ||
-            getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt) ||
-            a.name.localeCompare(b.name)
-        );
+        .filter((p) => p.isAvailable && p.isPublished !== false && !p.isHidden && !p.isDeleted);
       onProducts(list);
     },
     (err) => {

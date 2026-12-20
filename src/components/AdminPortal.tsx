@@ -6,6 +6,7 @@ import {
   ArrowUp,
   Banknote,
   BarChart3,
+  Bell,
   CalendarClock,
   Check,
   CheckCircle2,
@@ -104,13 +105,18 @@ import {
 } from '../lib/riderService';
 import { recordRiderDeliveryFeeTransaction } from '../lib/riderCommissionService';
 import {
+  buildCashInRequestAdminAlert,
   buildCustomerMessageAdminAlert,
   buildNewOrderAdminAlert,
   buildOrderUpdateAdminAlerts,
+  buildSellerMessageAdminAlert,
+  buildStoreRegistrationAdminAlert,
+  buildWithdrawalRequestAdminAlert,
   markAdminNotificationRead,
   recordAdminNotificationIfMissing,
   subscribeToAdminFcmTokens,
   subscribeToAdminNotifications,
+  syncAdminNotificationRecordStatusClient,
 } from '../lib/adminNotifications';
 import {
   ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
@@ -125,6 +131,8 @@ import {
   type AdminFcmToken,
   type AdminNotification,
   type AppPortal,
+  type CashInRequest,
+  type CashInRequestStatus,
   type Conversation,
   type DeliveryArea,
   FIELD_LIMITS,
@@ -141,6 +149,10 @@ import {
   type Promotion,
   type Rider,
   type RiderCodCollection,
+  type SellerAdminConversation,
+  type StoreApplication,
+  type WithdrawalRequest,
+  type WithdrawalStatus,
 } from '../types';
 import {
   ensureOrderReceipt,
@@ -173,6 +185,7 @@ import {
   subscribeToAllCashInRequestsAdmin,
   subscribeToWalletReconciliationReportsAdmin,
 } from '../lib/walletCashIn';
+import { subscribeToAllSellerAdminConversationsAdmin } from '../lib/sellerAdminMessaging';
 import { adminUpdateLaunchMode } from '../lib/launchMode';
 import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
 
@@ -326,8 +339,9 @@ export function AdminPortal({
   const [seedingMenu, setSeedingMenu] = useState(false);
   const catalogBackfilledRef = useRef(false);
 
-  // Real-time Customer Conversations, Promotions & Admin Push Notifications (Firestore)
+  // Real-time Customer Conversations, Seller Support Chats, Promotions & Admin Push Notifications (Firestore)
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [sellerConversations, setSellerConversations] = useState<SellerAdminConversation[]>([]);
   const [promotions, setPromotions] = useState<Promotion[]>([]);
   const [adminNotifications, setAdminNotifications] = useState<AdminNotification[]>([]);
   const [adminFcmTokens, setAdminFcmTokens] = useState<AdminFcmToken[]>([]);
@@ -339,8 +353,31 @@ export function AdminPortal({
     autoPrint?: boolean;
   } | null>(null);
   const [externalSelectedCustomerId, setExternalSelectedCustomerId] = useState<string | null>(null);
+  const [externalMessagesSubTab, setExternalMessagesSubTab] = useState<
+    'support' | 'seller_messages' | 'store_moderation' | null
+  >(null);
+  const [externalSelectedSellerStoreId, setExternalSelectedSellerStoreId] = useState<string | null>(null);
+  const [storeDeepLink, setStoreDeepLink] = useState<{
+    filter?: 'all' | 'pending';
+    storeId?: string | null;
+    applicationId?: string | null;
+  } | null>(null);
+  const [walletDeepLink, setWalletDeepLink] = useState<{
+    withdrawalFilter?: 'all' | WithdrawalStatus;
+    withdrawalRequestId?: string | null;
+    cashInFilter?: 'all' | CashInRequestStatus;
+    cashInRequestId?: string | null;
+  } | null>(null);
   const prevUnreadByConvRef = useRef<Record<string, number>>({});
   const convBaselineLoadedRef = useRef(false);
+  const prevUnreadBySellerConvRef = useRef<Record<string, number>>({});
+  const sellerConvBaselineLoadedRef = useRef(false);
+  const prevStoreAppStatusRef = useRef<Record<string, StoreApplication['status']>>({});
+  const storeAppBaselineLoadedRef = useRef(false);
+  const prevWithdrawalStatusRef = useRef<Record<string, WithdrawalRequest['status']>>({});
+  const withdrawalBaselineLoadedRef = useRef(false);
+  const prevCashInStatusRef = useRef<Record<string, CashInRequest['status']>>({});
+  const cashInBaselineLoadedRef = useRef(false);
   const prevOrdersMapRef = useRef<Map<string, Order>>(new Map());
   const ordersBaselineLoadedRef = useRef(false);
 
@@ -354,27 +391,184 @@ export function AdminPortal({
     return () => window.clearTimeout(t);
   }, [feedback]);
 
-  // Real-time Firestore listener for all Customer Conversations + immediate unread alert
+  // Real-time Firestore listeners for Store Applications, Withdrawals, Cash-In Proofs, Customer & Seller Conversations
   useEffect(() => {
     convBaselineLoadedRef.current = false;
     prevUnreadByConvRef.current = {};
+    sellerConvBaselineLoadedRef.current = false;
+    prevUnreadBySellerConvRef.current = {};
+    storeAppBaselineLoadedRef.current = false;
+    prevStoreAppStatusRef.current = {};
+    withdrawalBaselineLoadedRef.current = false;
+    prevWithdrawalStatusRef.current = {};
+    cashInBaselineLoadedRef.current = false;
+    prevCashInStatusRef.current = {};
 
     const unsubStoreApps = subscribeToAllStoreApplicationsAdmin((apps) => {
       setPendingStoreAppsCount(
         apps.filter((a) => a.status === 'PENDING' || a.status === 'DOCS_REQUESTED').length
       );
+      if (storeAppBaselineLoadedRef.current) {
+        for (const app of apps) {
+          const prevStatus = prevStoreAppStatusRef.current[app.applicationId];
+          if (!prevStatus && app.status === 'PENDING') {
+            const draft = buildStoreRegistrationAdminAlert(app);
+            if (draft && !markAlertSeen(draft.dedupeKey)) {
+              void recordAdminNotificationIfMissing(draft);
+              notify(`${draft.title} (${draft.storeName || 'New Store'})`, 'success');
+              void showNativeDeviceNotification({
+                title: draft.title,
+                body: draft.message,
+                dedupeKey: draft.dedupeKey,
+                actionTarget: 'store_registration',
+                category: draft.category,
+                storeId: draft.storeId,
+                applicationId: draft.applicationId,
+                notificationId: draft.notificationId,
+                portal: 'admin',
+                channelId: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
+              });
+            }
+          } else if (prevStatus && prevStatus !== app.status) {
+            void syncAdminNotificationRecordStatusClient({
+              notificationId: `adm_store_app_${app.applicationId}`,
+              recordStatus: app.status,
+            });
+          }
+        }
+      } else {
+        storeAppBaselineLoadedRef.current = true;
+      }
+      const nextStatusMap: Record<string, StoreApplication['status']> = {};
+      for (const app of apps) {
+        nextStatusMap[app.applicationId] = app.status;
+      }
+      prevStoreAppStatusRef.current = nextStatusMap;
     });
 
     const unsubWithdrawalsBadge = subscribeToAllWithdrawalsAdmin((reqs) => {
       setPendingWithdrawalsCount(reqs.filter((r) => r.status === 'pending').length);
+      if (withdrawalBaselineLoadedRef.current) {
+        for (const req of reqs) {
+          const prevStatus = prevWithdrawalStatusRef.current[req.requestId];
+          if (!prevStatus && req.status === 'pending') {
+            const draft = buildWithdrawalRequestAdminAlert(req);
+            if (draft && !markAlertSeen(draft.dedupeKey)) {
+              void recordAdminNotificationIfMissing(draft);
+              notify(`${draft.title} (${draft.storeName || 'Partner Store'})`, 'success');
+              void showNativeDeviceNotification({
+                title: draft.title,
+                body: draft.message,
+                dedupeKey: draft.dedupeKey,
+                actionTarget: 'withdrawal_request',
+                subTab: 'requests',
+                category: draft.category,
+                storeId: draft.storeId,
+                requestId: draft.requestId,
+                referenceNumber: draft.referenceNumber,
+                notificationId: draft.notificationId,
+                portal: 'admin',
+                channelId: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
+              });
+            }
+          } else if (prevStatus && prevStatus !== req.status) {
+            void syncAdminNotificationRecordStatusClient({
+              notificationId: `adm_withdrawal_${req.requestId}`,
+              recordStatus: req.status,
+            });
+          }
+        }
+      } else {
+        withdrawalBaselineLoadedRef.current = true;
+      }
+      const nextStatusMap: Record<string, WithdrawalRequest['status']> = {};
+      for (const req of reqs) {
+        nextStatusMap[req.requestId] = req.status;
+      }
+      prevWithdrawalStatusRef.current = nextStatusMap;
     });
 
     const unsubCashInBadge = subscribeToAllCashInRequestsAdmin((reqs) => {
       setPendingCashInCount(reqs.filter((r) => r.status === 'pending_verification').length);
+      if (cashInBaselineLoadedRef.current) {
+        for (const req of reqs) {
+          const prevStatus = prevCashInStatusRef.current[req.requestId];
+          if (!prevStatus && req.status === 'pending_verification') {
+            const draft = buildCashInRequestAdminAlert(req);
+            if (draft && !markAlertSeen(draft.dedupeKey)) {
+              void recordAdminNotificationIfMissing(draft);
+              notify(`${draft.title} (${draft.storeName || 'Partner Store'})`, 'success');
+              void showNativeDeviceNotification({
+                title: draft.title,
+                body: draft.message,
+                dedupeKey: draft.dedupeKey,
+                actionTarget: 'cash_in_verification',
+                subTab: 'cashin',
+                category: draft.category,
+                storeId: draft.storeId,
+                requestId: draft.requestId,
+                referenceNumber: draft.referenceNumber,
+                notificationId: draft.notificationId,
+                portal: 'admin',
+                channelId: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
+              });
+            }
+          } else if (prevStatus && prevStatus !== req.status) {
+            void syncAdminNotificationRecordStatusClient({
+              notificationId: `adm_cashin_${req.requestId}`,
+              recordStatus: req.status,
+            });
+          }
+        }
+      } else {
+        cashInBaselineLoadedRef.current = true;
+      }
+      const nextStatusMap: Record<string, CashInRequest['status']> = {};
+      for (const req of reqs) {
+        nextStatusMap[req.requestId] = req.status;
+      }
+      prevCashInStatusRef.current = nextStatusMap;
     });
 
     const unsubReconBadge = subscribeToWalletReconciliationReportsAdmin((reps) => {
       setReconciliationAlertsCount(reps[0]?.discrepancyCount ?? 0);
+    });
+
+    const unsubSellerConvs = subscribeToAllSellerAdminConversationsAdmin((list) => {
+      if (sellerConvBaselineLoadedRef.current) {
+        for (const c of list) {
+          const prevCount = prevUnreadBySellerConvRef.current[c.conversationId] || 0;
+          if (c.unreadAdminCount > prevCount && c.lastMessageSenderRole === 'seller') {
+            const draft = buildSellerMessageAdminAlert(c);
+            if (draft && !markAlertSeen(draft.dedupeKey)) {
+              void recordAdminNotificationIfMissing(draft);
+              notify(`${draft.title} (${draft.storeName || 'Partner Store'})`, 'success');
+              void showNativeDeviceNotification({
+                title: draft.title,
+                body: draft.message,
+                dedupeKey: draft.dedupeKey,
+                actionTarget: 'seller_conversation',
+                subTab: 'seller_messages',
+                category: draft.category,
+                storeId: draft.storeId,
+                conversationId: draft.conversationId,
+                sellerUid: draft.sellerUid,
+                notificationId: draft.notificationId,
+                portal: 'admin',
+                channelId: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
+              });
+            }
+          }
+        }
+      } else {
+        sellerConvBaselineLoadedRef.current = true;
+      }
+      const nextSellerUnread: Record<string, number> = {};
+      for (const c of list) {
+        nextSellerUnread[c.conversationId] = c.unreadAdminCount || 0;
+      }
+      prevUnreadBySellerConvRef.current = nextSellerUnread;
+      setSellerConversations(list);
     });
 
     const unsubConvs = onSnapshot(
@@ -399,9 +593,13 @@ export function AdminPortal({
                   title: draft.title,
                   body: draft.message,
                   dedupeKey: draft.dedupeKey,
-                  actionTarget: 'messages',
+                  actionTarget: 'customer_conversation',
+                  subTab: 'support',
+                  category: draft.category,
                   customerId: draft.customerId,
+                  conversationId: draft.conversationId,
                   notificationId: draft.notificationId,
+                  portal: 'admin',
                   channelId: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
                 });
               }
@@ -449,6 +647,7 @@ export function AdminPortal({
       unsubWithdrawalsBadge();
       unsubCashInBadge();
       unsubReconBadge();
+      unsubSellerConvs();
       unsubConvs();
       unsubPromos();
     };
@@ -458,6 +657,14 @@ export function AdminPortal({
     () => conversations.reduce((sum, c) => sum + (c.unreadAdminCount || 0), 0),
     [conversations]
   );
+
+  const totalUnreadSellerMessages = useMemo(
+    () => sellerConversations.reduce((sum, c) => sum + (c.unreadAdminCount || 0), 0),
+    [sellerConversations]
+  );
+
+  const totalUnreadAdminInboxMessages =
+    totalUnreadCustomerMessages + totalUnreadSellerMessages;
 
   const unreadAdminNotificationsCount = useMemo(
     () => adminNotifications.filter((n) => !n.isRead).length,
@@ -474,8 +681,165 @@ export function AdminPortal({
   const handleOpenConversationFromNotification = useCallback((customerId: string) => {
     if (!customerId) return;
     setActiveTab('messages');
+    setExternalMessagesSubTab('support');
     setExternalSelectedCustomerId(customerId);
   }, []);
+
+  const handleOpenStoreApplicationFromNotification = useCallback(
+    (params?: { storeId?: string; applicationId?: string }) => {
+      setActiveTab('stores');
+      setStoreDeepLink({
+        filter: 'pending',
+        storeId: params?.storeId || null,
+        applicationId: params?.applicationId || null,
+      });
+    },
+    []
+  );
+
+  const handleOpenWithdrawalFromNotification = useCallback((requestId?: string) => {
+    setActiveTab('withdrawals');
+    setWalletDeepLink({
+      withdrawalFilter: 'pending',
+      withdrawalRequestId: requestId || null,
+    });
+  }, []);
+
+  const handleOpenCashInFromNotification = useCallback((requestId?: string) => {
+    setActiveTab('cashin');
+    setWalletDeepLink({
+      cashInFilter: 'pending_verification',
+      cashInRequestId: requestId || null,
+    });
+  }, []);
+
+  const handleOpenSellerConversationFromNotification = useCallback((storeId?: string) => {
+    setActiveTab('messages');
+    setExternalMessagesSubTab('seller_messages');
+    if (storeId) {
+      setExternalSelectedSellerStoreId(storeId);
+    }
+  }, []);
+
+  const navigateFromAdminNotification = useCallback(
+    (target: {
+      tab?: string;
+      subTab?: string;
+      category?: string;
+      orderId?: string;
+      customerId?: string;
+      notificationId?: string;
+      storeId?: string;
+      applicationId?: string;
+      requestId?: string;
+    }) => {
+      if (target.notificationId) {
+        void markAdminNotificationRead(target.notificationId);
+      }
+
+      const routeKey = String(target.tab || '').trim();
+      if (routeKey === 'store_registration' || routeKey === 'stores') {
+        handleOpenStoreApplicationFromNotification({
+          storeId: target.storeId,
+          applicationId: target.applicationId,
+        });
+        return;
+      }
+      if (routeKey === 'withdrawal_request' || routeKey === 'withdrawals') {
+        handleOpenWithdrawalFromNotification(target.requestId);
+        return;
+      }
+      if (routeKey === 'cash_in_verification' || routeKey === 'cashin') {
+        handleOpenCashInFromNotification(target.requestId);
+        return;
+      }
+      if (
+        routeKey === 'seller_conversation' ||
+        target.subTab === 'seller_messages' ||
+        target.category === 'seller_message'
+      ) {
+        handleOpenSellerConversationFromNotification(target.storeId);
+        return;
+      }
+      if (
+        routeKey === 'customer_conversation' ||
+        routeKey === 'conversation' ||
+        target.customerId ||
+        routeKey === 'messages'
+      ) {
+        if (target.customerId) {
+          handleOpenConversationFromNotification(target.customerId);
+        } else {
+          setActiveTab('messages');
+          if (target.subTab === 'store_moderation') {
+            setExternalMessagesSubTab('store_moderation');
+          } else if (target.subTab === 'seller_messages') {
+            setExternalMessagesSubTab('seller_messages');
+          } else {
+            setExternalMessagesSubTab('support');
+          }
+        }
+        return;
+      }
+      if (target.orderId) {
+        handleOpenOrderFromNotification(target.orderId);
+        return;
+      }
+      if (routeKey === 'orders') {
+        setActiveTab('orders');
+        return;
+      }
+      setActiveTab('notifications');
+    },
+    [
+      handleOpenStoreApplicationFromNotification,
+      handleOpenWithdrawalFromNotification,
+      handleOpenCashInFromNotification,
+      handleOpenSellerConversationFromNotification,
+      handleOpenConversationFromNotification,
+      handleOpenOrderFromNotification,
+    ]
+  );
+
+  // Honor notification deep-link query params on initial load (e.g. cold-start PWA notification click)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get('tab') || '';
+    const subTab = params.get('subTab') || '';
+    const storeId = params.get('storeId') || '';
+    const applicationId = params.get('applicationId') || '';
+    const requestId = params.get('requestId') || '';
+    const customerId = params.get('customerId') || '';
+    const orderId = params.get('orderId') || '';
+    const notificationId = params.get('notificationId') || '';
+    const category = params.get('category') || '';
+
+    if (
+      tab ||
+      subTab ||
+      storeId ||
+      applicationId ||
+      requestId ||
+      customerId ||
+      orderId ||
+      notificationId
+    ) {
+      navigateFromAdminNotification({
+        tab,
+        subTab,
+        category,
+        storeId,
+        applicationId,
+        requestId,
+        customerId,
+        orderId,
+        notificationId,
+      });
+      const cleanUrl = `${window.location.pathname}${window.location.hash || ''}`;
+      window.history.replaceState({}, document.title, cleanUrl);
+    }
+  }, [navigateFromAdminNotification]);
 
   // Subscribe to Admin Notification History, FCM Tokens & Permanent Customer Receipts
   useEffect(() => {
@@ -634,33 +998,23 @@ export function AdminPortal({
           body: payload.body,
           dedupeKey: payload.dedupeKey,
           actionTarget: payload.actionTarget,
+          subTab: payload.subTab,
+          category: payload.category,
           relatedOrderId: payload.relatedOrderId,
           customerId: payload.customerId,
           notificationId: payload.notificationId,
+          conversationId: payload.conversationId,
+          storeId: payload.storeId,
+          applicationId: payload.applicationId,
+          requestId: payload.requestId,
+          referenceNumber: payload.referenceNumber,
+          sellerUid: payload.sellerUid,
+          portal: payload.portal || 'admin',
           channelId: ADMIN_ANDROID_NOTIFICATION_CHANNEL_ID,
         });
       },
       (target) => {
-        if (target.notificationId) {
-          void markAdminNotificationRead(target.notificationId);
-        }
-        if (target.customerId || target.tab === 'messages') {
-          if (target.customerId) {
-            handleOpenConversationFromNotification(target.customerId);
-          } else {
-            setActiveTab('messages');
-          }
-          return;
-        }
-        if (target.orderId) {
-          handleOpenOrderFromNotification(target.orderId);
-          return;
-        }
-        if (target.tab === 'orders') {
-          setActiveTab('orders');
-        } else {
-          setActiveTab('notifications');
-        }
+        navigateFromAdminNotification(target);
       }
     );
 
@@ -669,13 +1023,7 @@ export function AdminPortal({
       unsubTokenRefresh();
       unsubForegroundPush();
     };
-  }, [
-    user?.uid,
-    adminOnlyApp,
-    notify,
-    handleOpenOrderFromNotification,
-    handleOpenConversationFromNotification,
-  ]);
+  }, [user?.uid, adminOnlyApp, notify, navigateFromAdminNotification]);
 
   // Real-time Firestore subscription to the shared `/orders` collection (authoritative source of truth)
   useEffect(() => {
@@ -2063,9 +2411,9 @@ export function AdminPortal({
                     {reconciliationAlertsCount > 99 ? '99+' : reconciliationAlertsCount}
                   </span>
                 )}
-                {key === 'messages' && totalUnreadCustomerMessages > 0 && (
+                {key === 'messages' && totalUnreadAdminInboxMessages > 0 && (
                   <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
-                    {totalUnreadCustomerMessages > 99 ? '99+' : totalUnreadCustomerMessages}
+                    {totalUnreadAdminInboxMessages > 99 ? '99+' : totalUnreadAdminInboxMessages}
                   </span>
                 )}
                 {key === 'notifications' && unreadAdminNotificationsCount > 0 && (
@@ -2078,6 +2426,24 @@ export function AdminPortal({
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveTab('notifications')}
+              title="Open Admin Notification Center"
+              aria-label="Open Admin Notification Center"
+              className={`relative min-h-[38px] px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                activeTab === 'notifications'
+                  ? 'bg-[#991B1B] border-[#991B1B] text-white'
+                  : 'bg-zinc-900 border-zinc-700 text-zinc-200 hover:bg-zinc-800'
+              }`}
+            >
+              <Bell className="w-4 h-4" />
+              {unreadAdminNotificationsCount > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
+                  {unreadAdminNotificationsCount > 99 ? '99+' : unreadAdminNotificationsCount}
+                </span>
+              )}
+            </button>
             <button
               type="button"
               onClick={() =>
@@ -2205,9 +2571,9 @@ export function AdminPortal({
                   {reconciliationAlertsCount > 99 ? '99+' : reconciliationAlertsCount}
                 </span>
               )}
-              {key === 'messages' && totalUnreadCustomerMessages > 0 && (
+              {key === 'messages' && totalUnreadAdminInboxMessages > 0 && (
                 <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
-                  {totalUnreadCustomerMessages > 99 ? '99+' : totalUnreadCustomerMessages}
+                  {totalUnreadAdminInboxMessages > 99 ? '99+' : totalUnreadAdminInboxMessages}
                 </span>
               )}
               {key === 'notifications' && unreadAdminNotificationsCount > 0 && (
@@ -2899,6 +3265,10 @@ export function AdminPortal({
           <div className="rounded-2xl bg-[#141416] border border-zinc-800 p-5 sm:p-6 text-zinc-100">
             <AdminStoreManagementPanel
               adminUid={user.uid}
+              initialFilter={storeDeepLink?.filter}
+              initialStoreId={storeDeepLink?.storeId}
+              initialApplicationId={storeDeepLink?.applicationId}
+              onConsumeDeepLink={() => setStoreDeepLink(null)}
               onPendingCountChange={setPendingStoreAppsCount}
             />
           </div>
@@ -2918,6 +3288,11 @@ export function AdminPortal({
                 initialSubTab={
                   (activeTab === 'withdrawals' ? 'requests' : activeTab) as AdminWalletSubTab
                 }
+                initialWithdrawalFilter={walletDeepLink?.withdrawalFilter}
+                initialWithdrawalRequestId={walletDeepLink?.withdrawalRequestId}
+                initialCashInFilter={walletDeepLink?.cashInFilter}
+                initialCashInRequestId={walletDeepLink?.cashInRequestId}
+                onConsumeDeepLink={() => setWalletDeepLink(null)}
                 onNotify={notify}
                 onPendingCountChange={setPendingWithdrawalsCount}
                 onPendingCashInCountChange={setPendingCashInCount}
@@ -4190,13 +4565,24 @@ cd android && ./gradlew assembleDebug`}
               mode={activeTab}
               adminUid={user.uid}
               conversations={conversations}
+              sellerConversations={sellerConversations}
               promotions={promotions}
               adminNotifications={adminNotifications}
               adminDeviceCount={adminFcmTokens.length}
               externalSelectedCustomerId={externalSelectedCustomerId}
+              externalMessagesSubTab={externalMessagesSubTab}
+              externalSelectedSellerStoreId={externalSelectedSellerStoreId}
               onClearExternalSelectedCustomer={() => setExternalSelectedCustomerId(null)}
+              onClearExternalSellerDeepLink={() => {
+                setExternalMessagesSubTab(null);
+                setExternalSelectedSellerStoreId(null);
+              }}
               onOpenOrder={handleOpenOrderFromNotification}
               onOpenConversation={handleOpenConversationFromNotification}
+              onOpenStoreApplication={handleOpenStoreApplicationFromNotification}
+              onOpenWithdrawalRequest={handleOpenWithdrawalFromNotification}
+              onOpenCashInRequest={handleOpenCashInFromNotification}
+              onOpenSellerConversation={handleOpenSellerConversationFromNotification}
               onNotify={notify}
             />
           )}

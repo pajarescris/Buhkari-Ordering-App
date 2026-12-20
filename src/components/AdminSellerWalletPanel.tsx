@@ -106,6 +106,11 @@ interface AdminSellerWalletPanelProps {
   codCollections: RiderCodCollection[];
   orders: Order[];
   initialSubTab?: AdminWalletSubTab;
+  initialWithdrawalFilter?: 'all' | WithdrawalStatus | null;
+  initialWithdrawalRequestId?: string | null;
+  initialCashInFilter?: 'all' | CashInRequestStatus | null;
+  initialCashInRequestId?: string | null;
+  onConsumeDeepLink?: () => void;
   onNotify: (text: string, tone?: 'success' | 'error') => void;
   onPendingCountChange?: (count: number) => void;
   onPendingCashInCountChange?: (count: number) => void;
@@ -225,6 +230,11 @@ export function AdminSellerWalletPanel({
   codCollections,
   orders,
   initialSubTab = 'requests',
+  initialWithdrawalFilter = null,
+  initialWithdrawalRequestId = null,
+  initialCashInFilter = null,
+  initialCashInRequestId = null,
+  onConsumeDeepLink,
   onNotify,
   onPendingCountChange,
   onPendingCashInCountChange,
@@ -250,7 +260,9 @@ export function AdminSellerWalletPanel({
   const [busyId, setBusyId] = useState<string | null>(null);
 
   // Filters — Withdrawal Requests
-  const [reqStatusFilter, setReqStatusFilter] = useState<'all' | WithdrawalStatus>('all');
+  const [reqStatusFilter, setReqStatusFilter] = useState<'all' | WithdrawalStatus>(
+    initialWithdrawalFilter || 'all'
+  );
   const [reqSearch, setReqSearch] = useState('');
 
   // Filters — Rider Remittances
@@ -370,6 +382,43 @@ export function AdminSellerWalletPanel({
 
   const [discrepancyCol, setDiscrepancyCol] = useState<RiderCodCollection | null>(null);
   const [discrepancyNote, setDiscrepancyNote] = useState('');
+
+  // Deep-link handlers for Withdrawal & Cash-In Admin notifications
+  useEffect(() => {
+    if (initialWithdrawalFilter) {
+      setReqStatusFilter(initialWithdrawalFilter);
+    }
+  }, [initialWithdrawalFilter]);
+
+  useEffect(() => {
+    if (initialCashInFilter) {
+      setCashInStatusFilter(initialCashInFilter);
+    }
+  }, [initialCashInFilter]);
+
+  useEffect(() => {
+    if (!initialWithdrawalRequestId || withdrawals.length === 0) return;
+    const matched = withdrawals.find((w) => w.requestId === initialWithdrawalRequestId);
+    if (!matched) return;
+    setSubTab('requests');
+    setReqStatusFilter(matched.status);
+    setDetailModalReq(matched);
+    onConsumeDeepLink?.();
+  }, [initialWithdrawalRequestId, withdrawals, onConsumeDeepLink]);
+
+  useEffect(() => {
+    if (!initialCashInRequestId || cashInRequests.length === 0) return;
+    const matched = cashInRequests.find(
+      (c) =>
+        c.requestId === initialCashInRequestId ||
+        c.referenceNumber === initialCashInRequestId
+    );
+    if (!matched) return;
+    setSubTab('cashin');
+    setCashInStatusFilter(matched.status);
+    setProofLightboxReq(matched);
+    onConsumeDeepLink?.();
+  }, [initialCashInRequestId, cashInRequests, onConsumeDeepLink]);
 
   // Real-time Firestore listeners (all bounded)
   useEffect(() => {

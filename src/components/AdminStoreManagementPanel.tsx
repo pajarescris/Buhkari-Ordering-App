@@ -43,11 +43,6 @@ import {
 } from '../types';
 import { FoodImage } from './FoodImage';
 
-interface AdminStoreManagementPanelProps {
-  adminUid: string;
-  onPendingCountChange?: (count: number) => void;
-}
-
 type StoreFilter =
   | 'all'
   | 'pending'
@@ -56,6 +51,15 @@ type StoreFilter =
   | 'featured'
   | 'suspended_inactive'
   | 'rejected';
+
+interface AdminStoreManagementPanelProps {
+  adminUid: string;
+  initialFilter?: StoreFilter | null;
+  initialStoreId?: string | null;
+  initialApplicationId?: string | null;
+  onConsumeDeepLink?: () => void;
+  onPendingCountChange?: (count: number) => void;
+}
 
 function formatTimestamp(val: unknown): string {
   if (!val) return '—';
@@ -78,12 +82,16 @@ function formatTimestamp(val: unknown): string {
 
 export function AdminStoreManagementPanel({
   adminUid,
+  initialFilter = null,
+  initialStoreId = null,
+  initialApplicationId = null,
+  onConsumeDeepLink,
   onPendingCountChange,
 }: AdminStoreManagementPanelProps) {
   const [stores, setStores] = useState<MarketplaceStore[]>([]);
   const [applications, setApplications] = useState<StoreApplication[]>([]);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<StoreFilter>('all');
+  const [filter, setFilter] = useState<StoreFilter>(initialFilter || 'all');
   const [search, setSearch] = useState('');
 
   const [selectedStoreId, setSelectedStoreId] = useState<string | null>(null);
@@ -234,6 +242,46 @@ export function AdminStoreManagementPanel({
     setEditBarangay(store.barangay || BAILEN_BARANGAYS[0]);
     setEditStreet(store.streetAddress);
   };
+
+  useEffect(() => {
+    if (initialFilter) {
+      setFilter(initialFilter);
+    }
+  }, [initialFilter]);
+
+  useEffect(() => {
+    if (!initialStoreId && !initialApplicationId) return;
+    if (stores.length === 0) return;
+
+    const matchedByApp = initialApplicationId
+      ? applications.find((a) => a.applicationId === initialApplicationId)
+      : undefined;
+    const targetStoreId = initialStoreId || matchedByApp?.storeId || '';
+    if (!targetStoreId) return;
+
+    const matchedStore = stores.find((s) => s.storeId === targetStoreId);
+    if (!matchedStore) return;
+
+    if (matchedStore.approvalStatus === 'PENDING') {
+      setFilter('pending');
+    }
+    setSelectedStoreId(matchedStore.storeId);
+    setActivePrompt(null);
+    setRejectReason('');
+    setDocsNote('');
+    setSuspendReason('');
+    setFeedback(null);
+    setFeaturedPriorityInput(String(matchedStore.featuredPriority || 10));
+    setEditName(matchedStore.name);
+    setEditDesc(matchedStore.description);
+    setEditCategory(matchedStore.category || STORE_CATEGORIES[0]);
+    setEditSpecialties(matchedStore.specialties);
+    setEditHours(matchedStore.operatingHours);
+    setEditPhone(matchedStore.ownerPhone);
+    setEditBarangay(matchedStore.barangay || BAILEN_BARANGAYS[0]);
+    setEditStreet(matchedStore.streetAddress);
+    onConsumeDeepLink?.();
+  }, [initialStoreId, initialApplicationId, stores, applications, onConsumeDeepLink]);
 
   const runAction = async (key: string, fn: () => Promise<void>, successMsg: string) => {
     setBusyAction(key);

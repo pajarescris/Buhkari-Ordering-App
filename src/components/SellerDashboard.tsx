@@ -20,6 +20,8 @@ import {
   Package,
   Plus,
   Power,
+  Send,
+  ShieldCheck,
   ShoppingBag,
   Sparkles,
   Store,
@@ -67,12 +69,21 @@ import {
   formatUnreadBadgeCount,
   subscribeToSellerConversations,
 } from '../lib/storeMessaging';
+import {
+  getSellerAdminConversationId,
+  markSellerAdminConversationRead,
+  sendSellerMessageToAdmin,
+  subscribeToSellerAdminConversation,
+  subscribeToSellerAdminMessages,
+} from '../lib/sellerAdminMessaging';
 import { resolveUnifiedOrderStage } from '../lib/riderWorkflow';
 import {
   STORE_CATEGORIES,
   type AppPortal,
   type Order,
   type ProductCustomizationGroup,
+  type SellerAdminConversation,
+  type SellerAdminMessage,
   type SellerNotification,
   type StoreConversation,
   type VendorCategory,
@@ -163,6 +174,12 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   const [categories, setCategories] = useState<VendorCategory[]>([]);
   const [notifications, setNotifications] = useState<SellerNotification[]>([]);
   const [storeConversations, setStoreConversations] = useState<StoreConversation[]>([]);
+  const [adminConversation, setAdminConversation] = useState<SellerAdminConversation | null>(null);
+  const [adminChatMessages, setAdminChatMessages] = useState<SellerAdminMessage[]>([]);
+  const [messagesChannelTab, setMessagesChannelTab] = useState<'customers' | 'admin'>('customers');
+  const [adminChatDraft, setAdminChatDraft] = useState('');
+  const [sendingAdminChat, setSendingAdminChat] = useState(false);
+  const adminChatBottomRef = useRef<HTMLDivElement | null>(null);
   const [deepLinkConversationId, setDeepLinkConversationId] = useState<string | null>(null);
   const [deepLinkRenewFeaturedId, setDeepLinkRenewFeaturedId] = useState<string | null>(null);
   const [openWalletCashIn, setOpenWalletCashIn] = useState(false);
@@ -278,6 +295,16 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
       sellerStore.storeId,
       setStoreConversations
     );
+    const adminConvId = getSellerAdminConversationId(sellerStore.storeId);
+    const unsubAdminConv = subscribeToSellerAdminConversation(
+      sellerStore.storeId,
+      user.uid,
+      setAdminConversation
+    );
+    const unsubAdminChatMsgs = subscribeToSellerAdminMessages(
+      adminConvId,
+      setAdminChatMessages
+    );
     const unsubNotifs = subscribeToSellerNotifications(user.uid, (list) => {
       if (sellerNotifsInitializedRef.current) {
         for (const incoming of list) {
@@ -287,6 +314,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
               incoming.type === 'new_order' ||
               incoming.type === 'order_status' ||
               incoming.type === 'customer_message' ||
+              (incoming.type === 'seller_message' && incoming.senderRole === 'admin') ||
               incoming.type === 'featured_expiring_24h' ||
               incoming.type === 'featured_expiring_1h' ||
               incoming.type === 'featured_expired'
@@ -295,7 +323,10 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                 title: incoming.title,
                 body: incoming.message,
                 notificationId: incoming.notificationId,
-                actionTarget: incoming.type === 'customer_message' ? 'messages' : 'seller',
+                actionTarget:
+                  incoming.type === 'customer_message' || incoming.type === 'seller_message'
+                    ? 'messages'
+                    : 'seller',
                 conversationId: incoming.conversationId || '',
                 storeId: incoming.storeId || sellerStore.storeId,
                 portal: 'seller',
@@ -340,9 +371,14 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
           setActiveTab('wallet');
         } else if (tab === 'featured') {
           setActiveTab('featured');
-        } else if (tab === 'messages' || conversationId) {
+        } else if (tab === 'messages' || tab === 'seller_messages' || conversationId) {
           setActiveTab('messages');
-          if (conversationId) setDeepLinkConversationId(conversationId);
+          if (conversationId?.startsWith('conv_seller_')) {
+            setMessagesChannelTab('admin');
+          } else if (conversationId) {
+            setMessagesChannelTab('customers');
+            setDeepLinkConversationId(conversationId);
+          }
         }
       }
     );
@@ -352,11 +388,36 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
       unsubProducts();
       unsubCategories();
       unsubConvs();
+      unsubAdminConv();
+      unsubAdminChatMsgs();
       unsubNotifs();
       unsubFeaturedSubs();
       unsubPush();
     };
   }, [user, sellerStore, isApprovedSeller, notify]);
+
+  // Mark Seller-Admin chat read when viewing Admin Support Chat
+  useEffect(() => {
+    if (
+      activeTab !== 'messages' ||
+      messagesChannelTab !== 'admin' ||
+      !sellerStore?.storeId
+    ) {
+      return;
+    }
+    const convId = getSellerAdminConversationId(sellerStore.storeId);
+    const hasUnread =
+      (adminConversation?.unreadSellerCount || 0) > 0 ||
+      adminChatMessages.some((m) => m.senderRole === 'admin' && m.readStatus !== 'read');
+    if (hasUnread) {
+      void markSellerAdminConversationRead({
+        conversationId: convId,
+        readerRole: 'seller',
+        messages: adminChatMessages,
+      });
+    }
+    adminChatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeTab, messagesChannelTab, sellerStore?.storeId, adminConversation?.unreadSellerCount, adminChatMessages]);
 
   // Honor URL deep-links (e.g. /seller?tab=messages&conversationId=... or /seller?tab=wallet)
   useEffect(() => {
@@ -460,10 +521,14 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     };
   }, [orders]);
 
-  const unreadStoreMessagesCount = useMemo(
+  const unreadCustomerMessagesCount = useMemo(
     () => computeTotalSellerUnreadCount(storeConversations),
     [storeConversations]
   );
+
+  const unreadAdminChatCount = adminConversation?.unreadSellerCount || 0;
+
+  const unreadStoreMessagesCount = unreadCustomerMessagesCount + unreadAdminChatCount;
 
   const unreadNotifsCount = useMemo(
     () => notifications.filter((n) => !n.isRead).length,
@@ -2100,15 +2165,181 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
         {/* ==================== 5. DEDICATED SELLER MESSAGES TAB ==================== */}
         {activeTab === 'messages' && (
-          <SellerMessagesView
-            store={sellerStore}
-            sellerUid={user.uid}
-            conversations={storeConversations}
-            orders={orders}
-            initialConversationId={deepLinkConversationId}
-            onClearInitialConversation={() => setDeepLinkConversationId(null)}
-            onNotify={notify}
-          />
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex rounded-xl border border-zinc-800 bg-[#141416] p-1">
+                <button
+                  type="button"
+                  onClick={() => setMessagesChannelTab('customers')}
+                  className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-2 transition-colors ${
+                    messagesChannelTab === 'customers'
+                      ? 'bg-[#991B1B] text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>Customer Messages</span>
+                  {unreadCustomerMessagesCount > 0 && (
+                    <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
+                      {formatUnreadBadgeCount(unreadCustomerMessagesCount)}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMessagesChannelTab('admin')}
+                  className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-2 transition-colors ${
+                    messagesChannelTab === 'admin'
+                      ? 'bg-amber-500 text-zinc-950'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Admin Support Chat</span>
+                  {unreadAdminChatCount > 0 && (
+                    <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#991B1B] text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                      {formatUnreadBadgeCount(unreadAdminChatCount)}
+                    </span>
+                  )}
+                </button>
+              </div>
+              <p className="text-xs text-zinc-400">
+                {messagesChannelTab === 'admin'
+                  ? 'Message Bailen Food Hub Admin directly about payouts, cash-ins, or store support.'
+                  : 'Respond directly to customer inquiries about your menu and orders.'}
+              </p>
+            </div>
+
+            {messagesChannelTab === 'customers' ? (
+              <SellerMessagesView
+                store={sellerStore}
+                sellerUid={user.uid}
+                conversations={storeConversations}
+                orders={orders}
+                initialConversationId={deepLinkConversationId}
+                onClearInitialConversation={() => setDeepLinkConversationId(null)}
+                onNotify={notify}
+              />
+            ) : (
+              <section className="rounded-2xl border border-zinc-800 bg-[#141416] flex flex-col h-[580px] overflow-hidden">
+                <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between gap-3 bg-zinc-950/60">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center shrink-0">
+                      <ShieldCheck className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-white">
+                        Bailen Food Hub Admin Support
+                      </h3>
+                      <p className="text-[11px] text-zinc-400">
+                        {sellerStore.name} · Real-time direct admin messaging
+                      </p>
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-semibold">
+                    Live Support
+                  </span>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3 bg-[#0D0D0F]">
+                  {adminChatMessages.length === 0 ? (
+                    <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-2">
+                      <ShieldCheck className="w-9 h-9 text-zinc-600" />
+                      <p className="text-sm font-semibold text-zinc-200">
+                        Start a conversation with Admin
+                      </p>
+                      <p className="text-xs text-zinc-400 max-w-sm">
+                        Send a question regarding withdrawals, GCash cash-in verification, store approval, or delivery operations. Admin receives a real-time push alert immediately.
+                      </p>
+                    </div>
+                  ) : (
+                    adminChatMessages.map((msg) => {
+                      const isSeller = msg.senderRole === 'seller';
+                      return (
+                        <div
+                          key={msg.messageId}
+                          className={`flex ${isSeller ? 'justify-end' : 'justify-start'}`}
+                        >
+                          <div
+                            className={`max-w-[82%] rounded-2xl px-4 py-2.5 space-y-1 ${
+                              isSeller
+                                ? 'bg-[#991B1B] text-white rounded-br-sm'
+                                : 'bg-zinc-900 border border-zinc-800 text-zinc-100 rounded-bl-sm'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-3 text-[10px] opacity-80">
+                              <span className="font-semibold">
+                                {isSeller ? sellerStore.name : msg.senderName || 'Bailen Food Hub Admin'}
+                              </span>
+                              <span>{formatDateTime(msg.createdAt || msg.createdAtMs)}</span>
+                            </div>
+                            <p className="text-xs sm:text-sm leading-relaxed whitespace-pre-wrap">
+                              {msg.messageText}
+                            </p>
+                            {isSeller && (
+                              <p className="text-[10px] text-right opacity-75">
+                                {msg.readStatus === 'read' ? 'Seen by Admin' : 'Sent'}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={adminChatBottomRef} />
+                </div>
+
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (sendingAdminChat || !adminChatDraft.trim()) return;
+                    setSendingAdminChat(true);
+                    try {
+                      await sendSellerMessageToAdmin({
+                        storeId: sellerStore.storeId,
+                        storeName: sellerStore.name,
+                        storeLogoUrl: sellerStore.logoUrl,
+                        sellerUid: user.uid,
+                        sellerName: sellerStore.ownerName || user.displayName || 'Partner Seller',
+                        sellerEmail: sellerStore.ownerEmail || user.email || '',
+                        messageText: adminChatDraft,
+                      });
+                      setAdminChatDraft('');
+                    } catch (err) {
+                      notify(
+                        err instanceof Error ? err.message : 'Could not send message to Admin.',
+                        'err'
+                      );
+                    } finally {
+                      setSendingAdminChat(false);
+                    }
+                  }}
+                  className="p-3 sm:p-4 border-t border-zinc-800 bg-[#141416] flex items-end gap-2"
+                >
+                  <textarea
+                    rows={2}
+                    maxLength={1500}
+                    value={adminChatDraft}
+                    onChange={(e) => setAdminChatDraft(e.target.value)}
+                    placeholder="Write a message to Bailen Food Hub Admin..."
+                    className="flex-1 px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder:text-zinc-500 resize-none focus:outline-none focus:border-amber-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sendingAdminChat || !adminChatDraft.trim()}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-zinc-950 text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+                  >
+                    {sendingAdminChat ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Send className="w-4 h-4" />
+                    )}
+                    <span>{sendingAdminChat ? 'Sending...' : 'Send'}</span>
+                  </button>
+                </form>
+              </section>
+            )}
+          </div>
         )}
 
         {/* ==================== 5B. SELLER WALLET & WITHDRAWALS TAB ==================== */}
@@ -2179,18 +2410,25 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                       </p>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      {n.type === 'customer_message' && (
+                      {(n.type === 'customer_message' || n.type === 'seller_message') && (
                         <button
                           type="button"
                           onClick={() => {
                             if (!n.isRead) void markSellerNotificationRead(n.notificationId);
-                            if (n.conversationId) setDeepLinkConversationId(n.conversationId);
+                            if (n.type === 'seller_message' && n.senderRole === 'admin') {
+                              setMessagesChannelTab('admin');
+                            } else {
+                              setMessagesChannelTab('customers');
+                              if (n.conversationId) setDeepLinkConversationId(n.conversationId);
+                            }
                             setActiveTab('messages');
                           }}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#991B1B] hover:bg-[#7F1D1D] text-[11px] font-semibold text-white"
                         >
                           <MessageSquare className="w-3 h-3" />
-                          Reply
+                          {n.type === 'seller_message' && n.senderRole === 'admin'
+                            ? 'Open Admin Chat'
+                            : 'Reply'}
                         </button>
                       )}
                       {(n.actionTarget === 'featured_menu' ||

@@ -1277,23 +1277,26 @@ service cloud.firestore {
       return data.keys().hasOnly([
           'notificationId', 'dedupeKey', 'category', 'title', 'message',
           'customerName', 'customerId', 'orderId', 'orderNumber', 'riderName',
-          'previousStatus', 'newStatus', 'totalAmount', 'actionTarget',
-          'isRead', 'source', 'createdAt', 'updatedAt'
+          'previousStatus', 'newStatus', 'totalAmount',
+          'storeId', 'storeName', 'sellerName', 'sellerUid',
+          'applicationId', 'requestId', 'referenceNumber', 'conversationId',
+          'paymentMethod', 'messagePreview', 'recordStatus', 'eventTimestampMs',
+          'actionTarget', 'isRead', 'source', 'createdAt', 'updatedAt'
         ]) &&
         data.notificationId == notificationId &&
         isStringBetween(data.dedupeKey, 3, 160) &&
-        data.category in ['new_order', 'order_status', 'rider_update', 'customer_message'] &&
+        data.category in [
+          'new_order', 'order_status', 'rider_update', 'customer_message',
+          'store_registration', 'withdrawal_request', 'cash_in_verification', 'seller_message'
+        ] &&
         isStringBetween(data.title, 1, 140) &&
         isStringBetween(data.message, 1, 600) &&
-        isStr(data.customerName, 100) &&
-        isStr(data.customerId, 128) &&
-        isStr(data.orderId, 128) &&
-        isStr(data.orderNumber, 40) &&
-        isStr(data.riderName, 100) &&
-        isStr(data.previousStatus, 60) &&
-        isStr(data.newStatus, 60) &&
-        isNonNegNumber(data.totalAmount, 500000) &&
-        data.actionTarget in ['order', 'conversation'] &&
+        isNonNegNumber(data.totalAmount, 100000000) &&
+        data.actionTarget in [
+          'order', 'conversation', 'customer_conversation',
+          'store_registration', 'withdrawal_request', 'cash_in_verification',
+          'seller_conversation'
+        ] &&
         data.isRead is bool &&
         data.source in ['cloud_function', 'client_sync'] &&
         data.createdAt is timestamp &&
@@ -3073,38 +3076,114 @@ service cloud.firestore {
 
     // 18. Admin Notification History (Strict Admin-Only Real-Time Alert Inbox)
     match /admin_notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && isAdmin();
+      allow get, delete: if isAdmin();
       allow list: if isBootstrappedAdmin();
-      allow create, update: if isAdmin() &&
+      allow create: if isAdmin() &&
         isValidId(notificationId) &&
         isValidAdminNotification(incoming(), notificationId) &&
+        incoming().isRead == false &&
+        crNow() &&
+        upNow();
+      allow update: if isAdmin() &&
+        crSame() &&
+        upNow() &&
+        onlyChanged(['isRead', 'recordStatus', 'newStatus', 'updatedAt']) &&
+        incoming().isRead is bool;
+    }
+
+    // 18B. Admin Push Delivery Audit Logs (Cloud Function Write Only; Admin Read Only)
+    match /admin_notification_logs/{logId} {
+      allow get: if isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow write: if false;
+    }
+
+    // 18C. Seller-to-Admin Direct Support Conversations (Approved Store Owner + Admin Only)
+    match /seller_admin_conversations/{conversationId} {
+      allow get: if isVerifiedSignedIn() && (
+        isAdmin() ||
+        (resource == null && conversationId.matches('^conv_seller_[a-zA-Z0-9_-]+$')) ||
+        (resource != null && existing().sellerUid == request.auth.uid)
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.sellerUid == request.auth.uid
+      );
+      allow create, update: if isVerifiedSignedIn() &&
+        isValidId(conversationId) &&
+        incoming().keys().hasOnly([
+          'conversationId', 'storeId', 'storeName', 'storeLogoUrl',
+          'sellerUid', 'sellerName', 'sellerEmail',
+          'lastMessage', 'lastMessageSenderUid', 'lastMessageSenderRole',
+          'lastMessageAt', 'lastMessageAtMs',
+          'unreadAdminCount', 'unreadSellerCount', 'status',
+          'createdAt', 'updatedAt'
+        ]) &&
+        incoming().conversationId == conversationId &&
+        conversationId == 'conv_seller_' + incoming().storeId &&
+        isStringBetween(incoming().storeName, 1, 100) &&
+        isStringBetween(incoming().sellerName, 1, 100) &&
+        isStr(incoming().lastMessage, 400) &&
+        incoming().lastMessageSenderRole in ['seller', 'admin'] &&
+        incoming().lastMessageAt is timestamp &&
+        isNonNegInt(incoming().unreadAdminCount, 100000) &&
+        isNonNegInt(incoming().unreadSellerCount, 100000) &&
+        incoming().status in ['open', 'resolved'] &&
         upNow() && (
+          isAdmin() ||
+          (incoming().sellerUid == request.auth.uid && isApprovedActiveStoreOwner(incoming().storeId))
+        ) && (
           resource == null
-            ? (
-                incoming().isRead == false &&
-                crNow()
-              )
+            ? crNow()
             : (
-                incoming().notificationId == existing().notificationId &&
-                incoming().dedupeKey == existing().dedupeKey &&
-                incoming().category == existing().category &&
-                incoming().title == existing().title &&
-                incoming().message == existing().message &&
-                incoming().customerName == existing().customerName &&
-                incoming().customerId == existing().customerId &&
-                incoming().orderId == existing().orderId &&
-                incoming().orderNumber == existing().orderNumber &&
-                incoming().riderName == existing().riderName &&
-                incoming().previousStatus == existing().previousStatus &&
-                incoming().newStatus == existing().newStatus &&
-                incoming().totalAmount == existing().totalAmount &&
-                incoming().actionTarget == existing().actionTarget &&
-                incoming().source == existing().source &&
                 crSame() &&
-                onlyChanged(['isRead', 'updatedAt'])
+                incoming().conversationId == existing().conversationId &&
+                incoming().storeId == existing().storeId &&
+                incoming().sellerUid == existing().sellerUid
               )
         );
-      allow delete: if isAdmin() && isValidId(notificationId);
+      allow delete: if false;
+    }
+
+    // 18D. Seller-to-Admin Direct Support Messages (Approved Store Owner + Admin Only)
+    match /seller_admin_messages/{messageId} {
+      allow get: if isVerifiedSignedIn() && (
+        isAdmin() ||
+        (resource != null && existing().sellerUid == request.auth.uid)
+      );
+      allow list: if isVerifiedSignedIn() && (
+        isBootstrappedAdmin() ||
+        resource.data.sellerUid == request.auth.uid
+      );
+      allow create: if isVerifiedSignedIn() &&
+        isValidId(messageId) &&
+        incoming().keys().hasOnly([
+          'messageId', 'conversationId', 'storeId', 'storeName',
+          'sellerUid', 'sellerName', 'senderUid', 'senderName',
+          'senderRole', 'messageText', 'readStatus',
+          'createdAt', 'createdAtMs'
+        ]) &&
+        incoming().messageId == messageId &&
+        incoming().conversationId == 'conv_seller_' + incoming().storeId &&
+        incoming().senderUid == request.auth.uid &&
+        incoming().senderRole in ['seller', 'admin'] &&
+        isStringBetween(incoming().messageText, 1, 1500) &&
+        incoming().readStatus == 'sent' &&
+        crNow() && (
+          (incoming().senderRole == 'admin' && isAdmin()) ||
+          (
+            incoming().senderRole == 'seller' &&
+            incoming().sellerUid == request.auth.uid &&
+            isApprovedActiveStoreOwner(incoming().storeId)
+          )
+        );
+      allow update: if isVerifiedSignedIn() &&
+        onlyChanged(['readStatus']) &&
+        incoming().readStatus == 'read' && (
+          (existing().senderRole == 'seller' && isAdmin()) ||
+          (existing().senderRole == 'admin' && existing().sellerUid == request.auth.uid)
+        );
+      allow delete: if false;
     }
 
     // 19. Atomic Receipt Number Counter (Admin-Only Monotonic Increment, No Reset/Delete)

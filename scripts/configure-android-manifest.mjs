@@ -84,8 +84,15 @@ if (!manifest.includes('com.google.firebase.messaging.default_notification_chann
   );
 }
 
+if (!manifest.includes('android:launchMode=')) {
+  manifest = manifest.replace(
+    /<activity\b(?![^>]*android:launchMode=)/,
+    '<activity\n            android:launchMode="singleTask"'
+  );
+}
+
 fs.writeFileSync(manifestPath, manifest, 'utf8');
-console.log('Updated AndroidManifest.xml with location, notification, install-packages, and navigation permissions.');
+console.log('Updated AndroidManifest.xml with location, notification, install-packages, singleTask launchMode, and navigation permissions.');
 
 // 1b. Ensure res/xml/file_paths.xml exposes updates/ in cache and files dirs for FileProvider APK installs
 const xmlDir = path.join(resDir, 'xml');
