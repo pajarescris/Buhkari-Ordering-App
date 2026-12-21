@@ -46,7 +46,7 @@ const config: CapacitorConfig = {
   webDir: 'dist',
   android: {
     allowMixedContent: false,
-    backgroundColor: '#141416',
+    backgroundColor: isRiderTarget ? '#070709' : isAdminTarget ? '#060608' : '#141416',
   },
   server: {
     androidScheme: 'https',

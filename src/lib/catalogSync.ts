@@ -6,9 +6,12 @@ import {
   getDocFromServer,
   getDocs,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
+  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { apiRequest, isNativeBundledApp } from './api';
@@ -24,6 +27,25 @@ import {
   type MenuItem,
 } from '../types';
 
+export const PERMANENT_ALL_CATEGORY_ID = 'cat_all';
+
+export function normalizeCategoryNameKey(name?: string | null): string {
+  return String(name || '')
+    .trim()
+    .toLowerCase();
+}
+
+export function isPermanentAllCategory(
+  cat?: Pick<MenuCategoryItem, 'id' | 'name' | 'isPermanent'> | null
+): boolean {
+  if (!cat) return false;
+  return (
+    cat.id === PERMANENT_ALL_CATEGORY_ID ||
+    Boolean(cat.isPermanent) ||
+    normalizeCategoryNameKey(cat.name) === 'all'
+  );
+}
+
 export function categoryNameToId(name: string): string {
   const slug = name
     .trim()
@@ -33,12 +55,71 @@ export function categoryNameToId(name: string): string {
   return `cat_${slug || Date.now().toString(36)}`.slice(0, 80);
 }
 
+export function resolveDishCategory(
+  dish: { categoryId?: string; category?: string },
+  categories: MenuCategoryItem[]
+): MenuCategoryItem | null {
+  if (!Array.isArray(categories) || categories.length === 0) return null;
+  const rawId = String(dish.categoryId || '').trim();
+  if (rawId) {
+    const byId = categories.find((c) => c.id === rawId);
+    if (byId) return byId;
+  }
+  const key = normalizeCategoryNameKey(dish.category);
+  if (key) {
+    const byName = categories.find((c) => normalizeCategoryNameKey(c.name) === key);
+    if (byName) return byName;
+  }
+  return null;
+}
+
+export function resolveDishCategoryId(
+  dish: { categoryId?: string; category?: string },
+  categories: MenuCategoryItem[]
+): string {
+  const matched = resolveDishCategory(dish, categories);
+  if (matched) return matched.id;
+  const rawId = String(dish.categoryId || '').trim();
+  if (rawId) return rawId;
+  return dish.category ? categoryNameToId(dish.category) : '';
+}
+
+export function dishMatchesCategory(
+  dish: { categoryId?: string; category?: string },
+  category: MenuCategoryItem,
+  allCategories?: MenuCategoryItem[]
+): boolean {
+  if (isPermanentAllCategory(category)) return true;
+  const rawId = String(dish.categoryId || '').trim();
+  if (rawId) {
+    if (rawId === category.id) return true;
+    // If dish explicitly points to another known category ID, don't fallback-match by stale name
+    if (allCategories && allCategories.some((c) => c.id === rawId)) {
+      return false;
+    }
+  }
+  return normalizeCategoryNameKey(dish.category) === normalizeCategoryNameKey(category.name);
+}
+
+export function getDishDisplayCategoryName(
+  dish: { categoryId?: string; category?: string },
+  categories: MenuCategoryItem[]
+): string {
+  const matched = resolveDishCategory(dish, categories);
+  if (matched && !isPermanentAllCategory(matched)) {
+    return matched.name;
+  }
+  return String(dish.category || '').trim();
+}
+
 export function getDefaultCategoryItems(): MenuCategoryItem[] {
   return MENU_CATEGORIES.map((name, idx) => ({
     id: categoryNameToId(name),
     name,
     sortOrder: (idx + 1) * 10,
     isActive: true,
+    imageUrl: '',
+    isPermanent: false,
     createdAt: null,
     updatedAt: null,
   }));
@@ -47,13 +128,16 @@ export function getDefaultCategoryItems(): MenuCategoryItem[] {
 export function normalizeFirestoreMenuItem(id: string, raw: Record<string, unknown>): MenuItem {
   const sortOrder = Number(raw.sortOrder ?? 10);
   const featuredSortOrder = Number(raw.featuredSortOrder ?? sortOrder ?? 10);
+  const category = String(raw.category || 'Bukhari');
+  const rawCatId = typeof raw.categoryId === 'string' ? raw.categoryId.trim() : '';
   return {
     id: String(raw.id || id),
     createdBy: 'admin',
     storeId: FLAGSHIP_STORE_ID,
     storeName: String(raw.storeName || FLAGSHIP_STORE_NAME),
     name: String(raw.name || ''),
-    category: String(raw.category || 'Bukhari'),
+    category,
+    ...(rawCatId ? { categoryId: rawCatId } : {}),
     description: String(raw.description || ''),
     price: Number(raw.price ?? 0),
     servingSize: String(raw.servingSize || 'Good for 1'),
@@ -72,11 +156,19 @@ export function normalizeFirestoreMenuItem(id: string, raw: Record<string, unkno
 }
 
 function normalizeFirestoreCategory(id: string, raw: Record<string, unknown>): MenuCategoryItem {
+  const catId = String(raw.id || id);
+  const name = String(raw.name || '');
+  const permanent =
+    catId === PERMANENT_ALL_CATEGORY_ID ||
+    Boolean(raw.isPermanent) ||
+    normalizeCategoryNameKey(name) === 'all';
   return {
-    id: String(raw.id || id),
-    name: String(raw.name || ''),
-    sortOrder: Number(raw.sortOrder ?? 100),
-    isActive: Boolean(raw.isActive ?? true),
+    id: catId,
+    name: permanent ? 'All' : name,
+    sortOrder: permanent ? 0 : Number(raw.sortOrder ?? 100),
+    isActive: permanent ? true : Boolean(raw.isActive ?? true),
+    imageUrl: typeof raw.imageUrl === 'string' ? raw.imageUrl.trim() : '',
+    isPermanent: permanent,
     createdAt: (raw.createdAt as MenuCategoryItem['createdAt']) ?? null,
     updatedAt: (raw.updatedAt as MenuCategoryItem['updatedAt']) ?? null,
   };
@@ -146,6 +238,30 @@ export function subscribeToLiveMenuItems(
   );
 }
 
+export function subscribeToAllCategories(
+  onUpdate: (categories: MenuCategoryItem[], hasDocs: boolean) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'menuCategories'),
+    (snap) => {
+      if (snap.empty) {
+        onUpdate([], false);
+        return;
+      }
+      const items = snap.docs
+        .map((d) => normalizeFirestoreCategory(d.id, d.data() as Record<string, unknown>))
+        .filter((c) => c.name.trim().length >= 2)
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+      onUpdate(items, true);
+    },
+    (err) => {
+      console.warn('Firestore all menuCategories real-time listener warning:', err);
+      onError?.(err);
+    }
+  );
+}
+
 export function subscribeToLiveCategories(
   onUpdate: (categories: MenuCategoryItem[], hasDocs: boolean) => void,
   onError?: (err: unknown) => void
@@ -159,9 +275,9 @@ export function subscribeToLiveCategories(
       }
       const items = snap.docs
         .map((d) => normalizeFirestoreCategory(d.id, d.data() as Record<string, unknown>))
-        .filter((c) => c.name.trim().length >= 2 && c.isActive)
+        .filter((c) => c.name.trim().length >= 2 && c.isActive && !isPermanentAllCategory(c))
         .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
-      onUpdate(items.length > 0 ? items : getDefaultCategoryItems(), true);
+      onUpdate(items, true);
     },
     (err) => {
       console.warn('Firestore menuCategories real-time listener warning:', err);
@@ -199,17 +315,20 @@ export async function saveMenuItemToFirestore(item: MenuItem): Promise<void> {
   const path = `menuItems/${item.id}`;
   const docRef = doc(db, 'menuItems', item.id);
   const cleanCategory = sanitizeStr(item.category, 40);
+  const resolvedCategory = cleanCategory.length >= 2 ? cleanCategory : 'Bukhari';
+  const cleanCategoryId = sanitizeStr(item.categoryId || '', 128);
   const safeSortOrder = Math.max(0, Math.min(10000, Math.floor(Number(item.sortOrder ?? 10))));
   const safeFeaturedOrder = Math.max(
     0,
     Math.min(10000, Math.floor(Number(item.featuredSortOrder ?? safeSortOrder)))
   );
-  const mutableFields = {
+  const mutableFields: Record<string, unknown> = {
     createdBy: 'admin' as const,
     storeId: FLAGSHIP_STORE_ID,
     storeName: FLAGSHIP_STORE_NAME,
     name: sanitizeStr(item.name, 100),
-    category: cleanCategory.length >= 2 ? cleanCategory : 'Bukhari',
+    category: resolvedCategory,
+    ...(cleanCategoryId ? { categoryId: cleanCategoryId } : {}),
     description: sanitizeStr(item.description, 300),
     price: Number(Number(item.price).toFixed(2)),
     servingSize: sanitizeStr(item.servingSize || 'Good for 1', 60) || 'Good for 1',
@@ -311,18 +430,472 @@ export async function seedDefaultCategoriesIfEmpty(): Promise<void> {
     const existingSnap = await getDocs(collection(db, 'menuCategories'));
     if (!existingSnap.empty) return;
     const defaults = getDefaultCategoryItems();
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'menuCategories', PERMANENT_ALL_CATEGORY_ID), {
+      id: PERMANENT_ALL_CATEGORY_ID,
+      name: 'All',
+      sortOrder: 0,
+      isActive: true,
+      imageUrl: '',
+      isPermanent: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
     for (const cat of defaults) {
-      await setDoc(doc(db, 'menuCategories', cat.id), {
+      batch.set(doc(db, 'menuCategories', cat.id), {
         id: cat.id,
         name: cat.name,
         sortOrder: cat.sortOrder,
         isActive: true,
+        imageUrl: '',
+        isPermanent: false,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     }
+    await batch.commit();
   } catch (err) {
     console.warn('Firestore default categories seed note:', err);
+  }
+}
+
+export async function migrateCategoriesFromDishes(params?: {
+  menuItems?: MenuItem[];
+  extraCategoryNames?: string[];
+}): Promise<{ createdCount: number; linkedDishesCount: number }> {
+  let createdCount = 0;
+  let linkedDishesCount = 0;
+  try {
+    const existingSnap = await getDocs(collection(db, 'menuCategories'));
+    const existing = existingSnap.docs.map((d) =>
+      normalizeFirestoreCategory(d.id, d.data() as Record<string, unknown>)
+    );
+    const seenKeys = new Set(existing.map((c) => normalizeCategoryNameKey(c.name)));
+    let maxSort = existing.reduce((m, c) => Math.max(m, isPermanentAllCategory(c) ? 0 : c.sortOrder), 0);
+
+    const batch = writeBatch(db);
+    let batchOps = 0;
+
+    if (!existing.some((c) => c.id === PERMANENT_ALL_CATEGORY_ID)) {
+      batch.set(doc(db, 'menuCategories', PERMANENT_ALL_CATEGORY_ID), {
+        id: PERMANENT_ALL_CATEGORY_ID,
+        name: 'All',
+        sortOrder: 0,
+        isActive: true,
+        imageUrl: '',
+        isPermanent: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      seenKeys.add('all');
+      batchOps += 1;
+    }
+
+    const candidateNames: string[] = [];
+    if (existing.filter((c) => !isPermanentAllCategory(c)).length === 0) {
+      candidateNames.push(...MENU_CATEGORIES);
+    }
+    if (params?.menuItems) {
+      for (const item of params.menuItems) {
+        if (item.category) candidateNames.push(item.category);
+      }
+    }
+    if (params?.extraCategoryNames) {
+      candidateNames.push(...params.extraCategoryNames);
+    }
+
+    const allKnownCategories = [...existing];
+    for (const rawName of candidateNames) {
+      const cleaned = sanitizeStr(rawName, 40);
+      const key = normalizeCategoryNameKey(cleaned);
+      if (cleaned.length < 2 || !key || key === 'all' || key === 'uncategorized' || seenKeys.has(key)) {
+        continue;
+      }
+      seenKeys.add(key);
+      maxSort += 10;
+      const baseId = categoryNameToId(cleaned);
+      const id = allKnownCategories.some((c) => c.id === baseId)
+        ? `${baseId.slice(0, 60)}_${Math.random().toString(36).slice(2, 6)}`
+        : baseId;
+      const newCat: MenuCategoryItem = {
+        id,
+        name: cleaned,
+        sortOrder: Math.min(1000, maxSort),
+        isActive: true,
+        imageUrl: '',
+        isPermanent: false,
+        createdAt: null,
+        updatedAt: null,
+      };
+      allKnownCategories.push(newCat);
+      batch.set(doc(db, 'menuCategories', id), {
+        id,
+        name: cleaned,
+        sortOrder: newCat.sortOrder,
+        isActive: true,
+        imageUrl: '',
+        isPermanent: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      createdCount += 1;
+      batchOps += 1;
+    }
+
+    if (batchOps > 0) {
+      await batch.commit();
+    }
+
+    // Link existing menuItems, featuredDishes, and products that lack categoryId to matching category IDs
+    const collectionsToLink: Array<'menuItems' | 'featuredDishes' | 'products'> = [
+      'menuItems',
+      'featuredDishes',
+      'products',
+    ];
+    for (const colName of collectionsToLink) {
+      const snap = await getDocs(collection(db, colName));
+      let linkBatch = writeBatch(db);
+      let linkOps = 0;
+      for (const d of snap.docs) {
+        const data = d.data() as Record<string, unknown>;
+        const existingCatId = String(data.categoryId || '').trim();
+        const existingCatName = String(data.category || '').trim();
+        if (existingCatId && allKnownCategories.some((c) => c.id === existingCatId)) {
+          continue;
+        }
+        const matched = resolveDishCategory({ categoryId: existingCatId, category: existingCatName }, allKnownCategories);
+        if (matched && !isPermanentAllCategory(matched)) {
+          linkBatch.update(d.ref, {
+            categoryId: matched.id,
+            category: matched.name,
+            updatedAt: serverTimestamp(),
+          });
+          linkedDishesCount += 1;
+          linkOps += 1;
+          if (linkOps >= 380) {
+            await linkBatch.commit();
+            linkBatch = writeBatch(db);
+            linkOps = 0;
+          }
+        }
+      }
+      if (linkOps > 0) {
+        await linkBatch.commit();
+      }
+    }
+  } catch (err) {
+    console.warn('Category migration note:', err);
+  }
+  return { createdCount, linkedDishesCount };
+}
+
+async function commitDocUpdatesInChunks(
+  ops: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }>
+): Promise<void> {
+  if (ops.length === 0) return;
+  for (let i = 0; i < ops.length; i += 380) {
+    const chunk = ops.slice(i, i + 380);
+    const batch = writeBatch(db);
+    for (const item of chunk) {
+      batch.update(item.ref, item.data);
+    }
+    await batch.commit();
+  }
+}
+
+export async function createMenuCategoryInFirestore(params: {
+  name: string;
+  sortOrder?: number;
+  isActive?: boolean;
+  imageUrl?: string;
+}): Promise<MenuCategoryItem> {
+  const cleaned = sanitizeStr(params.name, 40);
+  const key = normalizeCategoryNameKey(cleaned);
+  if (cleaned.length < 2) {
+    throw new Error('Category name must be at least 2 characters.');
+  }
+  if (key === 'all') {
+    throw new Error('"All" is already the permanent default filter category.');
+  }
+
+  const existingSnap = await getDocs(collection(db, 'menuCategories'));
+  const existing = existingSnap.docs.map((d) =>
+    normalizeFirestoreCategory(d.id, d.data() as Record<string, unknown>)
+  );
+
+  const duplicate = existing.find((c) => normalizeCategoryNameKey(c.name) === key);
+  if (duplicate) {
+    throw new Error(`Category "${duplicate.name}" already exists.`);
+  }
+
+  const baseId = categoryNameToId(cleaned);
+  const id = existing.some((c) => c.id === baseId)
+    ? `${baseId.slice(0, 60)}_${Date.now().toString(36).slice(-4)}_${Math.random().toString(36).slice(2, 5)}`
+    : baseId;
+
+  const maxSort = existing.reduce((m, c) => Math.max(m, isPermanentAllCategory(c) ? 0 : c.sortOrder), 0);
+  const safeOrder = Math.max(
+    1,
+    Math.min(1000, Math.floor(params.sortOrder ?? maxSort + 10))
+  );
+  const cleanImageUrl = sanitizeStr(params.imageUrl || '', 500);
+  const isActive = params.isActive !== false;
+
+  const path = `menuCategories/${id}`;
+  try {
+    await setDoc(doc(db, 'menuCategories', id), {
+      id,
+      name: cleaned,
+      sortOrder: safeOrder,
+      isActive,
+      imageUrl: cleanImageUrl,
+      isPermanent: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      id,
+      name: cleaned,
+      sortOrder: safeOrder,
+      isActive,
+      imageUrl: cleanImageUrl,
+      isPermanent: false,
+      createdAt: null,
+      updatedAt: null,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateMenuCategoryInFirestore(params: {
+  category: MenuCategoryItem;
+  name: string;
+  sortOrder?: number;
+  isActive?: boolean;
+  imageUrl?: string;
+}): Promise<{ updatedDishesCount: number }> {
+  const { category } = params;
+  if (isPermanentAllCategory(category)) {
+    throw new Error('"All" is the permanent default category and cannot be edited or hidden.');
+  }
+
+  const cleaned = sanitizeStr(params.name, 40);
+  const key = normalizeCategoryNameKey(cleaned);
+  if (cleaned.length < 2) {
+    throw new Error('Category name must be at least 2 characters.');
+  }
+  if (key === 'all') {
+    throw new Error('"All" is reserved for the permanent default category.');
+  }
+
+  const existingSnap = await getDocs(collection(db, 'menuCategories'));
+  const existing = existingSnap.docs.map((d) =>
+    normalizeFirestoreCategory(d.id, d.data() as Record<string, unknown>)
+  );
+
+  const duplicate = existing.find(
+    (c) => c.id !== category.id && normalizeCategoryNameKey(c.name) === key
+  );
+  if (duplicate) {
+    throw new Error(`Another category named "${duplicate.name}" already exists.`);
+  }
+
+  const safeOrder = Math.max(
+    1,
+    Math.min(1000, Math.floor(params.sortOrder ?? category.sortOrder ?? 10))
+  );
+  const isActive = params.isActive !== undefined ? Boolean(params.isActive) : category.isActive;
+  const cleanImageUrl = sanitizeStr(
+    params.imageUrl !== undefined ? params.imageUrl : category.imageUrl || '',
+    500
+  );
+
+  const path = `menuCategories/${category.id}`;
+  const docRef = doc(db, 'menuCategories', category.id);
+  try {
+    const snap = await getDoc(docRef);
+    if (snap.exists()) {
+      await updateDoc(docRef, {
+        name: cleaned,
+        sortOrder: safeOrder,
+        isActive,
+        imageUrl: cleanImageUrl,
+        isPermanent: false,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(docRef, {
+        id: category.id,
+        name: cleaned,
+        sortOrder: safeOrder,
+        isActive,
+        imageUrl: cleanImageUrl,
+        isPermanent: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // Keep all existing dish assignments linked to this stable category ID and sync display name
+    const prevKey = normalizeCategoryNameKey(category.name);
+    const updateOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+    const targetCols: Array<'menuItems' | 'featuredDishes' | 'products'> = [
+      'menuItems',
+      'featuredDishes',
+      'products',
+    ];
+    for (const colName of targetCols) {
+      const colSnap = await getDocs(collection(db, colName));
+      for (const d of colSnap.docs) {
+        const data = d.data() as Record<string, unknown>;
+        const dCatId = String(data.categoryId || '').trim();
+        const dCatKey = normalizeCategoryNameKey(String(data.category || ''));
+        const matchesById = dCatId === category.id;
+        const matchesByLegacyName = !dCatId && prevKey && dCatKey === prevKey;
+        if (matchesById || matchesByLegacyName) {
+          if (dCatId !== category.id || String(data.category || '') !== cleaned) {
+            updateOps.push({
+              ref: d.ref,
+              data: {
+                categoryId: category.id,
+                category: cleaned,
+                updatedAt: serverTimestamp(),
+              },
+            });
+          }
+        }
+      }
+    }
+    await commitDocUpdatesInChunks(updateOps);
+    return { updatedDishesCount: updateOps.length };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function toggleMenuCategoryVisibilityInFirestore(
+  category: MenuCategoryItem,
+  nextActive: boolean
+): Promise<void> {
+  if (isPermanentAllCategory(category)) {
+    throw new Error('"All" is permanent and cannot be hidden or deactivated.');
+  }
+  const path = `menuCategories/${category.id}`;
+  try {
+    await updateDoc(doc(db, 'menuCategories', category.id), {
+      isActive: Boolean(nextActive),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function reorderMenuCategoriesInFirestore(
+  orderedCategories: MenuCategoryItem[]
+): Promise<void> {
+  const cleanOrdered = orderedCategories.filter((c) => !isPermanentAllCategory(c));
+  const ops = cleanOrdered.map((cat, idx) => ({
+    ref: doc(db, 'menuCategories', cat.id),
+    data: {
+      sortOrder: Math.min(1000, (idx + 1) * 10),
+      updatedAt: serverTimestamp(),
+    },
+  }));
+  try {
+    await commitDocUpdatesInChunks(ops);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'menuCategories');
+  }
+}
+
+export async function assignDishCategoryInFirestore(params: {
+  collectionName: 'menuItems' | 'products' | 'featuredDishes';
+  docId: string;
+  category: MenuCategoryItem;
+}): Promise<void> {
+  const { collectionName, docId, category } = params;
+  if (isPermanentAllCategory(category)) {
+    throw new Error('Select a specific food category rather than "All".');
+  }
+  const path = `${collectionName}/${docId}`;
+  try {
+    await updateDoc(doc(db, collectionName, docId), {
+      categoryId: category.id,
+      category: category.name,
+      updatedAt: serverTimestamp(),
+    });
+
+    // If Admin reassigns a partner product, also sync any mirror entries in featuredDishes
+    if (collectionName === 'products') {
+      const fSnap = await getDocs(
+        query(collection(db, 'featuredDishes'), where('productId', '==', docId))
+      );
+      if (!fSnap.empty) {
+        const ops = fSnap.docs.map((d) => ({
+          ref: d.ref,
+          data: {
+            categoryId: category.id,
+            category: category.name,
+            updatedAt: serverTimestamp(),
+          },
+        }));
+        await commitDocUpdatesInChunks(ops);
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function reassignAndDeleteMenuCategoryInFirestore(params: {
+  category: MenuCategoryItem;
+  targetCategory: MenuCategoryItem | null;
+}): Promise<{ reassignedCount: number }> {
+  const { category, targetCategory } = params;
+  if (isPermanentAllCategory(category)) {
+    throw new Error('"All" is the permanent default category and cannot be deleted.');
+  }
+  if (targetCategory && targetCategory.id === category.id) {
+    throw new Error('Please choose a different destination category for existing dishes.');
+  }
+
+  const nextCategoryId = targetCategory ? targetCategory.id : '';
+  const nextCategoryName = targetCategory ? targetCategory.name : 'Uncategorized';
+  const catKey = normalizeCategoryNameKey(category.name);
+
+  try {
+    const updateOps: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+    const targetCols: Array<'menuItems' | 'featuredDishes' | 'products'> = [
+      'menuItems',
+      'featuredDishes',
+      'products',
+    ];
+    for (const colName of targetCols) {
+      const snap = await getDocs(collection(db, colName));
+      for (const d of snap.docs) {
+        const data = d.data() as Record<string, unknown>;
+        const dCatId = String(data.categoryId || '').trim();
+        const dCatKey = normalizeCategoryNameKey(String(data.category || ''));
+        if (dCatId === category.id || (!dCatId && catKey && dCatKey === catKey)) {
+          updateOps.push({
+            ref: d.ref,
+            data: {
+              categoryId: nextCategoryId,
+              category: nextCategoryName,
+              updatedAt: serverTimestamp(),
+            },
+          });
+        }
+      }
+    }
+
+    await commitDocUpdatesInChunks(updateOps);
+    await deleteDoc(doc(db, 'menuCategories', category.id));
+    return { reassignedCount: updateOps.length };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `menuCategories/${category.id}`);
   }
 }
 
@@ -334,10 +907,13 @@ export async function saveCategoryToFirestore(
   if (cleaned.length < 2) {
     throw new Error('Category name must be at least 2 characters.');
   }
+  if (normalizeCategoryNameKey(cleaned) === 'all') {
+    throw new Error('"All" is reserved as the permanent default category.');
+  }
   const id = categoryNameToId(cleaned);
   const path = `menuCategories/${id}`;
   const docRef = doc(db, 'menuCategories', id);
-  const safeOrder = Math.max(0, Math.min(1000, Math.floor(sortOrder)));
+  const safeOrder = Math.max(1, Math.min(1000, Math.floor(sortOrder)));
   try {
     const existing = await getDoc(docRef);
     if (existing.exists()) {
@@ -353,17 +929,31 @@ export async function saveCategoryToFirestore(
         name: cleaned,
         sortOrder: safeOrder,
         isActive: true,
+        imageUrl: '',
+        isPermanent: false,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     }
-    return { id, name: cleaned, sortOrder: safeOrder, isActive: true, createdAt: null, updatedAt: null };
+    return {
+      id,
+      name: cleaned,
+      sortOrder: safeOrder,
+      isActive: true,
+      imageUrl: '',
+      isPermanent: false,
+      createdAt: null,
+      updatedAt: null,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
 export async function deleteCategoryFromFirestore(categoryId: string): Promise<void> {
+  if (categoryId === PERMANENT_ALL_CATEGORY_ID) {
+    throw new Error('"All" is permanent and cannot be deleted.');
+  }
   const path = `menuCategories/${categoryId}`;
   try {
     await deleteDoc(doc(db, 'menuCategories', categoryId));

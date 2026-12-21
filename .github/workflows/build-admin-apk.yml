@@ -265,13 +265,17 @@ jobs:
           APK_FILE=$(ls -1 apk-output/*.apk | head -n 1)
           BUILD_TOOLS=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
 
-          BADGING_OUT=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK_FILE" | head -n 3)
+          BADGING_OUT=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK_FILE" | head -n 20)
           if ! echo "$BADGING_OUT" | grep -q "package: name='${PKG}'"; then
             echo "::error::APK package ID does not match ${PKG}: $BADGING_OUT"
             exit 1
           fi
           if ! echo "$BADGING_OUT" | grep -q "versionCode='${GITHUB_RUN_NUMBER}'"; then
             echo "::error::APK versionCode does not match ${GITHUB_RUN_NUMBER}: $BADGING_OUT"
+            exit 1
+          fi
+          if ! echo "$BADGING_OUT" | grep -q "application-label:'Bailen Food Hub Admin'"; then
+            echo "::error::APK application-label does not match 'Bailen Food Hub Admin': $BADGING_OUT"
             exit 1
           fi
 

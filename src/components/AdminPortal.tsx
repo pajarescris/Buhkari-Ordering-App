@@ -63,13 +63,17 @@ import {
   resolveBailenBarangayId,
 } from '../lib/bailen';
 import {
-  deleteCategoryFromFirestore,
+  createMenuCategoryInFirestore,
   deleteMenuItemFromFirestore,
+  getDishDisplayCategoryName,
+  isPermanentAllCategory,
   migrateLegacyUploadedDishPhotos,
+  reassignAndDeleteMenuCategoryInFirestore,
   reorderAdminFeaturedDishes,
-  saveCategoryToFirestore,
+  resolveDishCategoryId,
   saveMenuItemToFirestore,
   seedDefaultCategoriesIfEmpty,
+  subscribeToAllCategories,
   syncMenuItemsToFirestoreIfNeeded,
   updateAdminMenuItemFields,
   uploadMenuDishPhoto,
@@ -169,7 +173,7 @@ import { AdminReceiptHistory } from './AdminReceiptHistory';
 import { AdminStoreManagementPanel } from './AdminStoreManagementPanel';
 import { AdminSellerWalletPanel, type AdminWalletSubTab } from './AdminSellerWalletPanel';
 import { AdminCommissionPanel } from './AdminCommissionPanel';
-import { AdminFeaturedMenuPanel } from './AdminFeaturedMenuPanel';
+import { AdminFeaturedMenuPanel, type AdminFeaturedSubTab } from './AdminFeaturedMenuPanel';
 import { AdminPromoManagementPanel } from './AdminPromoManagementPanel';
 import { AdminDeliveryCoveragePanel } from './AdminDeliveryCoveragePanel';
 import {
@@ -230,10 +234,24 @@ export function AdminPortal({
     () => (Array.isArray(rawMenuItems) ? rawMenuItems : []),
     [rawMenuItems]
   );
-  const categories = useMemo(
-    () => (Array.isArray(rawCategories) && rawCategories.length > 0 ? rawCategories : []),
-    [rawCategories]
-  );
+  const [allAdminCategories, setAllAdminCategories] = useState<MenuCategoryItem[]>([]);
+  useEffect(() => {
+    const unsub = subscribeToAllCategories((list) => setAllAdminCategories(list));
+    return unsub;
+  }, []);
+
+  const categories = useMemo(() => {
+    const source =
+      allAdminCategories.length > 0
+        ? allAdminCategories
+        : Array.isArray(rawCategories)
+        ? rawCategories
+        : [];
+    return source
+      .filter((c) => !isPermanentAllCategory(c))
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+  }, [allAdminCategories, rawCategories]);
+
   const categoryOptions = useMemo(() => {
     const names = categories.map((c) => c.name);
     const merged = Array.from(new Set([...(names.length > 0 ? names : MENU_CATEGORIES)]));
@@ -252,6 +270,8 @@ export function AdminPortal({
   } = useAuth();
   const adminOnlyApp = isAdminOnlyBuild();
   const [activeTab, setActiveTab] = useState<AdminTab>('orders');
+  const [featuredMenuInitialSubTab, setFeaturedMenuInitialSubTab] =
+    useState<AdminFeaturedSubTab>('subscriptions');
   const [pendingLaunchMode, setPendingLaunchMode] = useState<
     'pre_launch' | 'official_launch' | null
   >(null);
@@ -1812,6 +1832,10 @@ export function AdminPortal({
       notify('Enter a category name of at least 2 characters.', 'error');
       return;
     }
+    if (cleaned.toLowerCase() === 'all') {
+      notify('"All" is already the permanent default filter category.', 'error');
+      return;
+    }
     if (categoryOptions.some((c) => c.toLowerCase() === cleaned.toLowerCase())) {
       notify(`Category "${cleaned}" already exists.`, 'error');
       return;
@@ -1819,10 +1843,12 @@ export function AdminPortal({
     setSavingCategory(true);
     try {
       await seedDefaultCategoriesIfEmpty();
-      const nextSort = (categories.length + 1) * 10;
-      await saveCategoryToFirestore(cleaned, nextSort);
+      const created = await createMenuCategoryInFirestore({
+        name: cleaned,
+        isActive: true,
+      });
       setNewCategoryName('');
-      notify(`Added category "${cleaned}" — live on Customer Page now.`);
+      notify(`Added category "${created.name}" — live on Customer App & Seller Dashboard now.`);
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
@@ -1831,14 +1857,32 @@ export function AdminPortal({
   };
 
   const handleDeleteCategory = async (cat: MenuCategoryItem) => {
+    if (isPermanentAllCategory(cat)) {
+      notify('"All" is the permanent default category and cannot be deleted.', 'error');
+      return;
+    }
     setBusyId(cat.id);
     try {
-      await deleteCategoryFromFirestore(cat.id);
+      const targetCategory = categories.find((c) => c.id !== cat.id) || null;
+      const { reassignedCount } = await reassignAndDeleteMenuCategoryInFirestore({
+        category: cat,
+        targetCategory,
+      });
       if (menuForm.category === cat.name) {
-        const remaining = categoryOptions.find((c) => c !== cat.name) || 'Bukhari';
-        setMenuForm((f) => ({ ...f, category: remaining }));
+        setMenuForm((f) => ({
+          ...f,
+          category: targetCategory ? targetCategory.name : 'Uncategorized',
+        }));
       }
-      notify(`Removed category "${cat.name}" from menu filters.`);
+      notify(
+        `Removed category "${cat.name}" safely.${
+          reassignedCount > 0
+            ? ` ${reassignedCount} dish record(s) reassigned to "${
+                targetCategory ? targetCategory.name : 'Uncategorized'
+              }".`
+            : ''
+        }`
+      );
     } catch (err) {
       notify(formatUserFriendlyError(err), 'error');
     } finally {
@@ -2041,12 +2085,18 @@ export function AdminPortal({
     setBusyId(editingMenu ? editingMenu.id : 'new_dish');
     try {
       const rawCategory = sanitizeStr(menuForm.category, 40) || categoryOptions[0] || 'Bukhari';
+      const resolvedCategoryName = rawCategory.length >= 2 ? rawCategory : 'Bukhari';
+      const resolvedCategoryId = resolveDishCategoryId(
+        { category: resolvedCategoryName },
+        categories
+      );
       const cleaned = {
         createdBy: 'admin' as const,
         storeId: FLAGSHIP_STORE_ID,
         storeName: FLAGSHIP_STORE_NAME,
         name: cleanedName,
-        category: rawCategory.length >= 2 ? rawCategory : 'Bukhari',
+        category: resolvedCategoryName,
+        ...(resolvedCategoryId ? { categoryId: resolvedCategoryId } : {}),
         description: sanitizeStr(menuForm.description, FIELD_LIMITS.menuDescription),
         price: Number(price.toFixed(2)),
         servingSize:
@@ -3318,6 +3368,7 @@ export function AdminPortal({
             <AdminFeaturedMenuPanel
               adminUid={user.uid}
               onNotify={notify}
+              initialSubTab={featuredMenuInitialSubTab}
             />
           </div>
         )}
@@ -3843,12 +3894,25 @@ export function AdminPortal({
 
                 {/* Dynamic Menu Categories Manager */}
                 <div className="pt-5 border-t border-zinc-200 space-y-3">
-                  <div className="flex items-center gap-2">
-                    <Tag className="w-4 h-4 text-[#991B1B]" />
-                    <h3 className="text-sm font-bold text-zinc-900">Menu Categories</h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Tag className="w-4 h-4 text-[#991B1B]" />
+                      <h3 className="text-sm font-bold text-zinc-900">Menu Categories</h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeaturedMenuInitialSubTab('categories');
+                        setActiveTab('featured_menu');
+                      }}
+                      className="text-[11px] font-semibold text-[#991B1B] hover:underline"
+                    >
+                      Advanced Manager →
+                    </button>
                   </div>
                   <p className="text-[11px] text-zinc-500">
-                    Add or remove food categories — customer menu filters update automatically.
+                    Quick-add categories or open Featured Menu Category Management to reorder,
+                    edit, hide/show, upload icons, and reassign dishes.
                   </p>
                   <form onSubmit={handleAddCategory} className="flex items-center gap-2">
                     <input
@@ -3869,12 +3933,22 @@ export function AdminPortal({
                     </button>
                   </form>
                   <div className="flex flex-wrap gap-1.5">
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-900">
+                      All (Permanent)
+                    </span>
                     {categories.map((cat) => (
                       <span
                         key={cat.id}
-                        className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg bg-zinc-100 border border-zinc-200 text-xs font-medium text-zinc-800"
+                        className={`inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg border text-xs font-medium ${
+                          cat.isActive
+                            ? 'bg-zinc-100 border-zinc-200 text-zinc-800'
+                            : 'bg-zinc-50 border-zinc-200/70 text-zinc-400'
+                        }`}
                       >
-                        <span>{cat.name}</span>
+                        <span>
+                          {cat.name}
+                          {!cat.isActive ? ' (Hidden)' : ''}
+                        </span>
                         <button
                           type="button"
                           disabled={busyId === cat.id}
@@ -4168,7 +4242,9 @@ export function AdminPortal({
                                   </p>
 
                                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500">
-                                    <span>{item.category}</span>
+                                    <span>
+                                      {getDishDisplayCategoryName(item, categories) || item.category}
+                                    </span>
                                     <span>·</span>
                                     <span className="font-mono-num font-semibold text-zinc-900">
                                       {formatPHP(item.price)}

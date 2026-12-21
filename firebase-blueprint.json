@@ -198,6 +198,10 @@
           "minLength": 2,
           "maxLength": 40
         },
+        "categoryId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "description": {
           "type": "string",
           "minLength": 4,
@@ -1101,6 +1105,8 @@
         "name": { "type": "string", "minLength": 2, "maxLength": 40 },
         "sortOrder": { "type": "number" },
         "isActive": { "type": "boolean" },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "isPermanent": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -1430,6 +1436,7 @@
         "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 2, "maxLength": 100 },
         "category": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "categoryId": { "type": "string", "maxLength": 128 },
         "description": { "type": "string", "minLength": 4, "maxLength": 300 },
         "price": { "type": "number" },
         "servingSize": { "type": "string", "minLength": 1, "maxLength": 60 },
@@ -1460,6 +1467,8 @@
         "name": { "type": "string", "minLength": 2, "maxLength": 40 },
         "sortOrder": { "type": "number" },
         "isActive": { "type": "boolean" },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "isPermanent": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -1889,6 +1898,7 @@
         "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "dishName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "categoryId": { "type": "string", "maxLength": 128 },
         "description": { "type": "string", "maxLength": 500 },
         "price": { "type": "number" },
         "servingSize": { "type": "string", "maxLength": 80 },

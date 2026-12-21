@@ -16,6 +16,8 @@ export interface MenuCategoryItem {
   name: string;
   sortOrder: number;
   isActive: boolean;
+  imageUrl?: string;
+  isPermanent?: boolean;
   createdAt?: TimestampLike;
   updatedAt?: TimestampLike;
 }
@@ -191,6 +193,7 @@ export interface MenuItem {
   ownerUid?: string;
   name: string;
   category: MenuCategory;
+  categoryId?: string;
   description: string;
   price: number;
   servingSize: string;
@@ -1360,6 +1363,7 @@ export interface FeaturedDishListing {
   productId: string;
   dishName: string;
   category: string;
+  categoryId?: string;
   description: string;
   price: number;
   servingSize: string;

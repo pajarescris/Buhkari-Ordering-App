@@ -1,0 +1,33 @@
+{
+  "id": "/admin/",
+  "name": "Bailen Food Hub Admin",
+  "short_name": "BFH Admin",
+  "description": "Official Bailen Food Hub Administration Management Dashboard for orders, sellers, riders, delivery coverage, and store operations.",
+  "start_url": "/admin",
+  "scope": "/admin",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#060608",
+  "background_color": "#060608",
+  "categories": ["business", "productivity"],
+  "icons": [
+    {
+      "src": "/admin-icon-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/admin-icon-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/admin-icon-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

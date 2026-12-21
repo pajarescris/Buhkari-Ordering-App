@@ -53,7 +53,13 @@ import {
 } from '../lib/catalog';
 import { apiRequest, isNativeBundledApp, isTransientNetworkError } from '../lib/api';
 import { handleCardKeyDown } from '../lib/clickFeedback';
-import { normalizeFirestoreMenuItem } from '../lib/catalogSync';
+import {
+  dishMatchesCategory,
+  getDishDisplayCategoryName,
+  isPermanentAllCategory,
+  normalizeFirestoreMenuItem,
+  PERMANENT_ALL_CATEGORY_ID,
+} from '../lib/catalogSync';
 import {
   db,
   formatPhoneDisplay,
@@ -134,9 +140,7 @@ import {
   FIELD_LIMITS,
   FLAGSHIP_STORE_ID,
   FLAGSHIP_STORE_NAME,
-  MENU_CATEGORIES,
   type MarketplaceStore,
-  type MenuCategory,
   type MenuCategoryItem,
   type MenuItem,
   type Order,
@@ -248,11 +252,16 @@ export function CustomerPortal({
     () => (Array.isArray(rawMenuItems) ? rawMenuItems : []),
     [rawMenuItems]
   );
-  const liveCategoryNames = useMemo(() => {
-    const names = Array.isArray(rawCategories)
-      ? rawCategories.filter((c) => c.isActive && c.name.trim().length >= 2).map((c) => c.name)
-      : [];
-    return names.length > 0 ? names : MENU_CATEGORIES;
+  const orderedActiveCategories = useMemo(() => {
+    if (!Array.isArray(rawCategories)) return [];
+    return rawCategories
+      .filter(
+        (c) =>
+          c.isActive !== false &&
+          !isPermanentAllCategory(c) &&
+          c.name.trim().length >= 2
+      )
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
   }, [rawCategories]);
   const deliveryAreas = useMemo(
     () => (Array.isArray(rawDeliveryAreas) ? rawDeliveryAreas : []),
@@ -284,7 +293,14 @@ export function CustomerPortal({
   } = useAuth();
 
   const [activeTab, setActiveTab] = useState<CustomerTab>('menu');
-  const [selectedCategory, setSelectedCategory] = useState<'All' | MenuCategory>('All');
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string>(PERMANENT_ALL_CATEGORY_ID);
+  const selectedCategoryObj = useMemo(
+    () =>
+      selectedCategoryId === PERMANENT_ALL_CATEGORY_ID
+        ? null
+        : orderedActiveCategories.find((c) => c.id === selectedCategoryId) || null,
+    [orderedActiveCategories, selectedCategoryId]
+  );
   const [searchQuery, setSearchQuery] = useState('');
 
   // Multi-Vendor Bailen Marketplace state
@@ -434,19 +450,6 @@ export function CustomerPortal({
     return entries;
   }, [publishedAvailableAdminDishes, featuredDishes, approvedStores, vendorProducts, featuredNowMs]);
 
-  const featuredCategoryNames = useMemo(() => {
-    const set = new Set<string>();
-    for (const entry of liveFeaturedCatalog) {
-      const cat = (entry.product.category || '').trim();
-      if (cat) set.add(cat);
-    }
-    for (const item of publishedAvailableAdminDishes) {
-      const cat = (item.category || '').trim();
-      if (cat) set.add(cat);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [liveFeaturedCatalog, publishedAvailableAdminDishes]);
-
   const openStoreRegistrationModal = (initialView: 'form' | 'tracking' = 'form') => {
     setStoreRegInitialView(initialView);
     setStoreRegModalOpen(true);
@@ -463,16 +466,15 @@ export function CustomerPortal({
     }
   }, [riderApplications.length]);
 
-  // Reset selectedCategory to All if no featured dishes match the currently selected category
+  // Reset selectedCategoryId to All if the selected category is hidden or deleted by Admin
   useEffect(() => {
     if (
-      selectedCategory !== 'All' &&
-      !featuredCategoryNames.includes(selectedCategory) &&
-      !liveCategoryNames.includes(selectedCategory)
+      selectedCategoryId !== PERMANENT_ALL_CATEGORY_ID &&
+      !orderedActiveCategories.some((c) => c.id === selectedCategoryId)
     ) {
-      setSelectedCategory('All');
+      setSelectedCategoryId(PERMANENT_ALL_CATEGORY_ID);
     }
-  }, [featuredCategoryNames, liveCategoryNames, selectedCategory]);
+  }, [orderedActiveCategories, selectedCategoryId]);
 
   // Cart state persisted in session/local storage for Android continuity (with safe legacy migration)
   const [cart, setCart] = useState<CartItem[]>(() => {
@@ -1733,28 +1735,42 @@ export function CustomerPortal({
 
   const filteredFeaturedDishes = useMemo(() => {
     return liveFeaturedCatalog.filter(({ product, displayStoreName }) => {
-      if (selectedCategory !== 'All' && product.category !== selectedCategory) return false;
+      if (
+        selectedCategoryObj &&
+        !dishMatchesCategory(product, selectedCategoryObj, rawCategories)
+      ) {
+        return false;
+      }
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
+        const catDisplay = getDishDisplayCategoryName(product, rawCategories).toLowerCase();
         return (
           product.name.toLowerCase().includes(q) ||
           product.description.toLowerCase().includes(q) ||
+          catDisplay.includes(q) ||
           product.category.toLowerCase().includes(q) ||
           displayStoreName.toLowerCase().includes(q)
         );
       }
       return true;
     });
-  }, [liveFeaturedCatalog, selectedCategory, searchQuery]);
+  }, [liveFeaturedCatalog, selectedCategoryObj, rawCategories, searchQuery]);
 
   const filteredOfficialAdminDishes = useMemo(() => {
     return publishedAvailableAdminDishes.filter((item) => {
-      if (selectedCategory !== 'All' && item.category !== selectedCategory) return false;
+      if (
+        selectedCategoryObj &&
+        !dishMatchesCategory(item, selectedCategoryObj, rawCategories)
+      ) {
+        return false;
+      }
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
+        const catDisplay = getDishDisplayCategoryName(item, rawCategories).toLowerCase();
         return (
           item.name.toLowerCase().includes(q) ||
           item.description.toLowerCase().includes(q) ||
+          catDisplay.includes(q) ||
           item.category.toLowerCase().includes(q) ||
           FLAGSHIP_STORE_NAME.toLowerCase().includes(q) ||
           'official'.includes(q)
@@ -1762,7 +1778,7 @@ export function CustomerPortal({
       }
       return true;
     });
-  }, [publishedAvailableAdminDishes, selectedCategory, searchQuery]);
+  }, [publishedAvailableAdminDishes, selectedCategoryObj, rawCategories, searchQuery]);
 
   // Live availability lookup so items that become sold out or unpublished while in the cart cannot be ordered
   const liveMenuById = useMemo(() => {
@@ -4125,28 +4141,46 @@ export function CustomerPortal({
                 </div>
               </div>
 
-              {/* Category Segmented Buttons (Live from all Featured & Official Dishes) */}
-              {featuredCategoryNames.length > 0 && (
-                <div className="flex items-center gap-2 carousel-scroll-x no-scrollbar pb-1 -mx-4 px-4 md:mx-0 md:px-0">
-                  {['All', ...featuredCategoryNames].map((cat) => {
-                    const active = selectedCategory === cat;
-                    return (
-                      <button
-                        key={cat}
-                        type="button"
-                        onClick={() => setSelectedCategory(cat)}
-                        className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
-                          active
-                            ? 'bg-[#141416] text-white'
-                            : 'bg-white text-zinc-700 border border-zinc-200 hover:bg-zinc-50'
-                        }`}
-                      >
-                        {cat}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+              {/* Category Segmented Buttons (Live from Admin Featured Menu Category Management) */}
+              <div className="flex items-center gap-2 carousel-scroll-x no-scrollbar pb-1 -mx-4 px-4 md:mx-0 md:px-0">
+                <button
+                  type="button"
+                  onClick={() => setSelectedCategoryId(PERMANENT_ALL_CATEGORY_ID)}
+                  className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    selectedCategoryId === PERMANENT_ALL_CATEGORY_ID
+                      ? 'bg-[#141416] text-white'
+                      : 'bg-white text-zinc-700 border border-zinc-200 hover:bg-zinc-50'
+                  }`}
+                >
+                  All
+                </button>
+                {orderedActiveCategories.map((cat) => {
+                  const active = selectedCategoryId === cat.id;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setSelectedCategoryId(cat.id)}
+                      className={`min-h-[42px] px-4 py-2 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 flex items-center gap-2 ${
+                        active
+                          ? 'bg-[#141416] text-white'
+                          : 'bg-white text-zinc-700 border border-zinc-200 hover:bg-zinc-50'
+                      }`}
+                    >
+                      {cat.imageUrl && (
+                        <span className="w-5 h-5 rounded-md overflow-hidden shrink-0 inline-block">
+                          <FoodImage
+                            src={cat.imageUrl}
+                            alt={cat.name}
+                            aspectClass="w-full h-full"
+                          />
+                        </span>
+                      )}
+                      <span>{cat.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
 
               {/* Featured Menu 2-Column Food Card Grid */}
               {featuredLoading && liveFeaturedCatalog.length === 0 ? (
@@ -4183,12 +4217,13 @@ export function CustomerPortal({
                       ? 'Official Bailen Food Hub specialties and approved partner store favorites will appear here as soon as they are featured.'
                       : 'Try clearing your search or selecting another dish category.'}
                   </p>
-                  {(searchQuery.trim() !== '' || selectedCategory !== 'All') && (
+                  {(searchQuery.trim() !== '' ||
+                    selectedCategoryId !== PERMANENT_ALL_CATEGORY_ID) && (
                     <button
                       type="button"
                       onClick={() => {
                         setSearchQuery('');
-                        setSelectedCategory('All');
+                        setSelectedCategoryId(PERMANENT_ALL_CATEGORY_ID);
                       }}
                       className="min-h-[42px] px-5 py-2 rounded-xl bg-[#991B1B] text-white text-sm font-semibold hover:bg-[#7F1D1D] transition-colors"
                     >
@@ -4269,7 +4304,7 @@ export function CustomerPortal({
                             {/* Category & Availability */}
                             <div className="flex items-center justify-between gap-1.5 text-[10px] sm:text-[11px] leading-tight">
                               <span className="font-semibold uppercase tracking-wide text-zinc-500 truncate">
-                                {product.category}
+                                {getDishDisplayCategoryName(product, rawCategories) || product.category}
                               </span>
                               <span
                                 className={`font-bold shrink-0 ${
@@ -4480,7 +4515,7 @@ export function CustomerPortal({
 
                               <div className="flex items-center justify-between gap-1.5 text-[10px] sm:text-[11px] leading-tight">
                                 <span className="font-semibold uppercase tracking-wide text-zinc-500 truncate">
-                                  {item.category}
+                                  {getDishDisplayCategoryName(item, rawCategories) || item.category}
                                 </span>
                                 <span className="font-bold shrink-0 text-emerald-700">
                                   Available
@@ -4630,7 +4665,8 @@ export function CustomerPortal({
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <span className="font-semibold uppercase tracking-wide text-zinc-500">
-                          {selectedFeaturedDish.product.category}
+                          {getDishDisplayCategoryName(selectedFeaturedDish.product, rawCategories) ||
+                            selectedFeaturedDish.product.category}
                         </span>
                         <span
                           className={`font-bold ${
@@ -7179,7 +7215,7 @@ export function CustomerPortal({
         customerName={profile?.displayName || user?.displayName}
         onStartOrdering={async () => {
           await acknowledgeWelcomeMessage();
-          setSelectedCategory('All');
+          setSelectedCategoryId(PERMANENT_ALL_CATEGORY_ID);
           setSearchQuery('');
           setActiveTab('menu');
           if (typeof window !== 'undefined') {

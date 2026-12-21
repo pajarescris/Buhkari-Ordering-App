@@ -13,7 +13,7 @@ import { AppUpdatePrompt } from './components/AppUpdatePrompt';
 import { AppSplashScreen, type SplashStage } from './components/AppSplashScreen';
 import { apiRequest, isNativeBundledApp, isTransientNetworkError } from './lib/api';
 import { GOOGLE_MAPS_API_KEY } from './lib/maps';
-import { isAdminOnlyBuild, useAppRoute } from './lib/router';
+import { isAdminOnlyBuild, isRiderOnlyBuild, useAppRoute } from './lib/router';
 import {
   getDefaultCategoryItems,
   subscribeToLiveAdSlides,
@@ -213,17 +213,20 @@ function BuhkariHouseShell() {
     };
   }, [route.section, mergeDeliveryAreas, refreshCatalog]);
 
-  // Sync active PWA manifest and document title when navigating between Customer/Admin and Rider Portal
+  // Sync active PWA manifest, icons, and document title when navigating between Customer, Admin, and Rider Portals
   useEffect(() => {
-    const isRiderSection = route.section === 'rider';
+    const isRiderSection = route.section === 'rider' || isRiderOnlyBuild();
+    const isAdminSection = !isRiderSection && (route.section === 'admin' || isAdminOnlyBuild());
     const targetManifest = isRiderSection
       ? '/rider-manifest.webmanifest'
+      : isAdminSection
+      ? '/admin-manifest.webmanifest'
       : '/manifest.webmanifest';
 
     document.title = isRiderSection
-      ? 'Bailen Food Hub Rider Portal'
-      : route.section === 'admin'
-      ? 'Bailen Food Hub Admin Panel'
+      ? 'Bailen Food Hub Rider'
+      : isAdminSection
+      ? 'Bailen Food Hub Admin'
       : route.section === 'seller'
       ? 'Bailen Food Hub Seller Dashboard'
       : 'Bailen Food Hub Delivery';
@@ -238,13 +241,37 @@ function BuhkariHouseShell() {
       manifestLink.setAttribute('href', targetManifest);
     }
 
+    const iconLink = document.querySelector<HTMLLinkElement>('link[rel="icon"][type="image/png"]');
+    if (iconLink) {
+      iconLink.setAttribute(
+        'href',
+        isRiderSection
+          ? '/rider-icon-192x192.png'
+          : isAdminSection
+          ? '/admin-icon-192x192.png'
+          : '/pwa-192x192.png'
+      );
+    }
+
+    const appleIconLink = document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]');
+    if (appleIconLink) {
+      appleIconLink.setAttribute(
+        'href',
+        isRiderSection
+          ? '/rider-apple-touch-icon.png'
+          : isAdminSection
+          ? '/admin-apple-touch-icon.png'
+          : '/apple-touch-icon.png'
+      );
+    }
+
     const appleTitle = document.querySelector<HTMLMetaElement>(
       'meta[name="apple-mobile-web-app-title"]'
     );
     if (appleTitle) {
       appleTitle.setAttribute(
         'content',
-        isRiderSection ? 'BFH Rider' : route.section === 'admin' ? 'BFH Admin' : 'Bailen Hub'
+        isRiderSection ? 'BFH Rider' : isAdminSection ? 'BFH Admin' : 'Bailen Hub'
       );
     }
   }, [route.section]);
@@ -328,6 +355,13 @@ function BuhkariHouseShell() {
     <AppSplashScreen
       stage={splashStage}
       exiting={splashExiting}
+      variant={
+        route.section === 'rider' || isRiderOnlyBuild()
+          ? 'rider'
+          : route.section === 'admin' || isAdminOnlyBuild()
+          ? 'admin'
+          : 'customer'
+      }
       errorMessage={
         startupTimedOut
           ? 'The connection is taking longer than expected. Please check your internet connection and try again.'

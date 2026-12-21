@@ -713,7 +713,7 @@ service cloud.firestore {
     function isValidMenuItem(data, itemId) {
       return data.keys().hasOnly([
           'id', 'createdBy', 'storeId', 'storeName',
-          'name', 'category', 'description', 'price',
+          'name', 'category', 'categoryId', 'description', 'price',
           'servingSize', 'imageUrl', 'isAvailable', 'isPublished',
           'isFeatured', 'featuredVisible', 'featuredSortOrder',
           'sortOrder', 'customizationEnabled', 'customizationGroups',
@@ -725,6 +725,7 @@ service cloud.firestore {
         (!('storeName' in data) || isStringBetween(data.storeName, 2, 100)) &&
         isStringBetween(data.name, 2, 100) &&
         isStringBetween(data.category, 2, 40) &&
+        optStr(data, 'categoryId', 128) &&
         isStringBetween(data.description, 4, 300) &&
         isPosNumber(data.price, 100000) &&
         isStringBetween(data.servingSize, 1, 60) &&
@@ -743,12 +744,14 @@ service cloud.firestore {
 
     function isValidMenuCategory(data, categoryId) {
       return data.keys().hasOnly([
-          'id', 'name', 'sortOrder', 'isActive', 'createdAt', 'updatedAt'
+          'id', 'name', 'sortOrder', 'isActive', 'imageUrl', 'isPermanent', 'createdAt', 'updatedAt'
         ]) &&
         data.id == categoryId &&
         isStringBetween(data.name, 2, 40) &&
         isNonNegNumber(data.sortOrder, 1000) &&
         data.isActive is bool &&
+        optStr(data, 'imageUrl', 500) &&
+        optBool(data, 'isPermanent') &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -1449,7 +1452,7 @@ service cloud.firestore {
 
     function isValidVendorProduct(data, productId) {
       return data.keys().hasOnly([
-          'id', 'storeId', 'storeName', 'ownerUid', 'name', 'category', 'description',
+          'id', 'storeId', 'storeName', 'ownerUid', 'name', 'category', 'categoryId', 'description',
           'price', 'servingSize', 'imageUrl', 'isAvailable', 'isFeatured', 'sortOrder',
           'orderCount', 'customizationEnabled', 'customizationGroups',
           'createdAt', 'updatedAt'
@@ -1460,6 +1463,7 @@ service cloud.firestore {
         isValidId(data.ownerUid) &&
         isStringBetween(data.name, 2, 100) &&
         isStringBetween(data.category, 2, 40) &&
+        optStr(data, 'categoryId', 128) &&
         isStringBetween(data.description, 4, 300) &&
         isPosNumber(data.price, 100000) &&
         isStringBetween(data.servingSize, 1, 60) &&
@@ -1871,7 +1875,7 @@ service cloud.firestore {
     function isValidFeaturedDish(data, featuredId) {
       return data.keys().hasOnly([
           'featuredId', 'sellerUid', 'storeId', 'storeName', 'productId', 'dishName',
-          'category', 'description', 'price', 'servingSize', 'imageUrl', 'isAvailable',
+          'category', 'categoryId', 'description', 'price', 'servingSize', 'imageUrl', 'isAvailable',
           'slotType', 'status', 'feePaid', 'paymentId', 'moderationReason',
           'moderatedByAdminUid', 'activeSubscriptionId', 'planKey', 'durationDays',
           'planLabel', 'purchasedAtMs', 'activatedAtMs', 'expiresAt', 'expiresAtMs',
@@ -1885,6 +1889,7 @@ service cloud.firestore {
         isValidId(data.productId) &&
         isStringBetween(data.dishName, 1, 120) &&
         isStringBetween(data.category, 1, 80) &&
+        optStr(data, 'categoryId', 128) &&
         isStr(data.description, 500) &&
         isNonNegNumber(data.price, 1000000) &&
         isStr(data.servingSize, 80) &&
@@ -2914,11 +2919,12 @@ service cloud.firestore {
       allow list: if true;
       allow create, update: if isAdmin() && isValidId(categoryId) &&
         isValidMenuCategory(incoming(), categoryId) &&
+        (categoryId != 'cat_all' || incoming().isActive == true) &&
         upNow() &&
         (resource == null
           ? crNow()
           : (incoming().id == existing().id && crSame()));
-      allow delete: if isAdmin() && isValidId(categoryId);
+      allow delete: if isAdmin() && isValidId(categoryId) && categoryId != 'cat_all';
     }
 
     // 13. Homepage Promotional Ad Slideshow (Public read, Admin-only write)
@@ -3443,7 +3449,7 @@ service cloud.firestore {
           resource == null
             ? crNow()
             : onlyChanged([
-                'storeName', 'name', 'category', 'description', 'price', 'servingSize',
+                'storeName', 'name', 'category', 'categoryId', 'description', 'price', 'servingSize',
                 'imageUrl', 'isAvailable', 'isFeatured', 'sortOrder',
                 'customizationEnabled', 'customizationGroups', 'updatedAt'
               ])
@@ -4253,7 +4259,7 @@ service cloud.firestore {
                         incoming().moderatedByAdminUid == existing().moderatedByAdminUid &&
                         isApprovedActiveStoreOwner(existing().storeId) &&
                         onlyChanged([
-                          'storeName', 'dishName', 'category', 'description', 'price',
+                          'storeName', 'dishName', 'category', 'categoryId', 'description', 'price',
                           'servingSize', 'imageUrl', 'isAvailable', 'updatedAt'
                         ])
                       )

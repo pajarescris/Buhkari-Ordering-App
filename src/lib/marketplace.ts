@@ -160,6 +160,9 @@ export function normalizeFirestoreVendorProduct(
     ownerUid: String(raw.ownerUid || ''),
     name: String(raw.name || ''),
     category: String(raw.category || 'Main Dishes'),
+    ...(typeof raw.categoryId === 'string' && raw.categoryId.trim()
+      ? { categoryId: raw.categoryId.trim() }
+      : {}),
     description: String(raw.description || ''),
     price: Number(raw.price ?? 0),
     servingSize: String(raw.servingSize || 'Good for 1'),
@@ -1567,6 +1570,7 @@ export async function sellerSaveProduct(params: {
   existingId?: string;
   name: string;
   category: string;
+  categoryId?: string;
   description: string;
   price: number;
   servingSize: string;
@@ -1581,6 +1585,7 @@ export async function sellerSaveProduct(params: {
   const id = params.existingId || generateSafeId('prod');
   const cleanName = sanitizeStr(params.name, 100);
   const cleanCategory = sanitizeStr(params.category, 40) || 'Main Dishes';
+  const cleanCategoryId = sanitizeStr(params.categoryId || '', 128);
   const cleanDesc = sanitizeStr(params.description, 300);
   const cleanPrice = Number(Number(params.price).toFixed(2));
   const cleanServing = sanitizeStr(params.servingSize || 'Good for 1', 60) || 'Good for 1';
@@ -1592,10 +1597,11 @@ export async function sellerSaveProduct(params: {
   }
 
   const ref = doc(db, 'products', id);
-  const mutableFields = {
+  const mutableFields: Record<string, unknown> = {
     storeName: sanitizeStr(store.name, 100),
     name: cleanName,
     category: cleanCategory,
+    ...(cleanCategoryId ? { categoryId: cleanCategoryId } : {}),
     description: cleanDesc,
     price: cleanPrice,
     servingSize: cleanServing,

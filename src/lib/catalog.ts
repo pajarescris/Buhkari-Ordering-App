@@ -1,6 +1,10 @@
 import type { MenuCategory, OrderStatus, TimestampLike } from '../types';
 
 export const BRAND_LOGO_URL = '/assets/bailen-food-hub-logo.png';
+export const RIDER_SPLASH_LOGO_URL = '/rider-splash-logo.png';
+export const RIDER_ICON_URL = '/rider-icon-512x512.png';
+export const ADMIN_SPLASH_LOGO_URL = '/admin-splash-logo.png';
+export const ADMIN_ICON_URL = '/admin-icon-512x512.png';
 
 export const FOOD_IMAGES = {
   heroFeast: '/src/assets/images/hero_royal_feast_1796394186785.jpg',

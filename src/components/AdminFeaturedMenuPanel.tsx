@@ -12,6 +12,7 @@ import {
   Settings,
   Sparkles,
   Store,
+  Tag,
   Trash2,
   TrendingUp,
   X,
@@ -50,14 +51,22 @@ import type {
   FeaturedPlanKey,
   MarketplaceStore,
 } from '../types';
+import { AdminCategoryManager } from './AdminCategoryManager';
 import { FoodImage } from './FoodImage';
+
+export type AdminFeaturedSubTab =
+  | 'subscriptions'
+  | 'listings'
+  | 'sellers'
+  | 'payments'
+  | 'categories'
+  | 'settings';
 
 interface AdminFeaturedMenuPanelProps {
   adminUid: string;
   onNotify: (text: string, tone?: 'success' | 'error') => void;
+  initialSubTab?: AdminFeaturedSubTab;
 }
-
-type AdminFeaturedSubTab = 'subscriptions' | 'listings' | 'sellers' | 'payments' | 'settings';
 type AdminSubStatusFilter = 'all' | 'active' | 'expiring' | 'expired' | 'renewed';
 
 function formatDateOnly(msOrTs: unknown): string {
@@ -83,8 +92,15 @@ function formatTimeOnly(msOrTs: unknown): string {
 export function AdminFeaturedMenuPanel({
   adminUid,
   onNotify,
+  initialSubTab,
 }: AdminFeaturedMenuPanelProps) {
-  const [subTab, setSubTab] = useState<AdminFeaturedSubTab>('subscriptions');
+  const [subTab, setSubTab] = useState<AdminFeaturedSubTab>(initialSubTab || 'subscriptions');
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
   const [settings, setSettings] = useState<FeaturedMenuSettings>(DEFAULT_FEATURED_MENU_SETTINGS);
   const [listings, setListings] = useState<FeaturedDishListing[]>([]);
   const [subscriptions, setSubscriptions] = useState<FeaturedDishSubscription[]>([]);
@@ -578,6 +594,7 @@ export function AdminFeaturedMenuPanel({
           [
             ['subscriptions', `Subscriptions (${subscriptions.length})`, CalendarClock],
             ['listings', `Featured Dishes (${metrics.totalFree + metrics.totalPaidDishes})`, Sparkles],
+            ['categories', 'Featured Categories', Tag],
             ['sellers', `Per-Seller Revenue (${sellerSummaries.length})`, Store],
             ['payments', `Payment History (${payments.length})`, Receipt],
             ['settings', 'Pricing & Duration Plans', Settings],
@@ -1128,6 +1145,9 @@ export function AdminFeaturedMenuPanel({
           </div>
         </div>
       )}
+
+      {/* ==================== TAB 4B: FEATURED MENU CATEGORY MANAGEMENT ==================== */}
+      {subTab === 'categories' && <AdminCategoryManager onNotify={onNotify} />}
 
       {/* ==================== TAB 5: PRICING & DURATION PLAN SETTINGS ==================== */}
       {subTab === 'settings' && (

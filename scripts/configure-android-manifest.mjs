@@ -133,34 +133,284 @@ if (Number.isFinite(runNumber) && runNumber > 0 && fs.existsSync(buildGradlePath
   console.log(`Updated build.gradle versionCode=${runNumber}, versionName=${versionName}`);
 }
 
-// 3. Apply Bailen Food Hub icon to Android mipmap folders and adaptive background
-const sourceIcon = path.join(rootDir, 'public', 'pwa-512x512.png');
-const sourceAdaptiveForeground = path.join(rootDir, 'public', 'pwa-maskable-512x512.png');
-if (fs.existsSync(sourceIcon) && fs.existsSync(resDir)) {
+// 3. Apply app launcher icon assets to Android mipmap folders and adaptive background
+if (appTarget === 'rider' && fs.existsSync(resDir)) {
+  const riderResSrc = path.join(rootDir, 'resources', 'rider', 'android', 'res');
   const mipmapDirs = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
+
   for (const dirName of mipmapDirs) {
     const targetDir = path.join(resDir, dirName);
-    if (!fs.existsSync(targetDir)) continue;
+    fs.mkdirSync(targetDir, { recursive: true });
     for (const fileName of ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']) {
-      const dest = path.join(targetDir, fileName);
-      if (fs.existsSync(dest)) {
-        const iconSrc =
-          fileName === 'ic_launcher_foreground.png' && fs.existsSync(sourceAdaptiveForeground)
-            ? sourceAdaptiveForeground
-            : sourceIcon;
-        fs.copyFileSync(iconSrc, dest);
+      const densitySrc = path.join(riderResSrc, dirName, fileName);
+      const fallbackSrc =
+        fileName === 'ic_launcher_foreground.png'
+          ? path.join(rootDir, 'public', 'rider-icon-maskable-512x512.png')
+          : path.join(rootDir, 'public', 'rider-icon-512x512.png');
+      const iconSrc = fs.existsSync(densitySrc) ? densitySrc : fallbackSrc;
+      if (fs.existsSync(iconSrc)) {
+        fs.copyFileSync(iconSrc, path.join(targetDir, fileName));
       }
     }
   }
 
-  const bgColorsPath = path.join(resDir, 'values', 'ic_launcher_background.xml');
+  // Adaptive icon background drawable (black, crimson & gold radial backdrop matching Rider logo)
+  const drawableDir = path.join(resDir, 'drawable');
+  fs.mkdirSync(drawableDir, { recursive: true });
+  const riderAdaptiveBgXml = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient
+        android:type="radial"
+        android:gradientRadius="72%p"
+        android:centerX="0.5"
+        android:centerY="0.45"
+        android:startColor="#2A1113"
+        android:centerColor="#181012"
+        android:endColor="#111114" />
+</shape>
+`;
+  fs.writeFileSync(path.join(drawableDir, 'rider_ic_launcher_background.xml'), riderAdaptiveBgXml, 'utf8');
+
+  const anydpiDir = path.join(resDir, 'mipmap-anydpi-v26');
+  fs.mkdirSync(anydpiDir, { recursive: true });
+  const adaptiveIconXml = `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/rider_ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>
+`;
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher.xml'), adaptiveIconXml, 'utf8');
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher_round.xml'), adaptiveIconXml, 'utf8');
+
+  const valuesDir = path.join(resDir, 'values');
+  fs.mkdirSync(valuesDir, { recursive: true });
+  const bgColorsPath = path.join(valuesDir, 'ic_launcher_background.xml');
   if (fs.existsSync(bgColorsPath)) {
     const bgXml = fs
       .readFileSync(bgColorsPath, 'utf8')
-      .replace(/#[0-9a-fA-F]{6,8}/, '#FFFFFF');
+      .replace(/#[0-9a-fA-F]{6,8}/, '#141416');
     fs.writeFileSync(bgColorsPath, bgXml, 'utf8');
+  } else {
+    fs.writeFileSync(
+      bgColorsPath,
+      `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#141416</color>\n</resources>\n`,
+      'utf8'
+    );
   }
-  console.log('Applied Bailen Food Hub launcher icon and #FFFFFF adaptive background.');
+
+  // Enforce official Android display label ("Bailen Food Hub Rider") across App Drawer, Home Screen, App Info & Recent Apps
+  const stringsPath = path.join(valuesDir, 'strings.xml');
+  if (fs.existsSync(stringsPath)) {
+    let stringsXml = fs.readFileSync(stringsPath, 'utf8');
+    stringsXml = stringsXml.includes('name="app_name"')
+      ? stringsXml.replace(
+          /(<string name="app_name">)[\s\S]*?(<\/string>)/,
+          '$1Bailen Food Hub Rider$2'
+        )
+      : stringsXml.replace(
+          '</resources>',
+          '    <string name="app_name">Bailen Food Hub Rider</string>\n</resources>'
+        );
+    stringsXml = stringsXml.includes('name="title_activity_main"')
+      ? stringsXml.replace(
+          /(<string name="title_activity_main">)[\s\S]*?(<\/string>)/,
+          '$1Bailen Food Hub Rider$2'
+        )
+      : stringsXml.replace(
+          '</resources>',
+          '    <string name="title_activity_main">Bailen Food Hub Rider</string>\n</resources>'
+        );
+    fs.writeFileSync(stringsPath, stringsXml, 'utf8');
+  }
+
+  // Copy Rider native splash artwork (pre-padded for Android 12+ circular splash mask safety)
+  const drawableNodpiDir = path.join(resDir, 'drawable-nodpi');
+  fs.mkdirSync(drawableNodpiDir, { recursive: true });
+  const riderSplashIconSrc = path.join(riderResSrc, 'drawable-nodpi', 'rider_splash_icon.png');
+  const riderSplashFallback = path.join(rootDir, 'public', 'rider-splash-logo.png');
+  if (fs.existsSync(riderSplashIconSrc)) {
+    fs.copyFileSync(riderSplashIconSrc, path.join(drawableNodpiDir, 'rider_splash_icon.png'));
+  } else if (fs.existsSync(riderSplashFallback)) {
+    fs.copyFileSync(riderSplashFallback, path.join(drawableNodpiDir, 'rider_splash_icon.png'));
+  }
+
+  const riderLaunchSplashXml = `<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="radial"
+                android:gradientRadius="78%p"
+                android:centerX="0.5"
+                android:centerY="0.42"
+                android:startColor="#240B0E"
+                android:centerColor="#110B0D"
+                android:endColor="#070709" />
+        </shape>
+    </item>
+    <item
+        android:gravity="center"
+        android:width="220dp"
+        android:height="220dp"
+        android:drawable="@drawable/rider_splash_icon" />
+</layer-list>
+`;
+  fs.writeFileSync(path.join(drawableDir, 'rider_launch_splash.xml'), riderLaunchSplashXml, 'utf8');
+
+  console.log('Applied Bailen Food Hub Rider adaptive icons, display labels, and dark/red/gold splash resources.');
+} else if (appTarget === 'admin' && fs.existsSync(resDir)) {
+  const adminResSrc = path.join(rootDir, 'resources', 'admin', 'android', 'res');
+  const mipmapDirs = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
+
+  for (const dirName of mipmapDirs) {
+    const targetDir = path.join(resDir, dirName);
+    fs.mkdirSync(targetDir, { recursive: true });
+    for (const fileName of ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']) {
+      const densitySrc = path.join(adminResSrc, dirName, fileName);
+      const fallbackSrc =
+        fileName === 'ic_launcher_foreground.png'
+          ? path.join(rootDir, 'public', 'admin-icon-maskable-512x512.png')
+          : path.join(rootDir, 'public', 'admin-icon-512x512.png');
+      const iconSrc = fs.existsSync(densitySrc) ? densitySrc : fallbackSrc;
+      if (fs.existsSync(iconSrc)) {
+        fs.copyFileSync(iconSrc, path.join(targetDir, fileName));
+      }
+    }
+  }
+
+  // Adaptive icon background drawable (premium black, crimson & gold radial backdrop matching Admin artwork)
+  const drawableDir = path.join(resDir, 'drawable');
+  fs.mkdirSync(drawableDir, { recursive: true });
+  const adminAdaptiveBgXml = `<?xml version="1.0" encoding="utf-8"?>
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient
+        android:type="radial"
+        android:gradientRadius="74%p"
+        android:centerX="0.5"
+        android:centerY="0.45"
+        android:startColor="#280D10"
+        android:centerColor="#13090B"
+        android:endColor="#09090B" />
+</shape>
+`;
+  fs.writeFileSync(path.join(drawableDir, 'admin_ic_launcher_background.xml'), adminAdaptiveBgXml, 'utf8');
+
+  const anydpiDir = path.join(resDir, 'mipmap-anydpi-v26');
+  fs.mkdirSync(anydpiDir, { recursive: true });
+  const adaptiveIconXml = `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/admin_ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>
+`;
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher.xml'), adaptiveIconXml, 'utf8');
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher_round.xml'), adaptiveIconXml, 'utf8');
+
+  const valuesDir = path.join(resDir, 'values');
+  fs.mkdirSync(valuesDir, { recursive: true });
+  const bgColorsPath = path.join(valuesDir, 'ic_launcher_background.xml');
+  if (fs.existsSync(bgColorsPath)) {
+    const bgXml = fs
+      .readFileSync(bgColorsPath, 'utf8')
+      .replace(/#[0-9a-fA-F]{6,8}/, '#09090B');
+    fs.writeFileSync(bgColorsPath, bgXml, 'utf8');
+  } else {
+    fs.writeFileSync(
+      bgColorsPath,
+      `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#09090B</color>\n</resources>\n`,
+      'utf8'
+    );
+  }
+
+  // Enforce official Android display label ("Bailen Food Hub Admin") across App Drawer, Home Screen, App Info & Recent Apps
+  const stringsPath = path.join(valuesDir, 'strings.xml');
+  if (fs.existsSync(stringsPath)) {
+    let stringsXml = fs.readFileSync(stringsPath, 'utf8');
+    stringsXml = stringsXml.includes('name="app_name"')
+      ? stringsXml.replace(
+          /(<string name="app_name">)[\s\S]*?(<\/string>)/,
+          '$1Bailen Food Hub Admin$2'
+        )
+      : stringsXml.replace(
+          '</resources>',
+          '    <string name="app_name">Bailen Food Hub Admin</string>\n</resources>'
+        );
+    stringsXml = stringsXml.includes('name="title_activity_main"')
+      ? stringsXml.replace(
+          /(<string name="title_activity_main">)[\s\S]*?(<\/string>)/,
+          '$1Bailen Food Hub Admin$2'
+        )
+      : stringsXml.replace(
+          '</resources>',
+          '    <string name="title_activity_main">Bailen Food Hub Admin</string>\n</resources>'
+        );
+    fs.writeFileSync(stringsPath, stringsXml, 'utf8');
+  }
+
+  // Copy Admin native splash artwork (pre-padded for Android 12+ circular splash mask safety)
+  const drawableNodpiDir = path.join(resDir, 'drawable-nodpi');
+  fs.mkdirSync(drawableNodpiDir, { recursive: true });
+  const adminSplashIconSrc = path.join(adminResSrc, 'drawable-nodpi', 'admin_splash_icon.png');
+  const adminSplashFallback = path.join(rootDir, 'public', 'admin-splash-logo.png');
+  if (fs.existsSync(adminSplashIconSrc)) {
+    fs.copyFileSync(adminSplashIconSrc, path.join(drawableNodpiDir, 'admin_splash_icon.png'));
+  } else if (fs.existsSync(adminSplashFallback)) {
+    fs.copyFileSync(adminSplashFallback, path.join(drawableNodpiDir, 'admin_splash_icon.png'));
+  }
+
+  const adminLaunchSplashXml = `<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="radial"
+                android:gradientRadius="78%p"
+                android:centerX="0.5"
+                android:centerY="0.42"
+                android:startColor="#210A0C"
+                android:centerColor="#0F090A"
+                android:endColor="#060608" />
+        </shape>
+    </item>
+    <item
+        android:gravity="center"
+        android:width="228dp"
+        android:height="228dp"
+        android:drawable="@drawable/admin_splash_icon" />
+</layer-list>
+`;
+  fs.writeFileSync(path.join(drawableDir, 'admin_launch_splash.xml'), adminLaunchSplashXml, 'utf8');
+
+  console.log('Applied Bailen Food Hub Admin adaptive icons, display labels, and black/gold/red splash resources.');
+} else {
+  const sourceIcon = path.join(rootDir, 'public', 'pwa-512x512.png');
+  const sourceAdaptiveForeground = path.join(rootDir, 'public', 'pwa-maskable-512x512.png');
+  if (fs.existsSync(sourceIcon) && fs.existsSync(resDir)) {
+    const mipmapDirs = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
+    for (const dirName of mipmapDirs) {
+      const targetDir = path.join(resDir, dirName);
+      if (!fs.existsSync(targetDir)) continue;
+      for (const fileName of ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']) {
+        const dest = path.join(targetDir, fileName);
+        if (fs.existsSync(dest)) {
+          const iconSrc =
+            fileName === 'ic_launcher_foreground.png' && fs.existsSync(sourceAdaptiveForeground)
+              ? sourceAdaptiveForeground
+              : sourceIcon;
+          fs.copyFileSync(iconSrc, dest);
+        }
+      }
+    }
+
+    const bgColorsPath = path.join(resDir, 'values', 'ic_launcher_background.xml');
+    if (fs.existsSync(bgColorsPath)) {
+      const bgXml = fs
+        .readFileSync(bgColorsPath, 'utf8')
+        .replace(/#[0-9a-fA-F]{6,8}/, '#FFFFFF');
+      fs.writeFileSync(bgColorsPath, bgXml, 'utf8');
+    }
+    console.log('Applied Bailen Food Hub launcher icon and #FFFFFF adaptive background.');
+  }
 }
 
 // 4. Guard @capacitor/push-notifications against uncaught IllegalStateException when
@@ -894,9 +1144,30 @@ import android.webkit.WebView;
 `
         : '';
 
+    const taskDescLabel =
+      appTarget === 'admin' ? 'Bailen Food Hub Admin' : 'Bailen Food Hub Rider';
+    const taskDescBgColor = appTarget === 'admin' ? '#060608' : '#141416';
+    const targetTaskDescImport = 'import android.app.ActivityManager;\n';
+    const targetTaskDescCall = '\n        applyTargetTaskDescription();';
+    const targetTaskDescMethod = `
+    @SuppressWarnings("deprecation")
+    private void applyTargetTaskDescription() {
+        int taskColor = Color.parseColor("${taskDescBgColor}");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            setTaskDescription(
+                new ActivityManager.TaskDescription("${taskDescLabel}", R.mipmap.ic_launcher, taskColor)
+            );
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            setTaskDescription(
+                new ActivityManager.TaskDescription("${taskDescLabel}", null, taskColor)
+            );
+        }
+    }
+`;
+
     const mainActivitySrc = `package ${targetPkgName};
 
-${adminChannelImports}import android.graphics.Color;
+${adminChannelImports}${targetTaskDescImport}import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -914,7 +1185,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(AppUpdaterPlugin.class);
-        super.onCreate(savedInstanceState);${adminChannelCall}
+        super.onCreate(savedInstanceState);${adminChannelCall}${targetTaskDescCall}
         configureSystemBarsAndInsets();
     }
 
@@ -982,7 +1253,7 @@ public class MainActivity extends BridgeActivity {
             controller.setAppearanceLightStatusBars(false);
             controller.setAppearanceLightNavigationBars(false);
         }
-    }${adminChannelMethod}}
+    }${adminChannelMethod}${targetTaskDescMethod}}
 `;
     fs.writeFileSync(targetMainActivityPath, mainActivitySrc, 'utf8');
     console.log(
@@ -992,9 +1263,16 @@ public class MainActivity extends BridgeActivity {
     console.warn(`${targetLabel} MainActivity.java not found at expected path:`, targetMainActivityPath);
   }
 
-  // Match cold-launch Android theme status/navigation bars to the #141416 dark header
+  // Match cold-launch Android theme status/navigation bars and Rider/Admin launch splash
   const stylesPath = path.join(resDir, 'values', 'styles.xml');
   if (fs.existsSync(stylesPath)) {
+    const splashBgColor = appTarget === 'admin' ? '#060608' : '#070709';
+    const launchDrawable =
+      appTarget === 'admin' ? '@drawable/admin_launch_splash' : '@drawable/rider_launch_splash';
+    const splashIconDrawable =
+      appTarget === 'admin' ? '@drawable/admin_splash_icon' : '@drawable/rider_splash_icon';
+    const iconBgColor = appTarget === 'admin' ? '#120A0C' : '#140B0D';
+
     let stylesXml = fs.readFileSync(stylesPath, 'utf8');
     if (!stylesXml.includes('android:statusBarColor')) {
       stylesXml = stylesXml.replace(
@@ -1004,13 +1282,65 @@ public class MainActivity extends BridgeActivity {
         <item name="android:statusBarColor">#141416</item>
         <item name="android:navigationBarColor">#141416</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowBackground">#141416</item>`
-      );
-      fs.writeFileSync(stylesPath, stylesXml, 'utf8');
-      console.log(
-        `Updated ${targetLabel} Android styles.xml with dark #141416 status and navigation bar theme.`
+        <item name="android:windowBackground">${splashBgColor}</item>`
       );
     }
+
+    const usesCoreSplash = stylesXml.includes('Theme.SplashScreen');
+    const targetLaunchStyle = usesCoreSplash
+      ? `<style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+        <item name="android:background">${launchDrawable}</item>
+        <item name="android:windowBackground">${launchDrawable}</item>
+        <item name="windowSplashScreenBackground">${splashBgColor}</item>
+        <item name="windowSplashScreenAnimatedIcon">${splashIconDrawable}</item>
+        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
+        <item name="android:statusBarColor">${splashBgColor}</item>
+        <item name="android:navigationBarColor">${splashBgColor}</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>`
+      : `<style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar">
+        <item name="android:background">${launchDrawable}</item>
+        <item name="android:windowBackground">${launchDrawable}</item>
+        <item name="android:statusBarColor">${splashBgColor}</item>
+        <item name="android:navigationBarColor">${splashBgColor}</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>`;
+
+    if (/<style name="AppTheme\.NoActionBarLaunch"[\s\S]*?<\/style>/.test(stylesXml)) {
+      stylesXml = stylesXml.replace(
+        /<style name="AppTheme\.NoActionBarLaunch"[\s\S]*?<\/style>/,
+        targetLaunchStyle
+      );
+    } else {
+      stylesXml = stylesXml.replace('</resources>', `    ${targetLaunchStyle}\n</resources>`);
+    }
+
+    // Android 12+ (API 31+) native cold-launch SplashScreen API attributes
+    const v31Dir = path.join(resDir, 'values-v31');
+    fs.mkdirSync(v31Dir, { recursive: true });
+    const v31Parent = usesCoreSplash ? 'Theme.SplashScreen' : 'AppTheme.NoActionBar';
+    const v31CoreItems = usesCoreSplash
+      ? `\n        <item name="windowSplashScreenBackground">${splashBgColor}</item>\n        <item name="windowSplashScreenAnimatedIcon">${splashIconDrawable}</item>\n        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>`
+      : '';
+    const v31StylesXml = `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme.NoActionBarLaunch" parent="${v31Parent}">${v31CoreItems}
+        <item name="android:windowSplashScreenBackground">${splashBgColor}</item>
+        <item name="android:windowSplashScreenAnimatedIcon">${splashIconDrawable}</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">${iconBgColor}</item>
+        <item name="android:windowBackground">${launchDrawable}</item>
+        <item name="android:statusBarColor">${splashBgColor}</item>
+        <item name="android:navigationBarColor">${splashBgColor}</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
+`;
+    fs.writeFileSync(path.join(v31Dir, 'styles.xml'), v31StylesXml, 'utf8');
+
+    fs.writeFileSync(stylesPath, stylesXml, 'utf8');
+    console.log(
+      `Updated ${targetLabel} Android styles.xml with dark #141416 status and navigation bar theme + ${targetLabel} launch splash.`
+    );
   }
 }
 

@@ -9,7 +9,6 @@ import {
   ChefHat,
   Clock,
   Edit3,
-  FolderPlus,
   Image as ImageIcon,
   Loader2,
   Lock,
@@ -46,14 +45,18 @@ import {
   subscribeToForegroundPush,
 } from '../lib/fcm';
 import {
+  getDishDisplayCategoryName,
+  isPermanentAllCategory,
+  resolveDishCategory,
+  resolveDishCategoryId,
+  subscribeToLiveCategories,
+} from '../lib/catalogSync';
+import {
   markSellerNotificationRead,
-  sellerDeleteCategory,
   sellerDeleteProduct,
-  sellerSaveCategory,
   sellerSaveProduct,
   sellerUpdateStoreProfile,
   subscribeToSellerNotifications,
-  subscribeToStoreCategories,
   subscribeToStoreProducts,
   uploadMarketplaceImage,
 } from '../lib/marketplace';
@@ -80,13 +83,13 @@ import { resolveUnifiedOrderStage } from '../lib/riderWorkflow';
 import {
   STORE_CATEGORIES,
   type AppPortal,
+  type MenuCategoryItem,
   type Order,
   type ProductCustomizationGroup,
   type SellerAdminConversation,
   type SellerAdminMessage,
   type SellerNotification,
   type StoreConversation,
-  type VendorCategory,
   type VendorProduct,
 } from '../types';
 import { DeliveryLocationPickerModal, type ConfirmedPinPayload } from './DeliveryMapPicker';
@@ -171,7 +174,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   // Store-scoped live data
   const [orders, setOrders] = useState<Order[]>([]);
   const [products, setProducts] = useState<VendorProduct[]>([]);
-  const [categories, setCategories] = useState<VendorCategory[]>([]);
+  const [officialCategories, setOfficialCategories] = useState<MenuCategoryItem[]>([]);
   const [notifications, setNotifications] = useState<SellerNotification[]>([]);
   const [storeConversations, setStoreConversations] = useState<StoreConversation[]>([]);
   const [adminConversation, setAdminConversation] = useState<SellerAdminConversation | null>(null);
@@ -192,16 +195,14 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   const [rejectReason, setRejectReason] = useState('');
 
   // Menu & Categories state
-  const [newCatName, setNewCatName] = useState('');
-  const [savingCat, setSavingCat] = useState(false);
-  const [deletingCatId, setDeletingCatId] = useState<string | null>(null);
   const [togglingOpenStatus, setTogglingOpenStatus] = useState(false);
   const [markingNotifId, setMarkingNotifId] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [productModalOpen, setProductModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<VendorProduct | null>(null);
   const [prodName, setProdName] = useState('');
-  const [prodCategory, setProdCategory] = useState('Main Dishes');
+  const [prodCategory, setProdCategory] = useState('Bukhari');
+  const [prodCategoryId, setProdCategoryId] = useState('');
   const [prodDesc, setProdDesc] = useState('');
   const [prodPrice, setProdPrice] = useState('');
   const [prodServing, setProdServing] = useState('Good for 1');
@@ -289,7 +290,9 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
     const unsubOrders = subscribeToSellerOrders(user.uid, sellerStore.storeId, setOrders);
     const unsubProducts = subscribeToStoreProducts(sellerStore.storeId, setProducts);
-    const unsubCategories = subscribeToStoreCategories(sellerStore.storeId, setCategories);
+    const unsubCategories = subscribeToLiveCategories((cats) =>
+      setOfficialCategories(cats.filter((c) => !isPermanentAllCategory(c)))
+    );
     const unsubConvs = subscribeToSellerConversations(
       user.uid,
       sellerStore.storeId,
@@ -535,11 +538,11 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     [notifications]
   );
 
-  const categoryOptions = useMemo(() => {
-    const base = categories.map((c) => c.name);
-    if (base.length === 0) return ['Main Dishes', 'Meals & Combos', 'Drinks', 'Snacks & Desserts'];
-    return Array.from(new Set(base));
-  }, [categories]);
+  const activeOfficialCategories = useMemo(() => {
+    return officialCategories
+      .filter((c) => c.isActive !== false && !isPermanentAllCategory(c))
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+  }, [officialCategories]);
 
   // === Strict Seller Access Guard ===
   if (sellerLoading) {
@@ -695,19 +698,6 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     }
   };
 
-  const handleDeleteCategory = async (catId: string, catName: string) => {
-    if (deletingCatId === catId) return;
-    setDeletingCatId(catId);
-    try {
-      await sellerDeleteCategory(catId);
-      notify(`Category "${catName}" deleted.`);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to delete category.', 'err');
-    } finally {
-      setDeletingCatId(null);
-    }
-  };
-
   const handleMarkNotificationRead = async (notificationId: string) => {
     if (markingNotifId === notificationId) return;
     setMarkingNotifId(notificationId);
@@ -733,9 +723,11 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   };
 
   const openAddProduct = () => {
+    const defaultCat = activeOfficialCategories[0] || null;
     setEditingProduct(null);
     setProdName('');
-    setProdCategory(categoryOptions[0] || 'Main Dishes');
+    setProdCategory(defaultCat ? defaultCat.name : 'Bukhari');
+    setProdCategoryId(defaultCat ? defaultCat.id : '');
     setProdDesc('');
     setProdPrice('');
     setProdServing('Good for 1');
@@ -748,9 +740,12 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   };
 
   const openEditProduct = (product: VendorProduct) => {
+    const matched = resolveDishCategory(product, activeOfficialCategories);
+    const defaultCat = activeOfficialCategories[0] || null;
     setEditingProduct(product);
     setProdName(product.name);
-    setProdCategory(product.category || categoryOptions[0] || 'Main Dishes');
+    setProdCategory(matched ? matched.name : product.category || defaultCat?.name || 'Bukhari');
+    setProdCategoryId(matched ? matched.id : product.categoryId || defaultCat?.id || '');
     setProdDesc(product.description);
     setProdPrice(String(product.price));
     setProdServing(product.servingSize || 'Good for 1');
@@ -781,11 +776,20 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     e.preventDefault();
     setSavingProduct(true);
     try {
+      const matched = resolveDishCategory(
+        { categoryId: prodCategoryId, category: prodCategory },
+        activeOfficialCategories
+      );
+      const finalCategory = matched ? matched.name : prodCategory;
+      const finalCategoryId = matched
+        ? matched.id
+        : prodCategoryId || resolveDishCategoryId({ category: finalCategory }, activeOfficialCategories);
       await sellerSaveProduct({
         store: sellerStore,
         existingId: editingProduct?.id,
         name: prodName,
-        category: prodCategory,
+        category: finalCategory,
+        categoryId: finalCategoryId,
         description: prodDesc,
         price: Number(prodPrice),
         servingSize: prodServing,
@@ -803,7 +807,8 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
           productId: editingProduct.id,
           updates: {
             name: prodName,
-            category: prodCategory,
+            category: finalCategory,
+            categoryId: finalCategoryId,
             description: prodDesc,
             price: Number(prodPrice),
             servingSize: prodServing,
@@ -831,6 +836,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
         existingId: product.id,
         name: product.name,
         category: product.category,
+        categoryId: product.categoryId,
         description: product.description,
         price: product.price,
         servingSize: product.servingSize,
@@ -879,25 +885,6 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
       notify(err instanceof Error ? err.message : 'Unable to delete dish.', 'err');
     } finally {
       setDeletingProduct(false);
-    }
-  };
-
-  const handleAddCategory = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!newCatName.trim()) return;
-    setSavingCat(true);
-    try {
-      await sellerSaveCategory({
-        store: sellerStore,
-        name: newCatName,
-        sortOrder: (categories.length + 1) * 10,
-      });
-      setNewCatName('');
-      notify('Category added to your store menu.');
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Unable to add category.', 'err');
-    } finally {
-      setSavingCat(false);
     }
   };
 
@@ -1454,57 +1441,33 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
               </button>
             </div>
 
-            {/* Categories Manager */}
+            {/* Official Menu Categories (Managed by Admin) */}
             <div className="rounded-2xl border border-zinc-800 bg-[#141416] p-4 space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <FolderPlus className="w-4 h-4 text-amber-400" />
-                  <h3 className="text-sm font-semibold text-white">Your Menu Categories</h3>
+                  <Tag className="w-4 h-4 text-amber-400" />
+                  <h3 className="text-sm font-semibold text-white">
+                    Official Food Categories (Managed by Admin)
+                  </h3>
                 </div>
-                <form onSubmit={handleAddCategory} className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    maxLength={40}
-                    value={newCatName}
-                    onChange={(e) => setNewCatName(e.target.value)}
-                    placeholder="e.g., Silog Meals, Milk Tea..."
-                    className="px-3 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
-                  />
-                  <button
-                    type="submit"
-                    disabled={savingCat || !newCatName.trim()}
-                    className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold disabled:opacity-50"
-                  >
-                    {savingCat ? 'Adding...' : 'Add'}
-                  </button>
-                </form>
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
+                  <Lock className="w-3 h-3 text-amber-400" />
+                  Select from Admin&apos;s approved categories when adding or editing dishes
+                </span>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {categories.length === 0 ? (
+                {activeOfficialCategories.length === 0 ? (
                   <p className="text-xs text-zinc-500">
-                    No custom categories yet — add categories above to organize your storefront menu.
+                    No active food categories configured yet by the administrator.
                   </p>
                 ) : (
-                  categories.map((cat) => (
+                  activeOfficialCategories.map((cat) => (
                     <span
                       key={cat.id}
-                      className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-xs text-zinc-200"
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-xs text-zinc-200"
                     >
                       {cat.name}
-                      <button
-                        type="button"
-                        disabled={deletingCatId === cat.id}
-                        onClick={() => void handleDeleteCategory(cat.id, cat.name)}
-                        aria-label={`Delete ${cat.name}`}
-                        className="text-zinc-500 hover:text-red-400 disabled:opacity-50"
-                      >
-                        {deletingCatId === cat.id ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <X className="w-3.5 h-3.5" />
-                        )}
-                      </button>
                     </span>
                   ))
                 )}
@@ -1657,7 +1620,8 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                         >
                           <div className="flex items-center justify-between gap-1.5 text-[10px] sm:text-[11px] leading-tight">
                             <span className="font-semibold uppercase tracking-wide text-zinc-500 truncate">
-                              {product.category}
+                              {getDishDisplayCategoryName(product, officialCategories) ||
+                                product.category}
                             </span>
                             <span
                               className={`font-bold shrink-0 ${
@@ -2633,16 +2597,31 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
                 <div>
                   <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Category *
+                    Category (Admin Official List) *
                   </label>
                   <select
-                    value={prodCategory}
-                    onChange={(e) => setProdCategory(e.target.value)}
+                    required
+                    value={prodCategoryId || ''}
+                    onChange={(e) => {
+                      const chosen = activeOfficialCategories.find(
+                        (c) => c.id === e.target.value
+                      );
+                      if (chosen) {
+                        setProdCategoryId(chosen.id);
+                        setProdCategory(chosen.name);
+                      }
+                    }}
                     className="w-full px-3.5 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
                   >
-                    {categoryOptions.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
+                    {!activeOfficialCategories.some((c) => c.id === prodCategoryId) &&
+                      prodCategory && (
+                        <option value={prodCategoryId || ''}>
+                          {prodCategory} (Legacy — select official category)
+                        </option>
+                      )}
+                    {activeOfficialCategories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
                       </option>
                     ))}
                   </select>

@@ -516,6 +516,7 @@ export async function sellerSetFreeFeaturedDish(params: {
     productId: product.id,
     dishName: clampString(product.name, 120) || 'Featured Dish',
     category: clampString(product.category, 80) || 'Menu',
+    ...(product.categoryId ? { categoryId: clampString(product.categoryId, 128) } : {}),
     description: clampString(product.description, 500),
     price: roundMoney(Number(product.price) || 0),
     servingSize: clampString(product.servingSize, 80),
@@ -896,6 +897,9 @@ export async function sellerPurchasePaidFeaturedDish(params: {
         storeName: liveStoreName,
         dishName: liveDishName,
         category: clampString(liveProd.category || product.category, 80) || 'Menu',
+        ...(liveProd.categoryId || product.categoryId
+          ? { categoryId: clampString(liveProd.categoryId || product.categoryId, 128) }
+          : {}),
         description: clampString(liveProd.description ?? product.description, 500),
         price: roundMoney(Number(liveProd.price ?? product.price) || 0),
         servingSize: clampString(liveProd.servingSize ?? product.servingSize, 80),
@@ -1258,6 +1262,9 @@ export async function sellerRenewFeaturedDish(params: {
         storeName: liveStoreName,
         dishName: liveDishName,
         category: clampString(liveProd.category || listing.category, 80) || 'Menu',
+        ...(liveProd.categoryId || listing.categoryId
+          ? { categoryId: clampString(liveProd.categoryId || listing.categoryId, 128) }
+          : {}),
         description: clampString(liveProd.description ?? listing.description, 500),
         price: roundMoney(Number(liveProd.price ?? listing.price) || 0),
         servingSize: clampString(liveProd.servingSize ?? listing.servingSize, 80),
@@ -1485,6 +1492,7 @@ export async function syncFeaturedDishesForProductChange(params: {
   updates?: {
     name?: string;
     category?: string;
+    categoryId?: string;
     description?: string;
     price?: number;
     servingSize?: string;
@@ -1513,6 +1521,7 @@ export async function syncFeaturedDishesForProductChange(params: {
         if (storeName !== undefined) patch.storeName = clampString(storeName, 100) || 'Partner Store';
         if (updates.name !== undefined) patch.dishName = clampString(updates.name, 120) || 'Dish';
         if (updates.category !== undefined) patch.category = clampString(updates.category, 80) || 'Menu';
+        if (updates.categoryId !== undefined) patch.categoryId = clampString(updates.categoryId, 128);
         if (updates.description !== undefined) patch.description = clampString(updates.description, 500);
         if (updates.price !== undefined) patch.price = roundMoney(Number(updates.price) || 0);
         if (updates.servingSize !== undefined) patch.servingSize = clampString(updates.servingSize, 80);
