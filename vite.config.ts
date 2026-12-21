@@ -65,7 +65,7 @@ export default defineConfig(() => {
         style="position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:max(1.5rem,env(safe-area-inset-top)) max(1.5rem,env(safe-area-inset-right)) max(1.25rem,env(safe-area-inset-bottom)) max(1.5rem,env(safe-area-inset-left));background:radial-gradient(ellipse 90% 68% at 50% 40%,#240B0E 0%,#110B0D 46%,#070709 100%);color:#FAF6EE;text-align:center;font-family:'Plus Jakarta Sans',system-ui,-apple-system,sans-serif;"
       >
         <div
-          style="width:clamp(136px,37vw,186px);height:clamp(136px,37vw,186px);border-radius:9999px;background:radial-gradient(circle at 50% 42%,#1D1214 0%,#0E0B0C 72%,#070709 100%);padding:3.2%;display:flex;align-items:center;justify-content:center;margin-bottom:24px;box-shadow:0 0 0 1.5px rgba(245,190,68,0.68),0 0 0 6px rgba(153,27,27,0.22),0 20px 52px -12px rgba(0,0,0,0.92),0 0 42px -4px rgba(245,158,11,0.24);"
+          style="width:clamp(142px,39vw,196px);height:clamp(142px,39vw,196px);border-radius:24%;background:radial-gradient(circle at 50% 42%,#1D1214 0%,#0E0B0C 72%,#070709 100%);padding:2.2%;display:flex;align-items:center;justify-content:center;margin-bottom:24px;box-shadow:0 0 0 1px rgba(245,190,68,0.52),0 0 0 6px rgba(153,27,27,0.20),0 22px 56px -14px rgba(0,0,0,0.94),0 0 44px -6px rgba(245,158,11,0.24);"
         >
           <img
             src="/rider-splash-logo.png"
@@ -189,8 +189,8 @@ export default defineConfig(() => {
               scope: '/',
               display: 'standalone',
               orientation: 'portrait',
-              theme_color: '#0A0A0C',
-              background_color: '#0A0A0C',
+              theme_color: '#070709',
+              background_color: '#070709',
               categories: ['business', 'food'],
               icons: [
                 {

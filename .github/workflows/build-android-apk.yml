@@ -324,7 +324,7 @@ jobs:
           APK_FILE=$(ls -1 apk-output/*.apk | head -n 1)
           BUILD_TOOLS=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
 
-          BADGING_OUT=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK_FILE" | head -n 3)
+          BADGING_OUT=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$APK_FILE" | head -n 25)
           if ! echo "$BADGING_OUT" | grep -q "package: name='${PKG}'"; then
             echo "::error::APK package ID does not match ${PKG}: $BADGING_OUT"
             exit 1
@@ -332,6 +332,38 @@ jobs:
           if ! echo "$BADGING_OUT" | grep -q "versionCode='${GITHUB_RUN_NUMBER}'"; then
             echo "::error::APK versionCode does not match ${GITHUB_RUN_NUMBER}: $BADGING_OUT"
             exit 1
+          fi
+          if [ "$TARGET" = "rider" ]; then
+            if ! echo "$BADGING_OUT" | grep -q "application-label:'Bailen Food Hub Rider'"; then
+              echo "::error::Rider APK application-label does not match 'Bailen Food Hub Rider': $BADGING_OUT"
+              exit 1
+            fi
+            RESOURCES_OUT=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump resources "$APK_FILE")
+            for REQUIRED_RES in \
+              "mipmap/ic_launcher" \
+              "mipmap/ic_launcher_round" \
+              "mipmap/ic_launcher_foreground" \
+              "drawable/rider_ic_launcher_background" \
+              "drawable/rider_launch_splash" \
+              "drawable/rider_splash_icon" \
+              "drawable/splash"; do
+              if ! echo "$RESOURCES_OUT" | grep -q "$REQUIRED_RES"; then
+                echo "::error::Built Rider APK is missing required Android resource '${REQUIRED_RES}'."
+                exit 1
+              fi
+            done
+            APK_ZIP_LIST=$(unzip -Z1 "$APK_FILE")
+            for REQUIRED_ENTRY in \
+              "assets/public/rider-splash-logo.png" \
+              "assets/public/rider-icon-192x192.png" \
+              "assets/public/rider-icon-512x512.png" \
+              "res/mipmap-anydpi-v26/ic_launcher.xml"; do
+              if ! echo "$APK_ZIP_LIST" | grep -q "^${REQUIRED_ENTRY}$"; then
+                echo "::error::Built Rider APK archive is missing '${REQUIRED_ENTRY}'."
+                exit 1
+              fi
+            done
+            echo "Verified Rider launcher icon, adaptive XML, splash drawables, and web splash assets inside APK."
           fi
 
           APKSIGNER_OUT=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --print-certs "$APK_FILE")

@@ -138,6 +138,43 @@ if (appTarget === 'rider' && fs.existsSync(resDir)) {
   const riderResSrc = path.join(rootDir, 'resources', 'rider', 'android', 'res');
   const mipmapDirs = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
 
+  // Remove conflicting Capacitor template launcher/splash resources (e.g. .webp icons,
+  // mipmap-anydpi-v33 monochrome XML overrides, vector ic_launcher_foreground.xml,
+  // and default drawable*/splash.png assets) so Rider assets always take 100% precedence.
+  for (const entry of fs.readdirSync(resDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const entryDir = path.join(resDir, entry.name);
+    if (/^mipmap-anydpi-v(?!26$)\d+/i.test(entry.name)) {
+      fs.rmSync(entryDir, { recursive: true, force: true });
+      continue;
+    }
+    if (entry.name.startsWith('mipmap-')) {
+      for (const file of fs.readdirSync(entryDir)) {
+        if (/^ic_launcher.*\.(webp|xml)$/i.test(file)) {
+          fs.rmSync(path.join(entryDir, file), { force: true });
+        }
+      }
+      continue;
+    }
+    if (entry.name.startsWith('drawable')) {
+      for (const file of fs.readdirSync(entryDir)) {
+        if (
+          /^ic_launcher_(foreground|background)\./i.test(file) ||
+          /^splash(\.9)?\.(png|jpg|jpeg|webp|xml)$/i.test(file)
+        ) {
+          fs.rmSync(path.join(entryDir, file), { force: true });
+        }
+      }
+      continue;
+    }
+    if (/^values-night(?:-v\d+)?$/i.test(entry.name)) {
+      const nightStyles = path.join(entryDir, 'styles.xml');
+      if (fs.existsSync(nightStyles)) {
+        fs.rmSync(nightStyles, { force: true });
+      }
+    }
+  }
+
   for (const dirName of mipmapDirs) {
     const targetDir = path.join(resDir, dirName);
     fs.mkdirSync(targetDir, { recursive: true });
@@ -161,12 +198,12 @@ if (appTarget === 'rider' && fs.existsSync(resDir)) {
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
     <gradient
         android:type="radial"
-        android:gradientRadius="72%p"
+        android:gradientRadius="74%p"
         android:centerX="0.5"
         android:centerY="0.45"
-        android:startColor="#2A1113"
-        android:centerColor="#181012"
-        android:endColor="#111114" />
+        android:startColor="#280D10"
+        android:centerColor="#13090B"
+        android:endColor="#09090B" />
 </shape>
 `;
   fs.writeFileSync(path.join(drawableDir, 'rider_ic_launcher_background.xml'), riderAdaptiveBgXml, 'utf8');
@@ -188,12 +225,12 @@ if (appTarget === 'rider' && fs.existsSync(resDir)) {
   if (fs.existsSync(bgColorsPath)) {
     const bgXml = fs
       .readFileSync(bgColorsPath, 'utf8')
-      .replace(/#[0-9a-fA-F]{6,8}/, '#141416');
+      .replace(/#[0-9a-fA-F]{6,8}/, '#09090B');
     fs.writeFileSync(bgColorsPath, bgXml, 'utf8');
   } else {
     fs.writeFileSync(
       bgColorsPath,
-      `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#141416</color>\n</resources>\n`,
+      `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#09090B</color>\n</resources>\n`,
       'utf8'
     );
   }
@@ -223,6 +260,14 @@ if (appTarget === 'rider' && fs.existsSync(resDir)) {
     fs.writeFileSync(stringsPath, stringsXml, 'utf8');
   }
 
+  // Ensure AndroidManifest.xml points cleanly to @mipmap/ic_launcher, @mipmap/ic_launcher_round, and @string/app_name
+  let riderManifest = fs.readFileSync(manifestPath, 'utf8');
+  riderManifest = riderManifest
+    .replace(/(<application\b[^>]*android:icon=")[^"]*(")/, '$1@mipmap/ic_launcher$2')
+    .replace(/(<application\b[^>]*android:roundIcon=")[^"]*(")/, '$1@mipmap/ic_launcher_round$2')
+    .replace(/(<application\b[^>]*android:label=")[^"]*(")/, '$1@string/app_name$2');
+  fs.writeFileSync(manifestPath, riderManifest, 'utf8');
+
   // Copy Rider native splash artwork (pre-padded for Android 12+ circular splash mask safety)
   const drawableNodpiDir = path.join(resDir, 'drawable-nodpi');
   fs.mkdirSync(drawableNodpiDir, { recursive: true });
@@ -250,12 +295,14 @@ if (appTarget === 'rider' && fs.existsSync(resDir)) {
     </item>
     <item
         android:gravity="center"
-        android:width="220dp"
-        android:height="220dp"
+        android:width="228dp"
+        android:height="228dp"
         android:drawable="@drawable/rider_splash_icon" />
 </layer-list>
 `;
   fs.writeFileSync(path.join(drawableDir, 'rider_launch_splash.xml'), riderLaunchSplashXml, 'utf8');
+  // Replace default @drawable/splash entry with the exact same Rider splash layer-list
+  fs.writeFileSync(path.join(drawableDir, 'splash.xml'), riderLaunchSplashXml, 'utf8');
 
   console.log('Applied Bailen Food Hub Rider adaptive icons, display labels, and dark/red/gold splash resources.');
 } else if (appTarget === 'admin' && fs.existsSync(resDir)) {

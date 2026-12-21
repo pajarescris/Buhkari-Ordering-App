@@ -386,25 +386,25 @@ export function AppSplashScreen({
           <div className="bfh-splash-logo-enter relative flex items-center justify-center mb-6 sm:mb-7">
             <div
               aria-hidden="true"
-              className="absolute -inset-4 rounded-full"
+              className="absolute -inset-4 rounded-[28%]"
               style={{
                 background:
                   'radial-gradient(circle, rgba(245, 158, 11, 0.28) 0%, rgba(185, 28, 28, 0.16) 54%, transparent 74%)',
               }}
             />
             <div
-              className="relative flex items-center justify-center rounded-full p-[3.2%]"
+              className="relative flex items-center justify-center rounded-[24%] p-[2.2%]"
               style={{
-                width: 'clamp(136px, 37vw, 186px)',
-                height: 'clamp(136px, 37vw, 186px)',
+                width: 'clamp(142px, 39vw, 196px)',
+                height: 'clamp(142px, 39vw, 196px)',
                 background:
                   'radial-gradient(circle at 50% 42%, #1D1214 0%, #0E0B0C 72%, #070709 100%)',
                 boxShadow:
-                  '0 0 0 1.5px rgba(245, 190, 68, 0.68), 0 0 0 6px rgba(153, 27, 27, 0.22), 0 20px 52px -12px rgba(0, 0, 0, 0.92), 0 0 42px -4px rgba(245, 158, 11, 0.24)',
+                  '0 0 0 1px rgba(245, 190, 68, 0.52), 0 0 0 6px rgba(153, 27, 27, 0.20), 0 22px 56px -14px rgba(0, 0, 0, 0.94), 0 0 44px -6px rgba(245, 158, 11, 0.24)',
               }}
             >
               {logoFailed ? (
-                <div className="w-full h-full rounded-full bg-[#141416] flex flex-col items-center justify-center text-[#FBBF24] px-3">
+                <div className="w-full h-full rounded-[22%] bg-[#141416] flex flex-col items-center justify-center text-[#FBBF24] px-3">
                   <span className="font-display text-lg font-bold leading-tight">BFH</span>
                   <span className="text-[11px] font-bold tracking-[0.18em] text-red-400 uppercase mt-0.5">
                     Rider
@@ -414,8 +414,8 @@ export function AppSplashScreen({
                 <img
                   src={RIDER_SPLASH_LOGO_URL}
                   alt="Bailen Food Hub Rider"
-                  width={186}
-                  height={186}
+                  width={196}
+                  height={196}
                   decoding="async"
                   fetchPriority="high"
                   referrerPolicy="no-referrer"
