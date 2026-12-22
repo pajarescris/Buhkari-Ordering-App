@@ -1208,7 +1208,9 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                       ? '· Reconnecting & buffering GPS'
                       : liveTracking.connectionStatus === 'error'
                         ? '· GPS Permission Needed'
-                        : '· Updating every 12s'}
+                        : liveTracking.connectionStatus === 'connecting'
+                          ? '· Syncing live GPS...'
+                          : '· Updating every 12s'}
                   </span>
                 </div>
                 <p className="text-[11px] opacity-85 font-mono tabular-nums truncate">

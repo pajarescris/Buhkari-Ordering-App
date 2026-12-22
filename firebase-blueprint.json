@@ -2275,6 +2275,33 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["applicationId", "applicantUid", "email", "fullName", "phone", "barangay", "completeAddress", "vehicleType", "plateNumber", "status", "createdAt", "updatedAt"]
+    },
+    "LiveRiderTrackingPoint": {
+      "title": "LiveRiderTrackingPoint",
+      "description": "Single latest live GPS coordinate record per active out_for_delivery order; deleted upon completion or cancellation.",
+      "type": "object",
+      "properties": {
+        "activeOrderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 60 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "riderId": { "type": "string", "maxLength": 60 },
+        "riderDocId": { "type": "string", "maxLength": 128 },
+        "riderAuthUid": { "type": "string", "maxLength": 128 },
+        "riderName": { "type": "string", "maxLength": 100 },
+        "riderPhone": { "type": "string", "maxLength": 30 },
+        "vehicleType": { "type": "string", "maxLength": 40 },
+        "plateNumber": { "type": "string", "maxLength": 30 },
+        "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+        "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+        "heading": { "type": "number" },
+        "speedMps": { "type": "number" },
+        "accuracyMeters": { "type": "number" },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "updatedAtMs": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "stopped"] },
+        "connectionState": { "type": "string", "enum": ["online", "reconnecting"] }
+      },
+      "required": ["activeOrderId", "customerId", "riderId", "riderAuthUid", "latitude", "longitude", "timestamp", "updatedAtMs", "status", "connectionState"]
     }
   },
   "firestore": {
@@ -2505,6 +2532,10 @@
     "/rider_fcm_tokens/{tokenId}": {
       "schema": { "$ref": "#/entities/RiderFcmToken" },
       "description": "Approved active rider FCM device push tokens for open dispatch and assignment notifications."
+    },
+    "/liveTracking/{orderId}": {
+      "schema": { "$ref": "#/entities/LiveRiderTrackingPoint" },
+      "description": "Single latest live GPS coordinate record for active out_for_delivery orders when Realtime Database relay is unavailable."
     }
   }
 }

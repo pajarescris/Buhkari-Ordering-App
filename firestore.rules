@@ -850,6 +850,30 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidLiveTrackingPoint(d, orderId) {
+      return d.keys().hasOnly([
+          'activeOrderId', 'customerId', 'riderId', 'riderAuthUid',
+          'riderName', 'riderPhone', 'vehicleType', 'plateNumber',
+          'latitude', 'longitude', 'heading', 'speedMps', 'accuracyMeters',
+          'timestamp', 'updatedAtMs', 'status', 'connectionState'
+        ]) &&
+        d.activeOrderId == orderId &&
+        d.customerId is string && d.customerId.size() <= 128 &&
+        d.riderAuthUid == request.auth.uid &&
+        d.latitude is number && d.latitude >= -90 && d.latitude <= 90 &&
+        d.longitude is number && d.longitude >= -180 && d.longitude <= 180 &&
+        d.timestamp is string && d.timestamp.size() <= 64 &&
+        d.updatedAtMs is number && d.updatedAtMs > 0;
+    }
+
+    function canRiderTrackOrder(orderId) {
+      let ord = get(/databases/$(database)/documents/orders/$(orderId)).data;
+      let rId = emailToId(request.auth.token.email);
+      return ord.status == 'out_for_delivery' &&
+        incoming().customerId == ord.customerId &&
+        (ord.get('riderId', '') == rId || ord.get('assignedRiderId', '') == rId);
+    }
+
     // Strictly PII-FREE dispatch queue payload (no customerPhone, street address, GPS, or seller phone)
     function isValidDeliveryDispatch(data, dispatchId) {
       return data.keys().hasOnly([
@@ -2135,19 +2159,19 @@ service cloud.firestore {
 
     // 1. Admins directory
     match /admins/{uid} {
-      allow get: if isValidId(uid) && (isOwner(uid) || isBootstrappedAdmin());
+      allow get: if isOwner(uid) || isBootstrappedAdmin();
       allow list: if isBootstrappedAdmin();
       allow create, update: if isBootstrappedAdmin() && isValidId(uid) &&
         incoming().keys().hasOnly(['uid', 'email', 'createdAt']) &&
         incoming().uid == uid &&
         isStringBetween(incoming().email, 5, 160) &&
         crNow();
-      allow delete: if isBootstrappedAdmin() && isValidId(uid);
+      allow delete: if isBootstrappedAdmin();
     }
 
     // 2. Customer Profiles (Strict PII Isolation)
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow get: if isOwner(userId) || isAdmin();
       allow list: if isBootstrappedAdmin();
       allow create, update: if isVerifiedSignedIn() &&
         isValidId(userId) &&
@@ -2194,8 +2218,8 @@ service cloud.firestore {
 
       // Saved Delivery Addresses subcollection
       match /addresses/{addressId} {
-        allow get: if isValidId(userId) && isValidId(addressId) && (isOwner(userId) || isAdmin());
-        allow list: if isValidId(userId) && (isOwner(userId) || isBootstrappedAdmin());
+        allow get: if isOwner(userId) || isAdmin();
+        allow list: if isOwner(userId) || isBootstrappedAdmin();
         allow create, update: if isValidId(userId) &&
           isValidId(addressId) &&
           isValidDeliveryAddress(incoming(), userId, addressId) &&
@@ -2222,34 +2246,32 @@ service cloud.firestore {
                   )
                 )
           );
-        allow delete: if isValidId(userId) && isValidId(addressId) && (isOwner(userId) || isAdmin());
+        allow delete: if isOwner(userId) || isAdmin();
       }
     }
 
     // 3. Menu Items (Public catalog read, Admin-only write)
     match /menuItems/{itemId} {
-      allow get: if isValidId(itemId);
-      allow list: if true;
+      allow get, list: if true;
       allow create, update: if isAdmin() && isValidId(itemId) &&
         isValidMenuItem(incoming(), itemId) &&
         upNow() &&
         (resource == null
           ? crNow()
           : (incoming().id == existing().id && crSame()));
-      allow delete: if isAdmin() && isValidId(itemId);
+      allow delete: if isAdmin();
     }
 
     // 4. Delivery Areas — Exclusive 14 Bailen, Cavite Barangays (Public read, Admin-only write)
     match /deliveryAreas/{areaId} {
-      allow get: if isValidId(areaId);
-      allow list: if true;
+      allow get, list: if true;
       allow create, update: if isAdmin() && isValidId(areaId) &&
         isValidDeliveryArea(incoming(), areaId) &&
         upNow() &&
         (resource == null
           ? crNow()
           : (incoming().id == existing().id && crSame()));
-      allow delete: if isAdmin() && isValidId(areaId);
+      allow delete: if isAdmin();
     }
 
     // 5. Riders Directory (PII Protected: Admin or Own Rider Profile)
@@ -2644,7 +2666,7 @@ service cloud.firestore {
         (resource == null
           ? crNow()
           : (incoming().promotionId == existing().promotionId && crSame()));
-      allow delete: if isAdmin() && isValidId(promotionId);
+      allow delete: if isAdmin();
     }
 
     // 10b. Store Announcements (Admin-Controlled Broadcasts Visible to Signed-In Customers)
@@ -2663,7 +2685,7 @@ service cloud.firestore {
         (resource == null
           ? crNow()
           : (incoming().announcementId == existing().announcementId && crSame()));
-      allow delete: if isAdmin() && isValidId(announcementId);
+      allow delete: if isAdmin();
     }
 
     // 11. Customer Notification Settings (Per-Customer Privacy & Preference Controls)
@@ -2689,8 +2711,7 @@ service cloud.firestore {
 
     // 12. Dynamic Menu Categories (Public read, Admin-only write)
     match /menuCategories/{categoryId} {
-      allow get: if isValidId(categoryId);
-      allow list: if true;
+      allow get, list: if true;
       allow create, update: if isAdmin() && isValidId(categoryId) &&
         isValidMenuCategory(incoming(), categoryId) &&
         (categoryId != 'cat_all' || incoming().isActive == true) &&
@@ -2698,20 +2719,19 @@ service cloud.firestore {
         (resource == null
           ? crNow()
           : (incoming().id == existing().id && crSame()));
-      allow delete: if isAdmin() && isValidId(categoryId) && categoryId != 'cat_all';
+      allow delete: if isAdmin() && categoryId != 'cat_all';
     }
 
     // 13. Homepage Promotional Ad Slideshow (Public read, Admin-only write)
     match /adSlides/{slideId} {
-      allow get: if isValidId(slideId);
-      allow list: if true;
+      allow get, list: if true;
       allow create, update: if isAdmin() && isValidId(slideId) &&
         isValidAdSlide(incoming(), slideId) &&
         upNow() &&
         (resource == null
           ? crNow()
           : (incoming().id == existing().id && crSame()));
-      allow delete: if isAdmin() && isValidId(slideId);
+      allow delete: if isAdmin();
     }
 
     // 14. Shared Dish & Marketplace Media Assets (Public single-doc get, Admin or Verified Owner create)
@@ -2725,7 +2745,7 @@ service cloud.firestore {
           isAdmin() ||
           (isVerifiedSignedIn() && 'ownerUid' in incoming() && incoming().ownerUid == request.auth.uid)
         );
-      allow delete: if isValidId(assetId) && (
+      allow delete: if (
         isAdmin() ||
         (isVerifiedSignedIn() && 'ownerUid' in existing() && existing().ownerUid == request.auth.uid)
       );
@@ -2733,14 +2753,10 @@ service cloud.firestore {
 
     // 15. Rider Notification Inbox (Private Per-Rider Alerts: Assignments, Reassignments, Cancellations, Admin Instructions)
     match /rider_notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && isVerifiedSignedIn() && (
-        isAdmin() ||
-        (existing().riderDocId == emailToId(request.auth.token.email) && isActiveRider())
-      );
-      allow list: if isVerifiedSignedIn() && (
-        isBootstrappedAdmin() ||
-        (hasCustomerEmailSignedIn() && resource.data.riderDocId == emailToId(request.auth.token.email))
-      );
+      allow get: if isAdmin() ||
+        (isActiveRider() && existing().riderDocId == emailToId(request.auth.token.email));
+      allow list: if isBootstrappedAdmin() ||
+        (hasCustomerEmailSignedIn() && resource.data.riderDocId == emailToId(request.auth.token.email));
       allow create, update: if isValidId(notificationId) &&
         isValidRiderNotification(incoming(), notificationId) &&
         upNow() && (
@@ -2766,22 +2782,16 @@ service cloud.firestore {
                 )
               )
         );
-      allow delete: if isValidId(notificationId) && isVerifiedSignedIn() && (
-        isAdmin() ||
-        (existing().riderDocId == emailToId(request.auth.token.email) && isActiveRider())
-      );
+      allow delete: if isAdmin() ||
+        (isActiveRider() && existing().riderDocId == emailToId(request.auth.token.email));
     }
 
     // 16. Rider COD Collections & Reconciliation Ledger (Shared Financial Record: Rider Create on Delivered Assigned Order, Admin Verify)
     match /rider_cod_collections/{collectionId} {
-      allow get: if isValidId(collectionId) && isVerifiedSignedIn() && (
-        isAdmin() ||
-        (existing().riderDocId == emailToId(request.auth.token.email) && isActiveRider())
-      );
-      allow list: if isVerifiedSignedIn() && (
-        isBootstrappedAdmin() ||
-        (hasCustomerEmailSignedIn() && resource.data.riderDocId == emailToId(request.auth.token.email))
-      );
+      allow get: if isAdmin() ||
+        (isActiveRider() && existing().riderDocId == emailToId(request.auth.token.email));
+      allow list: if isBootstrappedAdmin() ||
+        (hasCustomerEmailSignedIn() && resource.data.riderDocId == emailToId(request.auth.token.email));
       allow create, update: if isOfficialLaunchMode() &&
         isValidId(collectionId) &&
         isValidRiderCodCollection(incoming(), collectionId) &&
@@ -2819,14 +2829,14 @@ service cloud.firestore {
                 isDeliveredOrderForActiveRider(get(/databases/$(database)/documents/orders/$(collectionId)).data)
               )
         );
-      allow delete: if isAdmin() && isValidId(collectionId);
+      allow delete: if isAdmin();
     }
 
     // 17. Authorized Admin FCM Push Tokens (Admin-Only Multi-Device Registration)
     match /admin_fcm_tokens/{tokenId} {
-      allow get: if isValidId(tokenId) && isAdmin();
-      allow list: if isVerifiedEmailSignedIn() && (
-        isBootstrappedAdmin() ||
+      allow get: if isAdmin();
+      allow list: if isBootstrappedAdmin() || (
+        isVerifiedEmailSignedIn() &&
         resource.data.adminUid == request.auth.uid
       );
       allow create, update: if isAdmin() &&
@@ -2848,7 +2858,7 @@ service cloud.firestore {
                 ])
               )
         );
-      allow delete: if isAdmin() && isValidId(tokenId) && (
+      allow delete: if isAdmin() && (
         isBootstrappedAdmin() ||
         existing().adminUid == request.auth.uid
       );
@@ -3031,7 +3041,7 @@ service cloud.firestore {
 
     // 21. Customer FCM Device Tokens (Owner-Only Multi-Device Background Push Registration)
     match /customer_fcm_tokens/{tokenId} {
-      allow get: if isValidId(tokenId) && isVerifiedSignedIn() && (
+      allow get: if isVerifiedSignedIn() && (
         isAdmin() ||
         existing().customerId == request.auth.uid
       );
@@ -3058,7 +3068,7 @@ service cloud.firestore {
                 ])
               )
         );
-      allow delete: if isVerifiedSignedIn() && isValidId(tokenId) && (
+      allow delete: if isVerifiedSignedIn() && (
         isAdmin() ||
         existing().customerId == request.auth.uid
       );
@@ -3205,8 +3215,7 @@ service cloud.firestore {
 
     // 24. Vendor Food Products (Public Catalog Read, Strict Own Approved Store Seller Write)
     match /products/{productId} {
-      allow get: if isValidId(productId);
-      allow list: if true;
+      allow get, list: if true;
       allow create, update: if isValidId(productId) &&
         isValidVendorProduct(incoming(), productId) &&
         upNow() && (
@@ -3224,7 +3233,7 @@ service cloud.firestore {
                 'customizationEnabled', 'customizationGroups', 'updatedAt'
               ])
         );
-      allow delete: if isValidId(productId) && (
+      allow delete: if (
         isAdmin() ||
         (
           existing().ownerUid == request.auth.uid &&
@@ -3235,8 +3244,7 @@ service cloud.firestore {
 
     // 25. Vendor Food Categories (Public Catalog Read, Strict Own Approved Store Seller Write)
     match /categories/{categoryId} {
-      allow get: if isValidId(categoryId);
-      allow list: if true;
+      allow get, list: if true;
       allow create, update: if isValidId(categoryId) &&
         isValidVendorCategory(incoming(), categoryId) &&
         upNow() && (
@@ -3252,7 +3260,7 @@ service cloud.firestore {
                 'name', 'sortOrder', 'isActive', 'updatedAt'
               ])
         );
-      allow delete: if isValidId(categoryId) && (
+      allow delete: if (
         isAdmin() ||
         (
           existing().ownerUid == request.auth.uid &&
@@ -3263,8 +3271,7 @@ service cloud.firestore {
 
     // 26. Store Reviews (Public Read, Verified Customer Own Review Create/Update)
     match /storeReviews/{reviewId} {
-      allow get: if isValidId(reviewId);
-      allow list: if true;
+      allow get, list: if true;
       allow create, update: if isVerifiedSignedIn() &&
         isValidId(reviewId) &&
         isValidStoreReview(incoming(), reviewId) &&
@@ -3283,7 +3290,7 @@ service cloud.firestore {
                 ])
               )
         );
-      allow delete: if isValidId(reviewId) && isVerifiedSignedIn() && (
+      allow delete: if isVerifiedSignedIn() && (
         isAdmin() ||
         existing().customerId == request.auth.uid
       );
@@ -3951,8 +3958,7 @@ service cloud.firestore {
 
     // 41. Featured Dishes (Public Customer Feed; Permanent Free Slot / Independent Paid Subscriptions)
     match /featuredDishes/{featuredId} {
-      allow get: if isValidId(featuredId);
-      allow list: if true;
+      allow get, list: if true;
       allow create, update: if isValidId(featuredId) &&
         isValidFeaturedDish(incoming(), featuredId) &&
         upNow() &&
@@ -4448,17 +4454,17 @@ service cloud.firestore {
 
     // 57. Open Rider Dispatch Queue (Strictly PII-Free Pre-Acceptance, Atomic Winner Lock)
     match /deliveryDispatches/{dispatchId} {
-      allow get: if isValidId(dispatchId) && request.auth != null && (
+      allow get: if isValidId(dispatchId) && (
         isAdmin() ||
         hasCustomerEmailSignedIn() ||
-        existing().storeOwnerUid == request.auth.uid
+        (request.auth != null && existing().storeOwnerUid == request.auth.uid)
       );
-      allow list: if isVerifiedSignedIn() && (
-        isBootstrappedAdmin() ||
-        (hasCustomerEmailSignedIn() && resource.data.status in ['available', 'reopened']) ||
-        (hasCustomerEmailSignedIn() && resource.data.assignedRiderAuthUid == request.auth.uid) ||
-        resource.data.storeOwnerUid == request.auth.uid
-      );
+      allow list: if isBootstrappedAdmin() ||
+        (hasCustomerEmailSignedIn() && (
+          resource.data.status in ['available', 'reopened'] ||
+          resource.data.assignedRiderAuthUid == request.auth.uid
+        )) ||
+        (isVerifiedSignedIn() && resource.data.storeOwnerUid == request.auth.uid);
       allow create, update: if isValidId(dispatchId) &&
         request.auth != null &&
         isValidDeliveryDispatch(incoming(), dispatchId) &&
@@ -4480,7 +4486,7 @@ service cloud.firestore {
 
     // 58. Immutable Dispatch Event Audit Trail
     match /dispatchEvents/{eventId} {
-      allow get: if isValidId(eventId) && isAdmin();
+      allow get: if isAdmin();
       allow list: if isBootstrappedAdmin();
       allow create: if isValidId(eventId) &&
         request.auth != null &&
@@ -4540,16 +4546,11 @@ service cloud.firestore {
 
     // 60. Rider FCM Push Tokens (Multi-Device Android & Web Dispatch Notifications)
     match /rider_fcm_tokens/{tokenId} {
-      allow get: if isValidId(tokenId) && request.auth != null && (
-        isAdmin() ||
-        (hasCustomerEmailSignedIn() && existing().riderDocId == emailToId(request.auth.token.email))
-      );
-      allow list: if isVerifiedSignedIn() && (
-        isBootstrappedAdmin() ||
-        (hasCustomerEmailSignedIn() && resource.data.riderAuthUid == request.auth.uid)
-      );
+      allow get: if isAdmin() ||
+        (hasCustomerEmailSignedIn() && existing().riderDocId == emailToId(request.auth.token.email));
+      allow list: if isBootstrappedAdmin() ||
+        (hasCustomerEmailSignedIn() && resource.data.riderAuthUid == request.auth.uid);
       allow create, update: if isValidId(tokenId) &&
-        request.auth != null &&
         isValidRiderFcmToken(incoming(), tokenId) &&
         upNow() && (
           isAdmin() ||
@@ -4567,10 +4568,23 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if isValidId(tokenId) && request.auth != null && (
-        isAdmin() ||
-        (hasCustomerEmailSignedIn() && existing().riderAuthUid == request.auth.uid)
-      );
+      allow delete: if isAdmin() ||
+        (hasCustomerEmailSignedIn() && existing().riderAuthUid == request.auth.uid);
+    }
+
+    // 61. Live Delivery GPS Tracking (Single Latest Coordinate per Active Order)
+    match /liveTracking/{orderId} {
+      allow get: if isAdmin() || (request.auth != null && (
+        (resource != null && (existing().customerId == request.auth.uid || existing().riderAuthUid == request.auth.uid)) ||
+        get(/databases/$(database)/documents/orders/$(orderId)).data.customerId == request.auth.uid
+      ));
+      allow list: if false;
+      allow create, update: if isValidId(orderId) &&
+        hasCustomerEmailSignedIn() &&
+        isValidLiveTrackingPoint(incoming(), orderId) &&
+        canRiderTrackOrder(orderId);
+      allow delete: if isBootstrappedAdmin() ||
+        (request.auth != null && existing().riderAuthUid == request.auth.uid);
     }
   }
 }

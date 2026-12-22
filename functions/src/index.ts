@@ -60,6 +60,10 @@ async function syncOrderTrackingAccessInRtdb(
     }
   }
 
+  if (status === 'delivered' || status === 'cancelled') {
+    await db.collection('liveTracking').doc(orderId).delete().catch(() => {});
+  }
+
   try {
     await rtdb.ref(`trackingAccess/${orderId}`).set({
       orderId,

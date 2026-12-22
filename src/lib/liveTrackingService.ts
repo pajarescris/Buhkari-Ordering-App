@@ -1,6 +1,7 @@
+import { deleteDoc, doc, onSnapshot, setDoc } from 'firebase/firestore';
 import { off, onValue, ref, remove, set, update } from 'firebase/database';
 import { apiRequest, isNativeBundledApp } from './api';
-import { rtdb } from './firebase';
+import { db, resolveRealtimeDatabaseUrl, rtdb } from './firebase';
 import { isValidLatLng } from './maps';
 import type {
   LiveRiderTrackingPoint,
@@ -13,6 +14,89 @@ import type {
 export const LIVE_GPS_MIN_INTERVAL_MS = 12_000; // Strictly inside required 10-15s cadence
 export const LIVE_GPS_MAX_INTERVAL_MS = 15_000;
 export const LIVE_SIGNAL_STALE_THRESHOLD_MS = 35_000;
+const RTDB_PROBE_RECHECK_MS = 60_000;
+const RTDB_OPERATION_TIMEOUT_MS = 3_500;
+
+let cachedRtdbReachable: boolean | null = null;
+let cachedRtdbCheckedAtMs = 0;
+let inflightRtdbProbe: Promise<boolean> | null = null;
+
+function isBrowserOnline(): boolean {
+  return typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, ms);
+    promise.then(
+      (value) => {
+        globalThis.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        globalThis.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+export function resetRtdbReachabilityCacheForTests(): void {
+  cachedRtdbReachable = null;
+  cachedRtdbCheckedAtMs = 0;
+  inflightRtdbProbe = null;
+}
+
+/**
+ * Checks whether the configured Firebase Realtime Database endpoint actually exists (200/401/403)
+ * vs. unprovisioned (404) or blocked, preventing hanging WebSocket writes/`.info/connected` deadlocks.
+ */
+export async function checkRtdbReachable(): Promise<boolean> {
+  if (!rtdb) return false;
+  if (cachedRtdbReachable === true) return true;
+  if (cachedRtdbReachable === false && Date.now() - cachedRtdbCheckedAtMs < RTDB_PROBE_RECHECK_MS) {
+    return false;
+  }
+  if (inflightRtdbProbe) return inflightRtdbProbe;
+
+  const baseUrl = resolveRealtimeDatabaseUrl().replace(/\/+$/, '');
+  if (!baseUrl || typeof fetch !== 'function') {
+    cachedRtdbReachable = false;
+    cachedRtdbCheckedAtMs = Date.now();
+    return false;
+  }
+
+  inflightRtdbProbe = (async () => {
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller
+        ? globalThis.setTimeout(() => controller.abort(), 3_000)
+        : null;
+      try {
+        const res = await fetch(`${baseUrl}/.json?shallow=true`, {
+          method: 'GET',
+          signal: controller?.signal,
+        });
+        const exists = res.status === 200 || res.status === 401 || res.status === 403;
+        cachedRtdbReachable = exists;
+        cachedRtdbCheckedAtMs = Date.now();
+        return exists;
+      } finally {
+        if (timer !== null) globalThis.clearTimeout(timer);
+      }
+    } catch {
+      cachedRtdbReachable = false;
+      cachedRtdbCheckedAtMs = Date.now();
+      return false;
+    } finally {
+      inflightRtdbProbe = null;
+    }
+  })();
+
+  return inflightRtdbProbe;
+}
 
 export interface LatLngPoint {
   lat: number;
@@ -57,6 +141,102 @@ export function calculateHaversineKm(a: LatLngPoint, b: LatLngPoint): number {
     sinDLat * sinDLat +
     Math.cos(lat1) * Math.cos(lat2) * sinDLng * sinDLng;
   return 2 * earthRadiusKm * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+export function normalizeBearingDegrees(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  return ((deg % 360) + 360) % 360;
+}
+
+/**
+ * Computes forward azimuth bearing (0..360 deg clockwise from true North) from `from` to `to`.
+ */
+export function calculateBearingDegrees(from: LatLngPoint, to: LatLngPoint): number {
+  const dLat = Math.abs(to.lat - from.lat);
+  const dLng = Math.abs(to.lng - from.lng);
+  if (dLat < 1e-7 && dLng < 1e-7) return 0;
+
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const toDeg = (rad: number) => (rad * 180) / Math.PI;
+  const lat1 = toRad(from.lat);
+  const lat2 = toRad(to.lat);
+  const dLon = toRad(to.lng - from.lng);
+
+  const y = Math.sin(dLon) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+  return Number(normalizeBearingDegrees(toDeg(Math.atan2(y, x))).toFixed(1));
+}
+
+/**
+ * Returns signed shortest rotation delta in [-180, 180) degrees (prevents 355° -> 5° spin-around).
+ */
+export function shortestAngleDeltaDegrees(fromDeg: number, toDeg: number): number {
+  return ((normalizeBearingDegrees(toDeg) - normalizeBearingDegrees(fromDeg) + 540) % 360) - 180;
+}
+
+export function interpolateAngleDegrees(fromDeg: number, toDeg: number, t: number): number {
+  const clamped = Math.max(0, Math.min(1, t));
+  return Number(
+    normalizeBearingDegrees(
+      fromDeg + shortestAngleDeltaDegrees(fromDeg, toDeg) * clamped
+    ).toFixed(1)
+  );
+}
+
+export function interpolateLatLng(from: LatLngPoint, to: LatLngPoint, t: number): LatLngPoint {
+  const clamped = Math.max(0, Math.min(1, t));
+  return {
+    lat: from.lat + (to.lat - from.lat) * clamped,
+    lng: from.lng + (to.lng - from.lng) * clamped,
+  };
+}
+
+/**
+ * Determines the most accurate motorcycle heading (0..360 deg):
+ * prefers real movement bearing / device GPS heading when moving, retains previous heading
+ * when paused in traffic, and defaults toward customer drop-off on first fix.
+ */
+export function resolveEffectiveRiderBearing(params: {
+  current: LatLngPoint;
+  previous?: LatLngPoint | null;
+  gpsHeading?: number | null;
+  speedMps?: number | null;
+  destination?: LatLngPoint | null;
+  lastKnownBearing?: number | null;
+}): number {
+  const { current, previous, gpsHeading, speedMps, destination, lastKnownBearing } = params;
+  const hasValidGpsHeading =
+    typeof gpsHeading === 'number' &&
+    Number.isFinite(gpsHeading) &&
+    gpsHeading >= 0 &&
+    gpsHeading <= 360;
+  const movedMeters =
+    previous && isValidLatLng(previous.lat, previous.lng)
+      ? calculateHaversineKm(previous, current) * 1000
+      : 0;
+
+  if (movedMeters >= 4) {
+    if (hasValidGpsHeading && (speedMps == null || speedMps >= 1.0)) {
+      return Number(normalizeBearingDegrees(gpsHeading).toFixed(1));
+    }
+    return calculateBearingDegrees(previous as LatLngPoint, current);
+  }
+
+  if (hasValidGpsHeading && (speedMps == null || speedMps >= 0.6)) {
+    return Number(normalizeBearingDegrees(gpsHeading).toFixed(1));
+  }
+
+  if (typeof lastKnownBearing === 'number' && Number.isFinite(lastKnownBearing)) {
+    return Number(normalizeBearingDegrees(lastKnownBearing).toFixed(1));
+  }
+
+  if (destination && isValidLatLng(destination.lat, destination.lng)) {
+    return calculateBearingDegrees(current, destination);
+  }
+
+  return 0;
 }
 
 /**
@@ -211,6 +391,50 @@ export function buildLiveTrackingPayload(params: {
   };
 }
 
+/**
+ * Exact 17-key Firestore `/liveTracking/{orderId}` payload synchronized with `firestore.rules`
+ * `isValidLiveTrackingPoint` and `firebase-blueprint.json`.
+ */
+export function toFirestoreLiveTrackingPayload(payload: LiveRiderTrackingPoint): {
+  activeOrderId: string;
+  customerId: string;
+  riderId: string;
+  riderAuthUid: string;
+  riderName: string;
+  riderPhone: string;
+  vehicleType: string;
+  plateNumber: string;
+  latitude: number;
+  longitude: number;
+  heading: number | null;
+  speedMps: number | null;
+  accuracyMeters: number | null;
+  timestamp: string;
+  updatedAtMs: number;
+  status: 'active' | 'stopped';
+  connectionState: 'online' | 'reconnecting';
+} {
+  return {
+    activeOrderId: payload.activeOrderId,
+    customerId: (payload.customerId || '').slice(0, 128),
+    riderId: (payload.riderId || '').slice(0, 60),
+    riderAuthUid: payload.riderAuthUid,
+    riderName: (payload.riderName || 'Assigned Rider').slice(0, 100),
+    riderPhone: (payload.riderPhone || '').slice(0, 30),
+    vehicleType: (payload.vehicleType || 'Motorcycle').slice(0, 40),
+    plateNumber: (payload.plateNumber || '').slice(0, 30),
+    latitude: payload.latitude,
+    longitude: payload.longitude,
+    heading: payload.heading ?? null,
+    speedMps: payload.speedMps ?? null,
+    accuracyMeters: payload.accuracyMeters ?? null,
+    timestamp: payload.timestamp.slice(0, 64),
+    updatedAtMs: payload.updatedAtMs,
+    status: payload.status === 'stopped' ? 'stopped' : 'active',
+    connectionState: payload.connectionState === 'reconnecting' ? 'reconnecting' : 'online',
+  };
+}
+
 export function normalizeLiveTrackingSnapshot(
   orderId: string,
   raw: unknown
@@ -257,8 +481,8 @@ export function normalizeLiveTrackingSnapshot(
 }
 
 /**
- * Ensures `/trackingAccess/{orderId}` exists in Firebase RTDB so security rules cleanly scope
- * reads (owning customer, assigned rider, admin) and writes (assigned rider only).
+ * Ensures `/trackingAccess/{orderId}` exists in Firebase RTDB when RTDB is provisioned.
+ * Non-blocking when RTDB is unavailable so Firestore live tracking relay never stalls.
  */
 export async function syncTrackingAccessForOrder(params: {
   orderId: string;
@@ -269,6 +493,9 @@ export async function syncTrackingAccessForOrder(params: {
   status: string;
 }): Promise<void> {
   if (!rtdb || !params.orderId) return;
+  const reachable = await checkRtdbReachable();
+  if (!reachable) return;
+
   const record: TrackingAccessRecord = {
     orderId: params.orderId,
     customerId: params.customerId || '',
@@ -278,59 +505,147 @@ export async function syncTrackingAccessForOrder(params: {
     status: params.status || 'out_for_delivery',
     updatedAtMs: Date.now(),
   };
-  await set(ref(rtdb, `trackingAccess/${params.orderId}`), record);
+  await withTimeout(
+    set(ref(rtdb, `trackingAccess/${params.orderId}`), record),
+    RTDB_OPERATION_TIMEOUT_MS,
+    'RTDB access sync timeout'
+  ).catch(() => {});
 }
 
 /**
- * Overwrites ONLY the single latest live GPS node `/liveTracking/{orderId}` in Firebase RTDB.
+ * Overwrites ONLY the single latest live GPS node `/liveTracking/{orderId}`.
+ * Uses RTDB when provisioned & responsive; automatically fails over to Firestore `/liveTracking/{orderId}`
+ * if RTDB is unavailable (e.g. 404 Not Found), blocked, or times out.
  * Never appends GPS history records.
  */
 export async function writeLiveRiderCoordinates(
   payload: LiveRiderTrackingPoint
-): Promise<void> {
-  if (!rtdb) {
-    throw new Error('Firebase Realtime Database is not configured for live tracking.');
+): Promise<'rtdb' | 'firestore'> {
+  if (rtdb && (await checkRtdbReachable())) {
+    try {
+      await withTimeout(
+        set(ref(rtdb, `liveTracking/${payload.activeOrderId}`), payload),
+        RTDB_OPERATION_TIMEOUT_MS,
+        'RTDB GPS write timeout'
+      );
+      return 'rtdb';
+    } catch {
+      cachedRtdbReachable = false;
+      cachedRtdbCheckedAtMs = Date.now();
+    }
   }
-  await set(ref(rtdb, `liveTracking/${payload.activeOrderId}`), payload);
+
+  await setDoc(
+    doc(db, 'liveTracking', payload.activeOrderId),
+    toFirestoreLiveTrackingPayload(payload)
+  );
+  return 'firestore';
 }
 
 /**
- * Automatically clears the active live coordinate node when delivery completes or cancels.
+ * Automatically clears the active live coordinate node in both RTDB and Firestore
+ * when delivery completes or cancels.
  */
 export async function stopAndClearLiveTracking(
   orderId: string,
   finalStatus: 'delivered' | 'cancelled' | 'stopped' = 'delivered'
 ): Promise<void> {
-  if (!rtdb || !orderId) return;
-  await remove(ref(rtdb, `liveTracking/${orderId}`)).catch(() => {});
-  await update(ref(rtdb, `trackingAccess/${orderId}`), {
-    status: finalStatus,
-    updatedAtMs: Date.now(),
-  }).catch(() => {});
-}
+  if (!orderId) return;
 
-export function subscribeToRtdbConnectionState(
-  onChange: (connected: boolean) => void
-): () => void {
-  if (!rtdb) {
-    onChange(false);
-    return () => {};
+  const tasks: Promise<unknown>[] = [
+    deleteDoc(doc(db, 'liveTracking', orderId)).catch(() => {}),
+  ];
+
+  if (rtdb && (await checkRtdbReachable())) {
+    tasks.push(
+      withTimeout(
+        remove(ref(rtdb, `liveTracking/${orderId}`)),
+        RTDB_OPERATION_TIMEOUT_MS,
+        'RTDB cleanup timeout'
+      ).catch(() => {}),
+      withTimeout(
+        update(ref(rtdb, `trackingAccess/${orderId}`), {
+          status: finalStatus,
+          updatedAtMs: Date.now(),
+        }),
+        RTDB_OPERATION_TIMEOUT_MS,
+        'RTDB status update timeout'
+      ).catch(() => {})
+    );
   }
-  const connectedRef = ref(rtdb, '.info/connected');
-  const unsub = onValue(
-    connectedRef,
-    (snap) => {
-      onChange(Boolean(snap.val()));
-    },
-    () => {
-      onChange(false);
-    }
-  );
-  return () => off(connectedRef, 'value', unsub);
+
+  await Promise.allSettled(tasks);
 }
 
 /**
- * Subscribes customer/admin live map UI to `/liveTracking/{orderId}` in Firebase RTDB.
+ * Monitors live backend connectivity without falsely flagging unprovisioned RTDB (404)
+ * or initial WebSocket handshake latency as "Connection interrupted".
+ */
+export function subscribeToRtdbConnectionState(
+  onChange: (connected: boolean) => void
+): () => void {
+  let disposed = false;
+  let unsubRtdbConn: (() => void) | null = null;
+  let initialHandshakeTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  let hasSeenRtdbTrue = false;
+
+  const emit = (val: boolean) => {
+    if (!disposed) onChange(val);
+  };
+
+  emit(isBrowserOnline());
+
+  const handleOnline = () => emit(true);
+  const handleOffline = () => emit(false);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+  }
+
+  void checkRtdbReachable().then((reachable) => {
+    if (disposed || !reachable || !rtdb) return;
+    const connectedRef = ref(rtdb, '.info/connected');
+    // Grace period before marking false during initial socket handshake
+    initialHandshakeTimer = globalThis.setTimeout(() => {
+      if (!disposed && !hasSeenRtdbTrue && !isBrowserOnline()) {
+        emit(false);
+      }
+    }, 3_500);
+
+    const listener = onValue(
+      connectedRef,
+      (snap) => {
+        const val = Boolean(snap.val());
+        if (val) {
+          hasSeenRtdbTrue = true;
+          emit(true);
+        } else if (hasSeenRtdbTrue || !isBrowserOnline()) {
+          emit(false);
+        }
+      },
+      () => {
+        emit(isBrowserOnline());
+      }
+    );
+    unsubRtdbConn = () => off(connectedRef, 'value', listener);
+  });
+
+  return () => {
+    disposed = true;
+    if (initialHandshakeTimer !== null) {
+      globalThis.clearTimeout(initialHandshakeTimer);
+    }
+    unsubRtdbConn?.();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    }
+  };
+}
+
+/**
+ * Subscribes customer/admin live map UI to `/liveTracking/{orderId}` across Firestore
+ * (always active) and RTDB (when reachable), picking whichever coordinate snapshot is newest.
  */
 export function subscribeToOrderLiveTracking(
   orderId: string,
@@ -338,33 +653,95 @@ export function subscribeToOrderLiveTracking(
   onError?: (err: Error) => void,
   onConnectionChange?: (connected: boolean) => void
 ): () => void {
-  if (!rtdb || !orderId) {
+  if (!orderId) {
     onPoint(null);
     return () => {};
   }
 
-  const nodeRef = ref(rtdb, `liveTracking/${orderId}`);
-  const unsubTracking = onValue(
-    nodeRef,
-    (snap) => {
-      if (!snap.exists()) {
+  let disposed = false;
+  let latestUpdatedAtMs = 0;
+  let firestoreHasDoc = false;
+  let rtdbHasDoc = false;
+  let unsubRtdbNode: (() => void) | null = null;
+
+  const emitOnlineState = (healthy = true) => {
+    if (disposed || !onConnectionChange) return;
+    onConnectionChange(healthy && isBrowserOnline());
+  };
+
+  emitOnlineState(true);
+
+  const handleCandidatePoint = (source: 'firestore' | 'rtdb', raw: unknown) => {
+    if (disposed) return;
+    if (!raw) {
+      if (source === 'firestore') firestoreHasDoc = false;
+      else rtdbHasDoc = false;
+      if (!firestoreHasDoc && !rtdbHasDoc) {
+        latestUpdatedAtMs = 0;
         onPoint(null);
-        return;
       }
-      onPoint(normalizeLiveTrackingSnapshot(orderId, snap.val()));
+      emitOnlineState(true);
+      return;
+    }
+
+    const parsed = normalizeLiveTrackingSnapshot(orderId, raw);
+    if (!parsed) return;
+    if (source === 'firestore') firestoreHasDoc = true;
+    else rtdbHasDoc = true;
+
+    if (parsed.updatedAtMs >= latestUpdatedAtMs) {
+      latestUpdatedAtMs = parsed.updatedAtMs;
+      onPoint(parsed);
+    }
+    emitOnlineState(true);
+  };
+
+  const unsubFirestore = onSnapshot(
+    doc(db, 'liveTracking', orderId),
+    (snap) => {
+      handleCandidatePoint('firestore', snap.exists() ? snap.data() : null);
     },
     (err) => {
+      if (disposed) return;
+      emitOnlineState(false);
       onError?.(err instanceof Error ? err : new Error(String(err)));
     }
   );
 
-  const unsubConn = onConnectionChange
-    ? subscribeToRtdbConnectionState(onConnectionChange)
-    : () => {};
+  void checkRtdbReachable().then((reachable) => {
+    if (disposed || !reachable || !rtdb) return;
+    const nodeRef = ref(rtdb, `liveTracking/${orderId}`);
+    const unsubTracking = onValue(
+      nodeRef,
+      (snap) => {
+        handleCandidatePoint('rtdb', snap.exists() ? snap.val() : null);
+      },
+      (err) => {
+        if (disposed) return;
+        // RTDB permission/network fallback: Firestore listener continues serving updates
+        if (!firestoreHasDoc) {
+          onError?.(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    );
+    unsubRtdbNode = () => off(nodeRef, 'value', unsubTracking);
+  });
+
+  const handleOnline = () => emitOnlineState(true);
+  const handleOffline = () => emitOnlineState(false);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+  }
 
   return () => {
-    off(nodeRef, 'value', unsubTracking);
-    unsubConn();
+    disposed = true;
+    unsubFirestore();
+    unsubRtdbNode?.();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    }
   };
 }
 

@@ -3,6 +3,7 @@ import {
   buildLiveTrackingPayload,
   isTrackingIntervalElapsed,
   LIVE_GPS_MIN_INTERVAL_MS,
+  resolveEffectiveRiderBearing,
   shouldTrackOrderLiveGps,
   stopAndClearLiveTracking,
   subscribeToRtdbConnectionState,
@@ -20,7 +21,7 @@ export interface RiderGpsPositionSnapshot {
   capturedAtMs: number;
 }
 
-export type LiveTrackingConnectionStatus = 'idle' | 'live' | 'reconnecting' | 'error';
+export type LiveTrackingConnectionStatus = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'error';
 
 export function useRiderLiveTracking(params: {
   allOrders: Order[];
@@ -39,7 +40,9 @@ export function useRiderLiveTracking(params: {
   const [lastSyncedAtMs, setLastSyncedAtMs] = useState<number>(0);
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [pendingQueued, setPendingQueued] = useState(false);
-  const [rtdbConnected, setRtdbConnected] = useState(false);
+  const [rtdbConnected, setRtdbConnected] = useState(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
 
   const lastSentAtMsRef = useRef(0);
   const lastSentOrderIdRef = useRef<string | null>(null);
@@ -50,7 +53,10 @@ export function useRiderLiveTracking(params: {
   } | null>(null);
   const accessSyncedOrdersRef = useRef<Set<string>>(new Set());
   const prevTrackedOrderIdRef = useRef<string | null>(null);
-  const rtdbConnectedRef = useRef(false);
+  const lastValidBearingRef = useRef<number | null>(null);
+  const rtdbConnectedRef = useRef(
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
   const riderRef = useRef(riderProfile);
   const authUidRef = useRef(riderAuthUid);
   const activeOrderRef = useRef(activeTrackedOrder);
@@ -96,15 +102,15 @@ export function useRiderLiveTracking(params: {
 
       try {
         if (!accessSyncedOrdersRef.current.has(order.id)) {
-          await syncTrackingAccessForOrder({
+          accessSyncedOrdersRef.current.add(order.id);
+          void syncTrackingAccessForOrder({
             orderId: order.id,
             customerId: order.customerId,
             riderAuthUid: currentAuthUid,
             riderId: currentRider.riderId || currentRider.id,
             storeOwnerUid: order.storeOwnerUid,
             status: order.status,
-          });
-          accessSyncedOrdersRef.current.add(order.id);
+          }).catch(() => {});
         }
 
         const payload = buildLiveTrackingPayload({
@@ -117,13 +123,15 @@ export function useRiderLiveTracking(params: {
           speedMps: fix.speedMps,
           accuracyMeters: fix.accuracyMeters,
           timestampMs: nowMs,
-          connectionState: rtdbConnectedRef.current ? 'online' : 'reconnecting',
+          connectionState: browserOffline ? 'reconnecting' : 'online',
         });
 
         await writeLiveRiderCoordinates(payload);
         lastSentAtMsRef.current = nowMs;
         lastSentOrderIdRef.current = order.id;
         pendingBufferRef.current = null;
+        rtdbConnectedRef.current = true;
+        setRtdbConnected(true);
         setPendingQueued(false);
         setLastSyncedAtMs(nowMs);
         setGpsError(null);
@@ -137,10 +145,12 @@ export function useRiderLiveTracking(params: {
     []
   );
 
-  // Monitor RTDB connection & browser online events to flush buffered GPS updates
+  // Monitor backend connection & browser online events to flush buffered GPS updates
   useEffect(() => {
     if (!enabled || !activeTrackedOrder) {
-      setRtdbConnected(false);
+      const onlineNow = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+      rtdbConnectedRef.current = onlineNow;
+      setRtdbConnected(onlineNow);
       return;
     }
 
@@ -160,10 +170,17 @@ export function useRiderLiveTracking(params: {
       }
     });
 
+    const handleOffline = () => {
+      setRtdbConnected(false);
+      rtdbConnectedRef.current = false;
+    };
+
     window.addEventListener('online', flushPending);
+    window.addEventListener('offline', handleOffline);
     return () => {
       unsubConn();
       window.removeEventListener('online', flushPending);
+      window.removeEventListener('offline', handleOffline);
     };
   }, [enabled, activeTrackedOrder, sendFix]);
 
@@ -187,7 +204,10 @@ export function useRiderLiveTracking(params: {
         pendingBufferRef.current = null;
         lastSentAtMsRef.current = 0;
         lastSentOrderIdRef.current = null;
+        lastValidBearingRef.current = null;
         setPendingQueued(false);
+      } else {
+        lastValidBearingRef.current = null;
       }
     }
 
@@ -211,21 +231,42 @@ export function useRiderLiveTracking(params: {
 
     const handlePosition = (pos: GeolocationPosition, forceImmediate = false) => {
       if (disposed) return;
+      const lat = Number(pos.coords.latitude.toFixed(6));
+      const lng = Number(pos.coords.longitude.toFixed(6));
+      const speedMps =
+        typeof pos.coords.speed === 'number' &&
+        Number.isFinite(pos.coords.speed) &&
+        pos.coords.speed >= 0
+          ? pos.coords.speed
+          : null;
+      const rawHeading =
+        typeof pos.coords.heading === 'number' &&
+        Number.isFinite(pos.coords.heading) &&
+        pos.coords.heading >= 0 &&
+        pos.coords.heading <= 360
+          ? pos.coords.heading
+          : null;
+      const currentOrder = activeOrderRef.current;
+      const destLat = Number(currentOrder?.deliveryAddress?.latitude ?? currentOrder?.latitude);
+      const destLng = Number(currentOrder?.deliveryAddress?.longitude ?? currentOrder?.longitude);
+      const destination =
+        Number.isFinite(destLat) && Number.isFinite(destLng) ? { lat: destLat, lng: destLng } : null;
+
+      const resolvedHeading = resolveEffectiveRiderBearing({
+        current: { lat, lng },
+        previous: latestFixRef.current,
+        gpsHeading: rawHeading,
+        speedMps,
+        destination,
+        lastKnownBearing: lastValidBearingRef.current,
+      });
+      lastValidBearingRef.current = resolvedHeading;
+
       const fix: RiderGpsPositionSnapshot = {
-        lat: Number(pos.coords.latitude.toFixed(6)),
-        lng: Number(pos.coords.longitude.toFixed(6)),
-        heading:
-          typeof pos.coords.heading === 'number' &&
-          Number.isFinite(pos.coords.heading) &&
-          pos.coords.heading >= 0
-            ? pos.coords.heading
-            : null,
-        speedMps:
-          typeof pos.coords.speed === 'number' &&
-          Number.isFinite(pos.coords.speed) &&
-          pos.coords.speed >= 0
-            ? pos.coords.speed
-            : null,
+        lat,
+        lng,
+        heading: resolvedHeading,
+        speedMps,
         accuracyMeters:
           typeof pos.coords.accuracy === 'number' && Number.isFinite(pos.coords.accuracy)
             ? pos.coords.accuracy
@@ -236,7 +277,6 @@ export function useRiderLiveTracking(params: {
       setLastPosition(fix);
       setGpsError(null);
 
-      const currentOrder = activeOrderRef.current;
       if (currentOrder && currentOrder.id === trackedOrderId) {
         void sendFix(currentOrder, fix, { forceImmediate });
       }
@@ -295,21 +335,34 @@ export function useRiderLiveTracking(params: {
     if (!currentOrder || typeof navigator === 'undefined' || !navigator.geolocation) return;
     navigator.geolocation.getCurrentPosition(
       (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lng = Number(pos.coords.longitude.toFixed(6));
+        const speedMps =
+          typeof pos.coords.speed === 'number' &&
+          Number.isFinite(pos.coords.speed) &&
+          pos.coords.speed >= 0
+            ? pos.coords.speed
+            : null;
+        const rawHeading =
+          typeof pos.coords.heading === 'number' &&
+          Number.isFinite(pos.coords.heading) &&
+          pos.coords.heading >= 0 &&
+          pos.coords.heading <= 360
+            ? pos.coords.heading
+            : null;
+        const resolvedHeading = resolveEffectiveRiderBearing({
+          current: { lat, lng },
+          previous: latestFixRef.current,
+          gpsHeading: rawHeading,
+          speedMps,
+          lastKnownBearing: lastValidBearingRef.current,
+        });
+        lastValidBearingRef.current = resolvedHeading;
         const fix: RiderGpsPositionSnapshot = {
-          lat: Number(pos.coords.latitude.toFixed(6)),
-          lng: Number(pos.coords.longitude.toFixed(6)),
-          heading:
-            typeof pos.coords.heading === 'number' &&
-            Number.isFinite(pos.coords.heading) &&
-            pos.coords.heading >= 0
-              ? pos.coords.heading
-              : null,
-          speedMps:
-            typeof pos.coords.speed === 'number' &&
-            Number.isFinite(pos.coords.speed) &&
-            pos.coords.speed >= 0
-              ? pos.coords.speed
-              : null,
+          lat,
+          lng,
+          heading: resolvedHeading,
+          speedMps,
           accuracyMeters:
             typeof pos.coords.accuracy === 'number' && Number.isFinite(pos.coords.accuracy)
               ? pos.coords.accuracy
@@ -329,13 +382,18 @@ export function useRiderLiveTracking(params: {
     );
   }, [sendFix]);
 
+  const isBrowserOffline =
+    typeof navigator !== 'undefined' && navigator.onLine === false;
+
   const connectionStatus: LiveTrackingConnectionStatus = !activeTrackedOrder
     ? 'idle'
     : gpsError && !lastPosition
       ? 'error'
-      : pendingQueued || !rtdbConnected
+      : pendingQueued || isBrowserOffline || (!rtdbConnected && lastSyncedAtMs > 0)
         ? 'reconnecting'
-        : 'live';
+        : lastSyncedAtMs > 0
+          ? 'live'
+          : 'connecting';
 
   return {
     isTracking: Boolean(enabled && activeTrackedOrder),

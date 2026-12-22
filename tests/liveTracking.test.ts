@@ -6,14 +6,22 @@ import {
   LIVE_GPS_MAX_INTERVAL_MS,
   LIVE_GPS_MIN_INTERVAL_MS,
   buildLiveTrackingPayload,
+  calculateBearingDegrees,
   calculateHaversineKm,
+  checkRtdbReachable,
   decodeEncodedPolyline,
   estimateEtaMinutes,
+  interpolateAngleDegrees,
+  interpolateLatLng,
   isTrackingIntervalElapsed,
   normalizeLiveTrackingSnapshot,
+  resetRtdbReachabilityCacheForTests,
+  resolveEffectiveRiderBearing,
+  shortestAngleDeltaDegrees,
   shouldTrackOrderLiveGps,
+  toFirestoreLiveTrackingPayload,
 } from '../src/lib/liveTrackingService';
-import { buildGoogleMapsNavigationUrl } from '../src/lib/maps';
+import { GMP_ATTRIBUTION_IDS, buildGoogleMapsNavigationUrl } from '../src/lib/maps';
 import type { Order, Rider } from '../src/types';
 
 function makeOrder(overrides: Partial<Order> = {}): Order {
@@ -235,4 +243,136 @@ test('database.rules.json enforces assigned-rider-only writes and customer/rider
   assert.ok(liveRules['.validate'].includes("newData.child('riderAuthUid').val() === auth.uid"));
   assert.ok(liveRules['.validate'].includes("newData.child('activeOrderId').val() === $orderId"));
   assert.ok(liveRules['.validate'].includes('newData.val() === null'));
+});
+
+test('toFirestoreLiveTrackingPayload matches exact keys enforced by firestore.rules liveTracking', () => {
+  const order = makeOrder();
+  const rider = makeRider();
+  const payload = buildLiveTrackingPayload({
+    order,
+    rider,
+    riderAuthUid: 'rider_auth_uid_55',
+    latitude: 14.176965,
+    longitude: 120.804653,
+    timestampMs: 1_750_000_000_000,
+  });
+  const fsDoc = toFirestoreLiveTrackingPayload(payload);
+  const keys = Object.keys(fsDoc).sort();
+
+  const rulesRaw = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+  const fnMatch = rulesRaw.match(/function isValidLiveTrackingPoint\(d, orderId\) \{[\s\S]*?hasOnly\(\[([\s\S]*?)\]\)/);
+  assert.ok(fnMatch, 'isValidLiveTrackingPoint hasOnly list must exist in firestore.rules');
+  const allowedKeys = Array.from(fnMatch[1].matchAll(/'([^']+)'/g))
+    .map((m) => m[1])
+    .sort();
+
+  assert.deepEqual(keys, allowedKeys);
+  assert.equal((fsDoc as Record<string, unknown>).orderNumber, undefined);
+  assert.equal((fsDoc as Record<string, unknown>).riderDocId, undefined);
+});
+
+test('checkRtdbReachable returns false on 404 unprovisioned RTDB and true on 401/200 without hanging', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    resetRtdbReachabilityCacheForTests();
+    globalThis.fetch = (async () => ({ status: 404 } as Response)) as typeof fetch;
+    assert.equal(await checkRtdbReachable(), false);
+
+    resetRtdbReachabilityCacheForTests();
+    globalThis.fetch = (async () => ({ status: 401 } as Response)) as typeof fetch;
+    assert.equal(await checkRtdbReachable(), true);
+  } finally {
+    resetRtdbReachabilityCacheForTests();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('calculateBearingDegrees, shortest-arc angle wraparound, and LatLng interpolation animate smoothly', () => {
+  const north = calculateBearingDegrees({ lat: 14.18, lng: 120.8 }, { lat: 14.19, lng: 120.8 });
+  const east = calculateBearingDegrees({ lat: 14.18, lng: 120.8 }, { lat: 14.18, lng: 120.81 });
+  const south = calculateBearingDegrees({ lat: 14.19, lng: 120.8 }, { lat: 14.18, lng: 120.8 });
+  const west = calculateBearingDegrees({ lat: 14.18, lng: 120.81 }, { lat: 14.18, lng: 120.8 });
+
+  assert.ok(north < 1 || north > 359);
+  assert.ok(east > 88 && east < 92);
+  assert.ok(south > 179 && south < 181);
+  assert.ok(west > 268 && west < 272);
+
+  // Crossing 0 degrees clockwise (355 -> 5 must be +10 deg, NOT -350)
+  assert.equal(shortestAngleDeltaDegrees(355, 5), 10);
+  assert.equal(shortestAngleDeltaDegrees(5, 355), -10);
+  assert.equal(interpolateAngleDegrees(355, 5, 0.5), 0);
+
+  const mid = interpolateLatLng({ lat: 14.18, lng: 120.79 }, { lat: 14.2, lng: 120.81 }, 0.5);
+  assert.ok(Math.abs(mid.lat - 14.19) < 1e-6);
+  assert.ok(Math.abs(mid.lng - 120.8) < 1e-6);
+});
+
+test('resolveEffectiveRiderBearing uses moving GPS heading, falls back to motion azimuth, and preserves heading at stops', () => {
+  const from = { lat: 14.18, lng: 120.8 };
+  const movedNorth = { lat: 14.182, lng: 120.8 };
+  const sameSpot = { lat: 14.182005, lng: 120.8 };
+  const customerEast = { lat: 14.18, lng: 120.82 };
+
+  // Device provides heading while riding
+  assert.equal(
+    resolveEffectiveRiderBearing({
+      current: movedNorth,
+      previous: from,
+      gpsHeading: 142.3,
+      speedMps: 6.5,
+      destination: customerEast,
+      lastKnownBearing: 90,
+    }),
+    142.3
+  );
+
+  // Device omits heading (common in Android WebView): compute azimuth from previous -> current
+  const motionBearing = resolveEffectiveRiderBearing({
+    current: movedNorth,
+    previous: from,
+    gpsHeading: null,
+    speedMps: null,
+    destination: customerEast,
+    lastKnownBearing: 90,
+  });
+  assert.ok(motionBearing < 2 || motionBearing > 358);
+
+  // Stopped at intersection (< 4m movement, speed < 0.6 m/s, null heading): keep last valid bearing
+  assert.equal(
+    resolveEffectiveRiderBearing({
+      current: sameSpot,
+      previous: movedNorth,
+      gpsHeading: null,
+      speedMps: 0,
+      destination: customerEast,
+      lastKnownBearing: 215,
+    }),
+    215
+  );
+
+  // First GPS fix with no prior history points motorcycle toward customer destination
+  const initialTowardCustomer = resolveEffectiveRiderBearing({
+    current: from,
+    previous: null,
+    gpsHeading: null,
+    speedMps: null,
+    destination: customerEast,
+    lastKnownBearing: null,
+  });
+  assert.ok(initialTowardCustomer > 88 && initialTowardCustomer < 92);
+});
+
+test('LiveDeliveryTrackingMap configures centered animated motorcycle marker, dark/light color scheme, directional arrows, and GMP attribution', () => {
+  const mapSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/LiveDeliveryTrackingMap.tsx'),
+    'utf8'
+  );
+  assert.ok(mapSource.includes('MotorcycleDeliveryMarkerSvg'));
+  assert.ok(mapSource.includes('AnimatedRiderMarker'));
+  assert.ok(mapSource.includes('AdvancedMarkerAnchorPoint.CENTER'));
+  assert.ok(mapSource.includes('CollisionBehavior.REQUIRED'));
+  assert.ok(mapSource.includes('ColorScheme.FOLLOW_SYSTEM'));
+  assert.ok(mapSource.includes('SymbolPath?.FORWARD_CLOSED_ARROW'));
+  assert.ok(GMP_ATTRIBUTION_IDS.includes('gmp_mcp_codeassist_v1_aistudio'));
 });

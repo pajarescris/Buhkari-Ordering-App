@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AdvancedMarker,
+  AdvancedMarkerAnchorPoint,
+  CollisionBehavior,
+  ColorScheme,
   Map as GoogleMap,
   Pin,
   useMap,
@@ -10,6 +13,7 @@ import {
   AlertTriangle,
   Clock,
   Crosshair,
+  Gauge,
   MapPin,
   Navigation,
   Phone,
@@ -34,6 +38,11 @@ import {
   formatEtaDisplay,
   formatLiveSignalAge,
   formatTrackingClock,
+  interpolateAngleDegrees,
+  interpolateLatLng,
+  normalizeBearingDegrees,
+  resolveEffectiveRiderBearing,
+  shortestAngleDeltaDegrees,
   shouldTrackOrderLiveGps,
   subscribeToOrderLiveTracking,
   type LatLngPoint,
@@ -63,6 +72,10 @@ interface ComputedRouteMetrics {
 type CameraFocusTarget = 'fit' | 'rider' | 'customer' | 'seller';
 type ComputeRoutesPromise = ReturnType<typeof google.maps.routes.Route.computeRoutes>;
 
+const RIDER_ANIMATION_DURATION_MS = 1050;
+const MICRO_JITTER_DISTANCE_KM = 0.0015; // ~1.5m threshold prevents parked GPS drift jitter
+const MICRO_JITTER_ANGLE_DEG = 3;
+
 function RiderMotorcycleSvg({ className = 'w-5 h-5' }: { className?: string }) {
   return (
     <svg
@@ -85,9 +98,291 @@ function RiderMotorcycleSvg({ className = 'w-5 h-5' }: { className?: string }) {
 }
 
 /**
+ * Top-down Bailen Food Hub delivery motorcycle & rider SVG oriented due North (0 deg).
+ * Designed with a crisp white + dark outer contrast halo so it remains unmistakable
+ * across both Light Mode and Dark Mode Google Map tiles.
+ */
+function MotorcycleDeliveryMarkerSvg({
+  heading,
+  isStaleOrOffline,
+  className = 'w-14 h-14',
+}: {
+  heading: number;
+  isStaleOrOffline: boolean;
+  className?: string;
+}) {
+  const safeHeading = normalizeBearingDegrees(heading);
+  const chassisPrimary = isStaleOrOffline ? '#52525B' : '#991B1B';
+  const chassisAccent = isStaleOrOffline ? '#71717A' : '#DC2626';
+  const boxFill = isStaleOrOffline ? '#3F3F46' : '#7F1D1D';
+  const goldTrim = isStaleOrOffline ? '#D4D4D8' : '#FBBF24';
+
+  return (
+    <svg
+      viewBox="0 0 56 56"
+      className={`${className} drop-shadow-[0_3px_6px_rgba(0,0,0,0.55)]`}
+      aria-hidden="true"
+    >
+      <g transform={`rotate(${safeHeading} 28 28)`}>
+        {/* Forward headlight beam cone when rider GPS signal is live */}
+        {!isStaleOrOffline && (
+          <path
+            d="M24 11 L18.5 2 L37.5 2 L32 11 Z"
+            fill="#FDE68A"
+            fillOpacity={0.34}
+          />
+        )}
+
+        {/* High-contrast white outer contour halo (Light + Dark map visibility) */}
+        <g stroke="#FFFFFF" strokeWidth={3.2} strokeLinejoin="round" strokeLinecap="round" fill="#FFFFFF">
+          <rect x="25.2" y="7" width="5.6" height="9" rx="2.8" />
+          <path d="M16 17.5 Q28 14 40 17.5" />
+          <rect x="21.5" y="14" width="13" height="28" rx="6" />
+          <rect x="19" y="31.5" width="18" height="12.5" rx="3.2" />
+          <rect x="25" y="42.5" width="6" height="7" rx="2.5" />
+        </g>
+
+        {/* Dark charcoal inner outline rim */}
+        <g stroke="#141416" strokeWidth={1.3} strokeLinejoin="round" strokeLinecap="round" fill="none">
+          <rect x="25.2" y="7" width="5.6" height="9" rx="2.8" />
+          <rect x="19" y="31.5" width="18" height="12.5" rx="3.2" />
+          <rect x="25" y="42.5" width="6" height="7" rx="2.5" />
+        </g>
+
+        {/* Front wheel + fender + bright headlight */}
+        <rect x="25.4" y="7.2" width="5.2" height="8.6" rx="2.6" fill="#18181B" />
+        <path
+          d="M24.2 12.2 Q28 9.2 31.8 12.2 L31.2 16.2 L24.8 16.2 Z"
+          fill={chassisAccent}
+          stroke="#141416"
+          strokeWidth={0.9}
+        />
+        <ellipse cx="28" cy="10.8" rx="2.1" ry="1.3" fill="#FEF3C7" />
+
+        {/* Rear wheel + taillight */}
+        <rect x="25.4" y="42.8" width="5.2" height="6.8" rx="2.4" fill="#18181B" />
+        <rect x="26.3" y="47.8" width="3.4" height="1.5" rx="0.7" fill="#F87171" />
+
+        {/* Scooter / motorcycle body fairing */}
+        <path
+          d="M22.5 16.8 C22.5 14.5 33.5 14.5 33.5 16.8 L34.2 33.5 L21.8 33.5 Z"
+          fill={chassisPrimary}
+          stroke="#141416"
+          strokeWidth={1}
+        />
+
+        {/* Wide handlebars, grips, brake levers, and mirrors */}
+        <path
+          d="M16.2 17.6 Q28 14.3 39.8 17.6"
+          stroke="#D4D4D8"
+          strokeWidth={2.3}
+          strokeLinecap="round"
+          fill="none"
+        />
+        <line x1="15.2" y1="18" x2="18.6" y2="16.9" stroke="#18181B" strokeWidth={3.1} strokeLinecap="round" />
+        <line x1="40.8" y1="18" x2="37.4" y2="16.9" stroke="#18181B" strokeWidth={3.1} strokeLinecap="round" />
+        <circle cx="17.2" cy="14.6" r="1.7" fill="#27272A" stroke="#FFFFFF" strokeWidth={0.9} />
+        <circle cx="38.8" cy="14.6" r="1.7" fill="#27272A" stroke="#FFFFFF" strokeWidth={0.9} />
+
+        {/* Bailen Food Hub insulated delivery box (rear cargo) */}
+        <rect
+          x="19.2"
+          y="31.5"
+          width="17.6"
+          height="12.2"
+          rx="3"
+          fill={boxFill}
+          stroke={goldTrim}
+          strokeWidth={1.4}
+        />
+        <line x1="21.5" y1="35.2" x2="34.5" y2="35.2" stroke={goldTrim} strokeWidth={1.3} strokeLinecap="round" />
+        <rect x="23" y="37.6" width="10" height="3.2" rx="1.2" fill="#FFFFFF" fillOpacity={0.92} />
+
+        {/* Rider shoulders & helmet */}
+        <ellipse
+          cx="28"
+          cy="26.5"
+          rx="7.3"
+          ry="4.2"
+          fill={chassisAccent}
+          stroke="#141416"
+          strokeWidth={1}
+        />
+        <path
+          d="M21.4 25.4 L23.5 18.6 M34.6 25.4 L32.5 18.6"
+          stroke={chassisAccent}
+          strokeWidth={2.7}
+          strokeLinecap="round"
+        />
+        <circle
+          cx="28"
+          cy="24.8"
+          r="5.2"
+          fill="#18181B"
+          stroke="#FFFFFF"
+          strokeWidth={1.3}
+        />
+        {/* Helmet visor facing forward (North) */}
+        <path
+          d="M24.3 21.8 Q28 19.3 31.7 21.8 Q28 23.2 24.3 21.8 Z"
+          fill="#F8FAFC"
+        />
+        {/* Center gold racing stripe on helmet crown */}
+        <line x1="28" y1="23.6" x2="28" y2="28.7" stroke={goldTrim} strokeWidth={1.5} strokeLinecap="round" />
+      </g>
+    </svg>
+  );
+}
+
+/**
+ * Smoothly animates the motorcycle marker position & heading between GPS ticks using
+ * requestAnimationFrame, ignoring sub-1.5m GPS noise and honoring prefers-reduced-motion.
+ */
+function AnimatedRiderMarker({
+  orderId,
+  lat,
+  lng,
+  heading,
+  riderShortName,
+  etaText,
+  isLiveActive,
+  isDisconnectedOrStale,
+  title,
+  onClick,
+}: {
+  orderId: string;
+  lat: number;
+  lng: number;
+  heading: number;
+  riderShortName: string;
+  etaText: string | null;
+  isLiveActive: boolean;
+  isDisconnectedOrStale: boolean;
+  title: string;
+  onClick: () => void;
+}) {
+  const [renderPose, setRenderPose] = useState(() => ({ lat, lng, heading }));
+  const currentPoseRef = useRef({ lat, lng, heading });
+  const lastOrderIdRef = useRef(orderId);
+  const rafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+
+    if (lastOrderIdRef.current !== orderId) {
+      lastOrderIdRef.current = orderId;
+      const resetPose = { lat, lng, heading };
+      currentPoseRef.current = resetPose;
+      setRenderPose(resetPose);
+      return;
+    }
+
+    const from = currentPoseRef.current;
+    const to: LatLngPoint = { lat, lng };
+    const distKm = calculateHaversineKm(from, to);
+    const angleDelta = Math.abs(shortestAngleDeltaDegrees(from.heading, heading));
+
+    // Prevent unnecessary jitter/flickering when stationary or tiny GPS drift
+    if (distKm < MICRO_JITTER_DISTANCE_KM && angleDelta < MICRO_JITTER_ANGLE_DEG) {
+      return;
+    }
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (
+      prefersReducedMotion ||
+      typeof requestAnimationFrame !== 'function' ||
+      distKm > 15
+    ) {
+      const snapped = { lat, lng, heading };
+      currentPoseRef.current = snapped;
+      setRenderPose(snapped);
+      return;
+    }
+
+    const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const startPose = { ...from };
+
+    const step = (now: number) => {
+      const elapsed = Math.max(0, now - startTime);
+      const rawT = Math.min(1, elapsed / RIDER_ANIMATION_DURATION_MS);
+      const eased = 1 - Math.pow(1 - rawT, 3);
+
+      const nextLatLng = interpolateLatLng(startPose, to, eased);
+      const nextHeading = interpolateAngleDegrees(startPose.heading, heading, eased);
+      const nextPose = {
+        lat: nextLatLng.lat,
+        lng: nextLatLng.lng,
+        heading: nextHeading,
+      };
+
+      currentPoseRef.current = nextPose;
+      setRenderPose(nextPose);
+
+      if (rawT < 1) {
+        rafRef.current = requestAnimationFrame(step);
+      } else {
+        rafRef.current = null;
+      }
+    };
+
+    rafRef.current = requestAnimationFrame(step);
+
+    return () => {
+      if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [orderId, lat, lng, heading]);
+
+  return (
+    <AdvancedMarker
+      position={{ lat: renderPose.lat, lng: renderPose.lng }}
+      anchorPoint={AdvancedMarkerAnchorPoint.CENTER}
+      collisionBehavior={CollisionBehavior.REQUIRED}
+      title={title}
+      onClick={onClick}
+      zIndex={100}
+    >
+      {/* Fixed 56x56 container keeps AdvancedMarkerAnchorPoint.CENTER locked on exact rider GPS coordinate */}
+      <div className="relative w-14 h-14 flex items-center justify-center select-none">
+        {isLiveActive && !isDisconnectedOrStale && (
+          <span className="absolute w-12 h-12 rounded-full bg-amber-400/35 animate-ping pointer-events-none" />
+        )}
+
+        {/* Floating label sits above the pivot box without shifting the motorcycle center */}
+        <div
+          className={`absolute -top-6 left-1/2 -translate-x-1/2 pointer-events-none px-2 py-0.5 rounded-md border text-[10px] font-bold whitespace-nowrap shadow-lg ${
+            isDisconnectedOrStale
+              ? 'bg-[#141416]/95 border-amber-400/80 text-amber-300'
+              : 'bg-[#141416]/95 border-emerald-400/80 text-white'
+          }`}
+        >
+          {riderShortName}
+          {etaText ? ` · ${etaText}` : ''}
+        </div>
+
+        <MotorcycleDeliveryMarkerSvg
+          heading={renderPose.heading}
+          isStaleOrOffline={isDisconnectedOrStale}
+        />
+      </div>
+    </AdvancedMarker>
+  );
+}
+
+/**
  * Renders the live delivery route inside `<GoogleMap>` using `@vis.gl/react-google-maps`
  * `useMapsLibrary('routes')` (`Route.computeRoutes`) with backend `/api/maps/live-route` & OSRM fallback.
- * Stores all imperative `Polyline` objects in `useRef` and depends strictly on primitive props.
+ * Includes high-contrast casing + directional arrows for both Light/Dark modes and a
+ * Store-to-Rider pickup leg with zero extra API calls.
  */
 function LiveRouteLayer({
   mapId,
@@ -95,6 +390,9 @@ function LiveRouteLayer({
   originLng,
   destLat,
   destLng,
+  sellerLat,
+  sellerLng,
+  hasLiveRider,
   routeNonce,
   onRouteMetrics,
 }: {
@@ -103,12 +401,16 @@ function LiveRouteLayer({
   originLng: number | null;
   destLat: number | null;
   destLng: number | null;
+  sellerLat: number | null;
+  sellerLng: number | null;
+  hasLiveRider: boolean;
   routeNonce: number;
   onRouteMetrics: (metrics: ComputedRouteMetrics) => void;
 }) {
   const map = useMap(mapId);
   const routesLib = useMapsLibrary('routes');
-  const polylinesRef = useRef<google.maps.Polyline[]>([]);
+  const routePolylinesRef = useRef<google.maps.Polyline[]>([]);
+  const pickupLegPolylineRef = useRef<google.maps.Polyline | null>(null);
   const lastFetchedKeyRef = useRef<string | null>(null);
   const inFlightRef = useRef<{
     key: string;
@@ -127,6 +429,61 @@ function LiveRouteLayer({
   const queryDestLng =
     destLng !== null && Number.isFinite(destLng) ? Number(destLng.toFixed(6)) : null;
 
+  // Keep dashed Seller -> Rider approach leg attached cleanly at zero extra Routes API cost
+  useEffect(() => {
+    if (pickupLegPolylineRef.current) {
+      pickupLegPolylineRef.current.setMap(null);
+      pickupLegPolylineRef.current = null;
+    }
+
+    if (
+      !map ||
+      !hasLiveRider ||
+      typeof google === 'undefined' ||
+      !google.maps?.Polyline ||
+      sellerLat === null ||
+      sellerLng === null ||
+      originLat === null ||
+      originLng === null
+    ) {
+      return;
+    }
+
+    const sellerPoint = { lat: sellerLat, lng: sellerLng };
+    const riderPoint = { lat: originLat, lng: originLng };
+    if (calculateHaversineKm(sellerPoint, riderPoint) < 0.02) {
+      return;
+    }
+
+    const leg = new google.maps.Polyline({
+      path: [sellerPoint, riderPoint],
+      strokeOpacity: 0,
+      geodesic: true,
+      zIndex: 1,
+      icons: [
+        {
+          icon: {
+            path: 'M 0,-1 0,1',
+            strokeOpacity: 0.85,
+            strokeColor: '#D97706',
+            scale: 2.5,
+          },
+          offset: '0',
+          repeat: '12px',
+        },
+      ],
+      map,
+    });
+    pickupLegPolylineRef.current = leg;
+
+    return () => {
+      if (pickupLegPolylineRef.current === leg) {
+        pickupLegPolylineRef.current.setMap(null);
+        pickupLegPolylineRef.current = null;
+      }
+    };
+  }, [map, hasLiveRider, sellerLat, sellerLng, originLat, originLng]);
+
   useEffect(() => {
     if (
       !map ||
@@ -135,36 +492,67 @@ function LiveRouteLayer({
       queryDestLat === null ||
       queryDestLng === null
     ) {
-      polylinesRef.current.forEach((p) => p.setMap(null));
+      routePolylinesRef.current.forEach((p) => p.setMap(null));
       return;
     }
 
     const requestKey = `${queryOriginLat},${queryOriginLng}->${queryDestLat},${queryDestLng}:r${routeNonce}`;
     if (lastFetchedKeyRef.current === requestKey) {
-      polylinesRef.current.forEach((p) => {
+      routePolylinesRef.current.forEach((p) => {
         if (p.getMap() !== map) p.setMap(map);
       });
       return;
     }
 
     let cancelled = false;
-    const clearPolylines = () => {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
+    const clearRoutePolylines = () => {
+      routePolylinesRef.current.forEach((p) => p.setMap(null));
+      routePolylinesRef.current = [];
+    };
+
+    const buildDirectionIcons = (): google.maps.IconSequence[] => {
+      if (typeof google === 'undefined' || google.maps?.SymbolPath?.FORWARD_CLOSED_ARROW === undefined) {
+        return [];
+      }
+      return [
+        {
+          icon: {
+            path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW,
+            scale: 2.5,
+            strokeColor: '#141416',
+            strokeWeight: 1,
+            fillColor: '#FBBF24',
+            fillOpacity: 1,
+          },
+          offset: '24px',
+          repeat: '84px',
+        },
+      ];
     };
 
     const drawCustomPath = (path: LatLngPoint[]) => {
       if (typeof google === 'undefined' || !google.maps?.Polyline || path.length < 2) return;
-      clearPolylines();
-      const polyline = new google.maps.Polyline({
+      clearRoutePolylines();
+      const casing = new google.maps.Polyline({
         path,
-        strokeColor: '#991B1B',
-        strokeOpacity: 0.92,
-        strokeWeight: 5,
+        strokeColor: '#FEF3C7',
+        strokeOpacity: 0.72,
+        strokeWeight: 8,
         geodesic: true,
+        zIndex: 2,
         map,
       });
-      polylinesRef.current = [polyline];
+      const mainLine = new google.maps.Polyline({
+        path,
+        strokeColor: '#991B1B',
+        strokeOpacity: 0.95,
+        strokeWeight: 4.5,
+        geodesic: true,
+        zIndex: 3,
+        icons: buildDirectionIcons(),
+        map,
+      });
+      routePolylinesRef.current = [casing, mainLine];
     };
 
     const runRouteCompute = async () => {
@@ -205,17 +593,36 @@ function LiveRouteLayer({
 
         if (cancelled) return;
         if (sdkRoute) {
-          clearPolylines();
+          clearRoutePolylines();
           const newPolylines = sdkRoute.createPolylines();
+          const collected: google.maps.Polyline[] = [];
+          const icons = buildDirectionIcons();
+
           newPolylines.forEach((polyline: google.maps.Polyline) => {
+            const path = polyline.getPath();
+            if (typeof google !== 'undefined' && google.maps?.Polyline && path) {
+              const casing = new google.maps.Polyline({
+                path,
+                strokeColor: '#FEF3C7',
+                strokeOpacity: 0.72,
+                strokeWeight: 8,
+                geodesic: true,
+                zIndex: 2,
+                map,
+              });
+              collected.push(casing);
+            }
             polyline.setOptions({
               strokeColor: '#991B1B',
-              strokeOpacity: 0.92,
-              strokeWeight: 5,
+              strokeOpacity: 0.95,
+              strokeWeight: 4.5,
+              zIndex: 3,
+              icons,
             });
             polyline.setMap(map);
+            collected.push(polyline);
           });
-          polylinesRef.current = newPolylines;
+          routePolylinesRef.current = collected;
 
           const distanceKm = Number(
             (Number(sdkRoute.distanceMeters || 0) / 1000).toFixed(2)
@@ -299,8 +706,12 @@ function LiveRouteLayer({
 
   useEffect(() => {
     return () => {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
+      routePolylinesRef.current.forEach((p) => p.setMap(null));
+      routePolylinesRef.current = [];
+      if (pickupLegPolylineRef.current) {
+        pickupLegPolylineRef.current.setMap(null);
+        pickupLegPolylineRef.current = null;
+      }
     };
   }, []);
 
@@ -388,7 +799,7 @@ function LiveMapCameraController({
     } else {
       const bounds = new coreLib.LatLngBounds();
       points.forEach((p) => bounds.extend(p));
-      map.fitBounds(bounds, { top: 48, right: 44, bottom: 48, left: 44 });
+      map.fitBounds(bounds, { top: 56, right: 44, bottom: 52, left: 44 });
     }
 
     hasAutoFittedRef.current = true;
@@ -416,7 +827,9 @@ export function LiveDeliveryTrackingMap({
   viewerRole = 'customer',
 }: LiveDeliveryTrackingMapProps) {
   const [livePoint, setLivePoint] = useState<LiveRiderTrackingPoint | null>(null);
-  const [rtdbConnected, setRtdbConnected] = useState(true);
+  const [rtdbConnected, setRtdbConnected] = useState(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
   const [trackingError, setTrackingError] = useState<string | null>(null);
   const [routeMetrics, setRouteMetrics] = useState<ComputedRouteMetrics | null>(null);
   const [routeNonce, setRouteNonce] = useState(0);
@@ -425,6 +838,9 @@ export function LiveDeliveryTrackingMap({
     nonce: 0,
   });
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const prevRiderSampleRef = useRef<LatLngPoint | null>(null);
+  const lastResolvedBearingRef = useRef<number | null>(null);
 
   const isTerminal = isOrderCompletedForPrivacy(order);
   const unifiedStage = resolveUnifiedOrderStage(order);
@@ -445,6 +861,11 @@ export function LiveDeliveryTrackingMap({
     }
     return null;
   }, [sellerDetails.coordinates, sellerDetails.isFlagship, flagshipCoords]);
+
+  useEffect(() => {
+    prevRiderSampleRef.current = null;
+    lastResolvedBearingRef.current = null;
+  }, [order.id]);
 
   // Show seller pickup pin when relevant (all active stages so full Store -> Rider -> Customer route is clear)
   const showSellerPin = Boolean(sellerCoords && !isTerminal);
@@ -495,6 +916,28 @@ export function LiveDeliveryTrackingMap({
     if (!livePoint || !isValidLatLng(livePoint.latitude, livePoint.longitude)) return null;
     return { lat: livePoint.latitude, lng: livePoint.longitude };
   }, [livePoint]);
+
+  const riderHeading = useMemo(() => {
+    if (!riderCoords) return 0;
+    return resolveEffectiveRiderBearing({
+      current: riderCoords,
+      previous: prevRiderSampleRef.current,
+      gpsHeading: livePoint?.heading ?? null,
+      speedMps: livePoint?.speedMps ?? null,
+      destination: customerCoords,
+      lastKnownBearing: lastResolvedBearingRef.current,
+    });
+  }, [riderCoords, livePoint?.heading, livePoint?.speedMps, customerCoords]);
+
+  useEffect(() => {
+    if (!riderCoords) {
+      prevRiderSampleRef.current = null;
+      lastResolvedBearingRef.current = null;
+      return;
+    }
+    prevRiderSampleRef.current = riderCoords;
+    lastResolvedBearingRef.current = riderHeading;
+  }, [riderCoords, riderHeading]);
 
   // Active route origin: prefer live rider GPS once available, otherwise Seller pickup origin
   const routeOrigin = riderCoords || sellerCoords;
@@ -564,8 +1007,13 @@ export function LiveDeliveryTrackingMap({
 
   const signalAgeMs = livePoint ? Math.max(0, nowMs - livePoint.updatedAtMs) : 0;
   const isSignalStale = Boolean(livePoint && signalAgeMs > LIVE_SIGNAL_STALE_THRESHOLD_MS);
+  const isDisconnectedOrStale = isSignalStale || !rtdbConnected;
   const riderDisplayName = order.riderName || livePoint?.riderName || '';
   const riderPhone = order.riderPhone || livePoint?.riderPhone || '';
+  const riderSpeedKmh =
+    typeof livePoint?.speedMps === 'number' && Number.isFinite(livePoint.speedMps) && livePoint.speedMps >= 1.1
+      ? Math.round(livePoint.speedMps * 3.6)
+      : null;
   const mapInstanceId = useMemo(
     () => `bfh_live_track_${order.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
     [order.id]
@@ -598,7 +1046,7 @@ export function LiveDeliveryTrackingMap({
             <div className="flex items-center gap-2">
               <span
                 className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                  riderCoords && !isSignalStale && rtdbConnected
+                  riderCoords && !isDisconnectedOrStale
                     ? 'bg-emerald-400 animate-pulse'
                     : riderCoords
                     ? 'bg-amber-400'
@@ -607,7 +1055,7 @@ export function LiveDeliveryTrackingMap({
               />
               <span className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
                 {riderCoords
-                  ? isSignalStale || !rtdbConnected
+                  ? isDisconnectedOrStale
                     ? 'Live GPS Reconnecting'
                     : 'Live Rider Tracking Active'
                   : isLiveSharingStage
@@ -634,7 +1082,7 @@ export function LiveDeliveryTrackingMap({
               {riderCoords
                 ? order.riderDeliveryStage === 'arrived_at_customer'
                   ? 'Your rider has arrived near your delivery pin.'
-                  : 'Your rider’s motorcycle location updates automatically every 10–15 seconds.'
+                  : 'Your rider’s motorcycle icon moves smoothly with live GPS updates.'
                 : order.assignedRiderId || order.riderId
                 ? `${riderDisplayName || 'Your rider'} is assigned. Live GPS begins automatically when they tap Start Delivery.`
                 : 'Awaiting rider assignment — your delivery route from store to drop-off is shown below.'}
@@ -653,17 +1101,30 @@ export function LiveDeliveryTrackingMap({
           </div>
         </div>
 
-        {/* Assigned Rider Info Strip */}
+        {/* Assigned Rider Profile Strip */}
         {(order.assignedRiderId || order.riderId || riderDisplayName) && (
           <div className="pt-3 border-t border-zinc-800 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="w-10 h-10 rounded-full bg-[#991B1B] border border-amber-400/50 flex items-center justify-center text-amber-300 shrink-0">
+              <div className="w-11 h-11 rounded-full bg-[#991B1B] border border-amber-400/60 flex items-center justify-center text-amber-300 shrink-0 shadow">
                 <RiderMotorcycleSvg className="w-5 h-5" />
               </div>
-              <div className="min-w-0">
-                <p className="text-sm font-bold text-white truncate">
-                  {riderDisplayName || 'Assigned Rider'}
-                </p>
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm font-bold text-white truncate">
+                    {riderDisplayName || 'Assigned Rider'}
+                  </p>
+                  {livePoint?.riderId && (
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-[10px] font-mono-num text-amber-300">
+                      {livePoint.riderId}
+                    </span>
+                  )}
+                  {riderSpeedKmh !== null && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-mono-num text-emerald-300">
+                      <Gauge className="w-3 h-3" />
+                      {riderSpeedKmh} km/h
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-zinc-400 font-mono-num truncate">
                   {livePoint?.vehicleType || 'Motorcycle'}
                   {livePoint?.plateNumber ? ` · Plate ${livePoint.plateNumber}` : ''}
@@ -691,6 +1152,7 @@ export function LiveDeliveryTrackingMap({
           <GoogleMap
             id={mapInstanceId}
             mapId="DEMO_MAP_ID"
+            colorScheme={ColorScheme.FOLLOW_SYSTEM}
             defaultCenter={defaultCenter}
             defaultZoom={15}
             gestureHandling="greedy"
@@ -698,7 +1160,7 @@ export function LiveDeliveryTrackingMap({
             mapTypeControl={false}
             fullscreenControl={false}
             internalUsageAttributionIds={GMP_ATTRIBUTION_IDS}
-            style={{ width: '100%', height: '100%' }}
+            className="w-full h-full"
           >
             <LiveMapCameraController
               mapId={mapInstanceId}
@@ -718,6 +1180,9 @@ export function LiveDeliveryTrackingMap({
               originLng={routeOrigin?.lng ?? null}
               destLat={routeDest?.lat ?? null}
               destLng={routeDest?.lng ?? null}
+              sellerLat={showSellerPin && sellerCoords ? sellerCoords.lat : null}
+              sellerLng={showSellerPin && sellerCoords ? sellerCoords.lng : null}
+              hasLiveRider={Boolean(riderCoords)}
               routeNonce={routeNonce}
               onRouteMetrics={setRouteMetrics}
             />
@@ -726,11 +1191,14 @@ export function LiveDeliveryTrackingMap({
             {showSellerPin && sellerCoords && (
               <AdvancedMarker
                 position={sellerCoords}
+                anchorPoint={AdvancedMarkerAnchorPoint.BOTTOM}
+                collisionBehavior={CollisionBehavior.OPTIONAL_AND_HIDES_LOWER_PRIORITY}
                 title={`Pickup: ${sellerDetails.storeName}`}
                 onClick={() => handleFocusTarget('seller')}
+                zIndex={30}
               >
                 <div className="flex flex-col items-center">
-                  <div className="mb-1 px-2 py-0.5 rounded bg-[#141416]/95 border border-amber-400/60 text-[10px] font-bold text-amber-300 whitespace-nowrap shadow">
+                  <div className="mb-1 px-2 py-0.5 rounded bg-[#141416]/95 border border-amber-400/70 text-[10px] font-bold text-amber-300 whitespace-nowrap shadow">
                     {sellerDetails.storeName}
                   </div>
                   <Pin
@@ -747,11 +1215,14 @@ export function LiveDeliveryTrackingMap({
             {customerCoords && (
               <AdvancedMarker
                 position={customerCoords}
+                anchorPoint={AdvancedMarkerAnchorPoint.BOTTOM}
+                collisionBehavior={CollisionBehavior.OPTIONAL_AND_HIDES_LOWER_PRIORITY}
                 title={`Delivery Drop-off (${order.barangay || order.deliveryAddress.barangay})`}
                 onClick={() => handleFocusTarget('customer')}
+                zIndex={40}
               >
                 <div className="flex flex-col items-center">
-                  <div className="mb-1 px-2 py-0.5 rounded bg-[#991B1B] border border-white/60 text-[10px] font-bold text-white whitespace-nowrap shadow">
+                  <div className="mb-1 px-2 py-0.5 rounded bg-[#991B1B] border border-white/75 text-[10px] font-bold text-white whitespace-nowrap shadow">
                     {viewerRole === 'admin' ? 'Customer Drop-off' : 'Your Location'}
                   </div>
                   <Pin
@@ -764,39 +1235,26 @@ export function LiveDeliveryTrackingMap({
               </AdvancedMarker>
             )}
 
-            {/* Live Rider Motorcycle Location Marker */}
+            {/* Smooth Animated Motorcycle Rider Marker */}
             {riderCoords && (
-              <AdvancedMarker
-                position={riderCoords}
-                title={`Rider: ${riderDisplayName || 'Rider'} (Updated ${formatTrackingClock(
-                  livePoint?.updatedAtMs
-                )})`}
+              <AnimatedRiderMarker
+                orderId={order.id}
+                lat={riderCoords.lat}
+                lng={riderCoords.lng}
+                heading={riderHeading}
+                riderShortName={riderDisplayName ? riderDisplayName.split(' ')[0] : 'Rider'}
+                etaText={
+                  liveEtaSummary.etaMinutes !== null
+                    ? formatEtaDisplay(liveEtaSummary.etaMinutes)
+                    : null
+                }
+                isLiveActive={Boolean(riderCoords)}
+                isDisconnectedOrStale={isDisconnectedOrStale}
+                title={`Rider: ${riderDisplayName || 'Rider'} (${Math.round(
+                  riderHeading
+                )}° · Updated ${formatTrackingClock(livePoint?.updatedAtMs)})`}
                 onClick={() => handleFocusTarget('rider')}
-                zIndex={50}
-              >
-                <div className="flex flex-col items-center">
-                  <div className="mb-1 px-2 py-0.5 rounded bg-[#141416] border border-emerald-400/70 text-[10px] font-bold text-white whitespace-nowrap shadow-md">
-                    {riderDisplayName ? riderDisplayName.split(' ')[0] : 'Rider'}
-                    {liveEtaSummary.etaMinutes !== null
-                      ? ` · ${formatEtaDisplay(liveEtaSummary.etaMinutes)}`
-                      : ''}
-                  </div>
-                  <div className="relative flex items-center justify-center">
-                    {!isSignalStale && rtdbConnected && (
-                      <span className="absolute w-12 h-12 rounded-full bg-amber-400/35 animate-ping" />
-                    )}
-                    <div
-                      className={`relative w-10 h-10 rounded-full border-2 shadow-xl flex items-center justify-center ${
-                        isSignalStale || !rtdbConnected
-                          ? 'bg-zinc-800 border-amber-400 text-amber-300'
-                          : 'bg-[#991B1B] border-amber-300 text-white'
-                      }`}
-                    >
-                      <RiderMotorcycleSvg className="w-5 h-5" />
-                    </div>
-                  </div>
-                </div>
-              </AdvancedMarker>
+              />
             )}
           </GoogleMap>
         ) : (
@@ -845,10 +1303,14 @@ export function LiveDeliveryTrackingMap({
         <div className="absolute bottom-2.5 left-2.5 right-2.5 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
           <div className="flex flex-wrap items-center gap-3 bg-[#141416]/90 backdrop-blur border border-zinc-700/80 rounded-lg px-3 py-1.5 text-[11px] font-semibold text-zinc-200">
             {riderCoords && (
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-[#991B1B] border border-amber-300" />
-                Rider
-              </span>
+              <button
+                type="button"
+                onClick={() => handleFocusTarget('rider')}
+                className="pointer-events-auto inline-flex items-center gap-1.5 hover:text-amber-300 transition-colors"
+              >
+                <RiderMotorcycleSvg className="w-3.5 h-3.5 text-amber-300" />
+                <span>Rider</span>
+              </button>
             )}
             {showSellerPin && (
               <button
@@ -870,6 +1332,12 @@ export function LiveDeliveryTrackingMap({
                 Drop-off Pin
               </button>
             )}
+            {routeOrigin && routeDest && (
+              <span className="inline-flex items-center gap-1 text-amber-300/90">
+                <span className="w-3 h-0.5 bg-[#991B1B] ring-1 ring-amber-300/70 rounded-full" />
+                Route
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -884,7 +1352,9 @@ export function LiveDeliveryTrackingMap({
                 {trackingError
                   ? trackingError
                   : !rtdbConnected
-                  ? 'Connection interrupted — displaying last known rider location.'
+                  ? livePoint
+                    ? 'Connection interrupted — displaying last known rider location.'
+                    : 'Connection interrupted — waiting to reconnect to live delivery stream.'
                   : 'Rider GPS signal has not refreshed recently — showing last updated coordinates.'}
               </span>
             </div>
