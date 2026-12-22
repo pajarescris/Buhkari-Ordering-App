@@ -80,9 +80,11 @@ import {
   subscribeToSellerAdminMessages,
 } from '../lib/sellerAdminMessaging';
 import { resolveUnifiedOrderStage } from '../lib/riderWorkflow';
+import { subscribeToStoreDispatches } from '../lib/dispatchService';
 import {
   STORE_CATEGORIES,
   type AppPortal,
+  type DeliveryDispatch,
   type MenuCategoryItem,
   type Order,
   type ProductCustomizationGroup,
@@ -193,6 +195,8 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
   const [rejectOrderTarget, setRejectOrderTarget] = useState<Order | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [storeDispatches, setStoreDispatches] = useState<DeliveryDispatch[]>([]);
+  const [dispatchNowTickMs, setDispatchNowTickMs] = useState(() => Date.now());
 
   // Menu & Categories state
   const [togglingOpenStatus, setTogglingOpenStatus] = useState(false);
@@ -289,6 +293,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     sellerNotifsInitializedRef.current = false;
 
     const unsubOrders = subscribeToSellerOrders(user.uid, sellerStore.storeId, setOrders);
+    const unsubStoreDispatches = subscribeToStoreDispatches(user.uid, setStoreDispatches);
     const unsubProducts = subscribeToStoreProducts(sellerStore.storeId, setProducts);
     const unsubCategories = subscribeToLiveCategories((cats) =>
       setOfficialCategories(cats.filter((c) => !isPermanentAllCategory(c)))
@@ -388,6 +393,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
     return () => {
       unsubOrders();
+      unsubStoreDispatches();
       unsubProducts();
       unsubCategories();
       unsubConvs();
@@ -398,6 +404,12 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
       unsubPush();
     };
   }, [user, sellerStore, isApprovedSeller, notify]);
+
+  useEffect(() => {
+    if (storeDispatches.length === 0) return;
+    const t = window.setInterval(() => setDispatchNowTickMs(Date.now()), 30000);
+    return () => window.clearInterval(t);
+  }, [storeDispatches.length]);
 
   // Mark Seller-Admin chat read when viewing Admin Support Chat
   useEffect(() => {
@@ -633,6 +645,10 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
         storeName: sellerStore.name,
         action,
         cancelReason: reason,
+        storeMeta: {
+          storeCategory: sellerStore.category || 'Marketplace Store',
+          pickupBarangay: sellerStore.barangay || 'Bailen, Cavite',
+        },
         shippingPromoStatus:
           action === 'accept' && hasSellerFreeShip
             ? 'reserved'
@@ -664,7 +680,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
           : action === 'preparing'
           ? `Order ${order.orderNumber} moved to Preparing.`
           : action === 'ready'
-          ? `Order ${order.orderNumber} marked Ready for Rider Pickup!`
+          ? `Order ${order.orderNumber} marked Ready for Pickup and published to Available Online Riders!`
           : `Order ${order.orderNumber} rejected.`
       );
     } catch (err) {
@@ -1295,9 +1311,38 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                       {order.riderName && (
                         <div className="text-xs text-emerald-300 flex items-center gap-2">
                           <Package className="w-4 h-4" />
-                          Assigned Rider: <strong>{order.riderName}</strong> ({order.riderPhone})
+                          <span>
+                            Assigned Rider: <strong>{order.riderName}</strong> ({order.riderPhone})
+                          </span>
                         </div>
                       )}
+
+                      {(() => {
+                        const disp = storeDispatches.find((d) => d.orderId === order.id);
+                        if (!disp && order.status !== 'ready_for_delivery') return null;
+                        if (disp?.status === 'release_requested') {
+                          return (
+                            <div className="rounded-xl border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-200">
+                              Rider Release Requested — Awaiting Admin Dispatch review
+                            </div>
+                          );
+                        }
+                        if (
+                          (order.status === 'ready_for_delivery' && !order.riderId && !order.assignedRiderId) ||
+                          disp?.status === 'available' ||
+                          disp?.status === 'reopened'
+                        ) {
+                          const readyAt = disp?.readyAtMs || getOrderMs(order.readyForDeliveryAt) || dispatchNowTickMs;
+                          const mins = Math.max(0, Math.floor((dispatchNowTickMs - readyAt) / 60000));
+                          return (
+                            <div className="rounded-xl border border-amber-500/35 bg-amber-950/30 px-3 py-2 text-xs text-amber-300 flex items-center justify-between gap-2 tabular-nums">
+                              <span>Open Rider Dispatch · Broadcast to Online Riders</span>
+                              <span className="font-bold">Waiting {mins}m</span>
+                            </div>
+                          );
+                        }
+                        return null;
+                      })()}
 
                       {(() => {
                         const milestones = getRiderMilestoneTimestamps(order);

@@ -16,6 +16,7 @@ import {
   KeyRound,
   LayoutDashboard,
   Loader2,
+  LocateFixed,
   Lock,
   LogOut,
   MapPin,
@@ -23,6 +24,7 @@ import {
   Package,
   Phone,
   Power,
+  Radio,
   RefreshCw,
   ShieldCheck,
   Store,
@@ -31,6 +33,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useRiderLiveTracking } from '../hooks/useRiderLiveTracking';
 import { RiderLoginPage } from './RiderLoginPage';
 import { PWAInstallButton } from './PWAInstallButton';
 import { AppVersionUpdateCard } from './AppUpdatePrompt';
@@ -41,6 +44,11 @@ import {
   RiderDualLocationMapModal,
   type RiderMapFocusTarget,
 } from './DeliveryMapPicker';
+import {
+  formatTrackingClock,
+  stopAndClearLiveTracking,
+  syncTrackingAccessForOrder,
+} from '../lib/liveTrackingService';
 import { formatCoordinates } from '../lib/maps';
 import {
   formatDateTime,
@@ -89,9 +97,23 @@ import {
   updateRiderOwnProfileInFirestore,
 } from '../lib/riderService';
 import { subscribeToRiderDeliveryFeeTransactions } from '../lib/riderCommissionService';
-import { registerDeviceForPush } from '../lib/fcm';
+import {
+  acceptDeliveryDispatchAtomic,
+  isRiderEligibleForOpenDispatch,
+  requestDeliveryReleaseAtomic,
+  subscribeToAvailableDispatches,
+} from '../lib/dispatchService';
+import {
+  checkNativeNotificationPermission,
+  markAlertSeen,
+  registerDeviceForPush,
+  showNativeDeviceNotification,
+  subscribeToForegroundPush,
+  subscribeToRiderPushTokenRefresh,
+} from '../lib/fcm';
 import {
   FLAGSHIP_STORE_ID,
+  type DeliveryDispatch,
   type DeliveryIssueReason,
   type MarketplaceStore,
   type Order,
@@ -147,6 +169,18 @@ function getRiderInitials(name: string): string {
   if (parts.length === 0) return 'BH';
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function formatDispatchWaitTimer(readyAtMs: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.floor((nowMs - (readyAtMs || nowMs)) / 1000));
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    return `${hrs}h ${mins % 60}m`;
+  }
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
 }
 
 export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProps) {
@@ -206,6 +240,19 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
   const [syncingOrders, setSyncingOrders] = useState(false);
   const [markingAllNotifsRead, setMarkingAllNotifsRead] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+
+  // Real-Time Open Rider Dispatch System state
+  const [availableDispatches, setAvailableDispatches] = useState<DeliveryDispatch[]>([]);
+  const [loadingDispatches, setLoadingDispatches] = useState(true);
+  const [acceptingDispatchId, setAcceptingDispatchId] = useState<string | null>(null);
+  const [acceptedBanner, setAcceptedBanner] = useState<{
+    orderId: string;
+    orderNumber: string;
+  } | null>(null);
+  const [releaseModalOrder, setReleaseModalOrder] = useState<Order | null>(null);
+  const [releaseReason, setReleaseReason] = useState('');
+  const [submittingRelease, setSubmittingRelease] = useState(false);
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
 
   const notify = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
     setFeedback({ text, tone });
@@ -308,6 +355,53 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       setDeliveryFeeTransactions(list);
     });
 
+    setLoadingDispatches(true);
+    const unsubDispatches = subscribeToAvailableDispatches(
+      (list) => {
+        setAvailableDispatches(list);
+        setLoadingDispatches(false);
+      },
+      () => {
+        setLoadingDispatches(false);
+      }
+    );
+
+    const isNativeApk = isNativeBundledApp();
+    void checkNativeNotificationPermission().then((perm) => {
+      if (perm === 'granted' || (isNativeApk && perm === 'default')) {
+        void registerDeviceForPush('rider');
+      }
+    });
+    const unsubTokenRefresh = subscribeToRiderPushTokenRefresh();
+    const riderNotifBaseline = { ready: false };
+    window.setTimeout(() => {
+      riderNotifBaseline.ready = true;
+    }, 1500);
+
+    const unsubPush = subscribeToForegroundPush(
+      (payload) => {
+        notify(`${payload.title}: ${payload.body}`, 'success');
+        if (isNativeApk && payload.actionTarget === 'rider_dispatch') {
+          void showNativeDeviceNotification({
+            title: payload.title,
+            body: payload.body,
+            dedupeKey: payload.dedupeKey,
+            actionTarget: 'rider_dispatch',
+            relatedOrderId: payload.relatedOrderId,
+            portal: 'rider',
+          });
+        }
+      },
+      ({ orderId }) => {
+        if (orderId) {
+          setSelectedOrderId(orderId);
+          onNavigate(`/rider/orders?orderId=${encodeURIComponent(orderId)}`);
+        } else {
+          onNavigate('/rider/orders');
+        }
+      }
+    );
+
     void refreshSqlFallback();
 
     return () => {
@@ -315,13 +409,63 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       unsubNotifs();
       unsubCod();
       unsubFeeTx();
+      unsubDispatches();
+      unsubTokenRefresh();
+      unsubPush();
     };
-  }, [user, isRider, riderProfile?.id, refreshSqlFallback]);
+  }, [user, isRider, riderProfile?.id, refreshSqlFallback, notify, onNavigate]);
+
+  // Live 1s timer while open dispatches are visible
+  useEffect(() => {
+    if (availableDispatches.length === 0) return;
+    const t = window.setInterval(() => setNowTickMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [availableDispatches.length]);
+
+  // Native notification alert when newly arrived unread dispatch_available notification arrives
+  const seenRiderNotifsRef = useRef<Set<string>>(new Set());
+  const riderNotifBaselineLoadedRef = useRef(false);
+  useEffect(() => {
+    if (!notifications.length) return;
+    if (!riderNotifBaselineLoadedRef.current) {
+      for (const n of notifications) {
+        seenRiderNotifsRef.current.add(n.notificationId);
+      }
+      riderNotifBaselineLoadedRef.current = true;
+      return;
+    }
+    for (const n of notifications) {
+      if (n.isRead || seenRiderNotifsRef.current.has(n.notificationId)) continue;
+      seenRiderNotifsRef.current.add(n.notificationId);
+      if (
+        (n.type === 'dispatch_available' || n.type === 'assignment' || n.type === 'reassignment') &&
+        !markAlertSeen(`rdr_${n.notificationId}`)
+      ) {
+        notify(`${n.title}: ${n.message}`, 'success');
+        void showNativeDeviceNotification({
+          title: n.title,
+          body: n.message,
+          dedupeKey: `rdr_${n.notificationId}`,
+          actionTarget: 'rider_dispatch',
+          relatedOrderId: n.relatedOrderId,
+          portal: 'rider',
+        });
+      }
+    }
+  }, [notifications, notify]);
 
   const orders = useMemo(
     () => mergeOrdersWithFirestorePriority(firestoreOrders, sqlOrders),
     [firestoreOrders, sqlOrders]
   );
+
+  // Automatic Grab-style Live GPS Sharing (starts on "Start Delivery", updates every 12s, stops on Delivered/Cancelled)
+  const liveTracking = useRiderLiveTracking({
+    allOrders: orders,
+    riderProfile,
+    riderAuthUid: user?.uid || null,
+    enabled: Boolean(user && isRider && riderProfile),
+  });
 
   // Live-subscribe to real Firestore `/stores/{storeId}` docs for every assigned order
   const assignedStoreIdsKey = useMemo(() => {
@@ -564,6 +708,19 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
         action,
       });
 
+      if (action === 'start_delivery') {
+        void syncTrackingAccessForOrder({
+          orderId: result.updatedOrder.id,
+          customerId: result.updatedOrder.customerId,
+          riderAuthUid: user.uid,
+          riderId: riderProfile.riderId || riderProfile.id,
+          storeOwnerUid: result.updatedOrder.storeOwnerUid,
+          status: result.updatedOrder.status,
+        }).catch(() => {});
+      } else if (action === 'deliver') {
+        void stopAndClearLiveTracking(result.updatedOrder.id, 'delivered');
+      }
+
       // Mirror delivery transitions to SQL API best-effort (never blocks Firestore confirmation)
       void apiRequest(`/api/rider/orders/${encodeURIComponent(order.id)}`, {
         method: 'PATCH',
@@ -638,10 +795,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
       const toastByAction: Record<RiderWorkflowAction, string> = {
         acknowledge: `Order ${order.orderNumber} acknowledged. Proceed to Seller Pickup Location.`,
         arrive_store: `Arrival at ${order.storeName || 'store'} confirmed. Seller & customer notified.`,
-        pickup: `Order ${order.orderNumber} marked Picked Up. Seller & customer notified.`,
-        start_delivery: `Order ${order.orderNumber} is now On the Way to Customer. Notifications sent.`,
+        pickup: `Order ${order.orderNumber} marked Picked Up. Tap Start Delivery when departing.`,
+        start_delivery: `Delivery started for ${order.orderNumber}! Live GPS location sharing is now active.`,
         arrive_customer: `Arrival at customer location confirmed for ${order.orderNumber}. Customer & seller notified.`,
-        deliver: `Order ${order.orderNumber} successfully delivered! Seller & customer notified. Confirm COD cash collection below.`,
+        deliver: `Order ${order.orderNumber} successfully delivered! Live GPS sharing stopped. Confirm COD cash collection below.`,
       };
       notify(toastByAction[action]);
     } catch (err) {
@@ -806,6 +963,65 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
     }
   };
 
+  const handleAcceptDispatch = async (dispatch: DeliveryDispatch) => {
+    if (!riderProfile || !user) {
+      notify('Please sign in with your Rider account to accept deliveries.', 'error');
+      return;
+    }
+    if (isPreLaunchMode) {
+      notify(
+        'Accepting deliveries is paused during Pre-Launch Mode (Official Launch in January 2027).',
+        'error'
+      );
+      return;
+    }
+    if (acceptingDispatchId) return;
+    setAcceptingDispatchId(dispatch.orderId);
+    try {
+      const res = await acceptDeliveryDispatchAtomic({
+        orderId: dispatch.orderId,
+        rider: riderProfile,
+        riderAuthUid: user.uid,
+      });
+      setAcceptedBanner({ orderId: res.orderId, orderNumber: res.orderNumber });
+      setSelectedOrderId(res.orderId);
+      setOrdersFilter('all');
+      onNavigate(`/rider/orders?orderId=${encodeURIComponent(res.orderId)}`);
+      notify(
+        res.outcome === 'already_yours'
+          ? `Order #${res.orderNumber} is already assigned to you.`
+          : `Delivery Accepted! Order #${res.orderNumber} is now in your Active Deliveries.`
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : formatUserFriendlyError(err), 'error');
+    } finally {
+      setAcceptingDispatchId(null);
+    }
+  };
+
+  const handleSubmitReleaseRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!releaseModalOrder || !riderProfile || !user) return;
+    setSubmittingRelease(true);
+    try {
+      await requestDeliveryReleaseAtomic({
+        order: releaseModalOrder,
+        rider: riderProfile,
+        riderAuthUid: user.uid,
+        reason: releaseReason,
+      });
+      notify(
+        `Release request submitted for Order #${releaseModalOrder.orderNumber}. Admin will review and reopen or reassign it.`
+      );
+      setReleaseModalOrder(null);
+      setReleaseReason('');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : formatUserFriendlyError(err), 'error');
+    } finally {
+      setSubmittingRelease(false);
+    }
+  };
+
   // === Strict Access Gate: Unauthenticated, Inactive Rider, Non-Rider, or Login Route ===
   if (riderProfileLoading || !user || !isRider || isInactiveRider || !riderProfile || route === 'login') {
     return <RiderLoginPage onNavigate={onNavigate} />;
@@ -967,6 +1183,59 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
           </div>
         )}
 
+        {/* Active Delivery Live GPS Sharing Banner (shown strictly when Start Delivery is active) */}
+        {liveTracking.isTracking && liveTracking.activeTrackedOrder && (route === 'dashboard' || route === 'orders') && (
+          <div
+            className={`rounded-2xl border p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              liveTracking.connectionStatus === 'error'
+                ? 'bg-red-950/60 border-red-500/45 text-red-100'
+                : liveTracking.connectionStatus === 'reconnecting'
+                  ? 'bg-amber-950/50 border-amber-500/45 text-amber-100'
+                  : 'bg-emerald-950/50 border-emerald-500/45 text-emerald-100'
+            }`}
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-black/30 border border-white/10 flex items-center justify-center shrink-0">
+                <Radio className="w-5 h-5 text-emerald-400" />
+              </div>
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <p className="text-xs sm:text-sm font-extrabold">
+                    Live GPS Sharing Active · {liveTracking.activeTrackedOrder.orderNumber}
+                  </p>
+                  <span className="text-[11px] font-semibold opacity-90">
+                    {liveTracking.connectionStatus === 'reconnecting'
+                      ? '· Reconnecting & buffering GPS'
+                      : liveTracking.connectionStatus === 'error'
+                        ? '· GPS Permission Needed'
+                        : '· Updating every 12s'}
+                  </span>
+                </div>
+                <p className="text-[11px] opacity-85 font-mono tabular-nums truncate">
+                  {liveTracking.lastPosition
+                    ? `${formatCoordinates(liveTracking.lastPosition.lat, liveTracking.lastPosition.lng)}${
+                        liveTracking.lastSyncedAtMs > 0
+                          ? ` · Synced ${formatTrackingClock(liveTracking.lastSyncedAtMs)}`
+                          : ''
+                      }`
+                    : liveTracking.gpsError || 'Acquiring rider GPS coordinates...'}
+                </p>
+                {liveTracking.gpsError && liveTracking.lastPosition && (
+                  <p className="text-[11px] text-amber-300">{liveTracking.gpsError}</p>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={liveTracking.forceSyncNow}
+              className="min-h-[44px] px-4 rounded-xl bg-black/35 hover:bg-black/55 border border-white/15 text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0"
+            >
+              <LocateFixed className="w-4 h-4" />
+              <span>Refresh GPS</span>
+            </button>
+          </div>
+        )}
+
         {/* ================= /rider/dashboard ================= */}
         {route === 'dashboard' && (
           <div className="space-y-5">
@@ -1074,6 +1343,42 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
               </div>
             </section>
 
+            {/* Post-Acceptance Confirmation Banner */}
+            {acceptedBanner && (
+              <div className="rounded-xl bg-emerald-950/60 border border-emerald-500/50 p-4 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-xs">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+                  <div>
+                    <p className="font-extrabold text-emerald-200">
+                      Delivery Accepted · Order #{acceptedBanner.orderNumber}
+                    </p>
+                    <p className="text-emerald-300/85">
+                      Full store &amp; customer delivery details are now unlocked in Active Deliveries.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAcceptedBanner(null)}
+                  className="p-1 text-emerald-300/70 hover:text-white"
+                  aria-label="Dismiss confirmation"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {/* Real-Time Available Deliveries Queue (Strictly PII-Free Pre-Acceptance) */}
+            <RiderAvailableDispatchesSection
+              dispatches={availableDispatches}
+              loading={loadingDispatches}
+              rider={riderProfile}
+              isPreLaunchMode={isPreLaunchMode}
+              acceptingDispatchId={acceptingDispatchId}
+              nowTickMs={nowTickMs}
+              onAccept={(d) => void handleAcceptDispatch(d)}
+            />
+
             {/* Pending COD Alert Banner */}
             {pendingCodOrders.length > 0 && (
               <div className="rounded-xl bg-amber-950/40 border border-amber-500/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1147,6 +1452,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                         setCodModalOrder(order);
                         setCodAmountInput(String(order.totalAmount));
                       }}
+                      onRequestRelease={() => {
+                        setReleaseModalOrder(order);
+                        setReleaseReason('');
+                      }}
                     />
                   ))}
                 </div>
@@ -1217,11 +1526,44 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                     setCodModalOrder(selectedOrder);
                     setCodAmountInput(String(selectedOrder.totalAmount));
                   }}
+                  onRequestRelease={() => {
+                    setReleaseModalOrder(selectedOrder);
+                    setReleaseReason('');
+                  }}
                 />
               </div>
             ) : (
               <>
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                {acceptedBanner && (
+                  <div className="rounded-xl bg-emerald-950/60 border border-emerald-500/50 p-3.5 flex items-center justify-between gap-3 text-xs">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span className="font-bold text-emerald-200">
+                        Order #{acceptedBanner.orderNumber} assigned to you — proceed to pickup.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAcceptedBanner(null)}
+                      className="p-1 text-emerald-300/70 hover:text-white"
+                      aria-label="Dismiss"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+
+                <RiderAvailableDispatchesSection
+                  dispatches={availableDispatches}
+                  loading={loadingDispatches}
+                  rider={riderProfile}
+                  isPreLaunchMode={isPreLaunchMode}
+                  acceptingDispatchId={acceptingDispatchId}
+                  nowTickMs={nowTickMs}
+                  onAccept={(d) => void handleAcceptDispatch(d)}
+                />
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
                   <div>
                     <h1 className="text-lg font-extrabold text-white">Assigned Delivery Orders</h1>
                     <p className="text-xs text-zinc-400">
@@ -1271,7 +1613,7 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                     <Package className="w-8 h-8 text-zinc-600 mx-auto" />
                     <p className="text-sm font-bold text-zinc-200">No orders in this queue</p>
                     <p className="text-xs text-zinc-400">
-                      Orders assigned to {riderProfile.fullName} will appear here in real time.
+                      Orders accepted by or assigned to {riderProfile.fullName} will appear here in real time.
                     </p>
                   </div>
                 ) : (
@@ -1288,6 +1630,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                         onOpenCod={() => {
                           setCodModalOrder(order);
                           setCodAmountInput(String(order.totalAmount));
+                        }}
+                        onRequestRelease={() => {
+                          setReleaseModalOrder(order);
+                          setReleaseReason('');
                         }}
                       />
                     ))}
@@ -1915,11 +2261,232 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
           </form>
         </div>
       )}
+
+      {/* ================= CONTROLLED DISPATCH RELEASE REQUEST MODAL ================= */}
+      {releaseModalOrder && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center rider-modal-safe">
+          <form
+            onSubmit={handleSubmitReleaseRequest}
+            className="w-full max-w-md max-h-[calc(100dvh-2rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] overflow-y-auto rounded-2xl bg-[#1C1C20] border border-amber-500/40 p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-amber-400">
+                  Request Dispatch Release
+                </p>
+                <h3 className="text-base font-extrabold text-white">
+                  Order #{releaseModalOrder.orderNumber}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReleaseModalOrder(null)}
+                className="p-1.5 text-zinc-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-zinc-400 leading-relaxed">
+              Accepted deliveries remain assigned to you until Bailen Food Hub Admin approves a release
+              or reassigns another rider. State your exact reason below.
+            </p>
+
+            <div>
+              <label className="block text-xs font-semibold text-zinc-300 mb-1.5">
+                Reason for Release (Required)
+              </label>
+              <textarea
+                rows={3}
+                required
+                minLength={5}
+                maxLength={220}
+                value={releaseReason}
+                onChange={(e) => setReleaseReason(e.target.value)}
+                placeholder="e.g., Flat motorcycle tire near Poblacion I, cannot reach store on time..."
+                className="w-full p-3 rounded-xl bg-[#141416] border border-zinc-700 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div className="flex gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setReleaseModalOrder(null)}
+                className="flex-1 min-h-[46px] rounded-xl border border-zinc-700 text-xs font-bold text-zinc-300"
+              >
+                Keep Delivery
+              </button>
+              <button
+                type="submit"
+                disabled={submittingRelease || releaseReason.trim().length < 5}
+                className="flex-1 min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#141416] text-xs font-extrabold"
+              >
+                {submittingRelease ? 'Submitting...' : 'Submit Release Request'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
 
 // === Sub-components ===
+
+function RiderAvailableDispatchesSection({
+  dispatches,
+  loading,
+  rider,
+  isPreLaunchMode,
+  acceptingDispatchId,
+  nowTickMs,
+  onAccept,
+}: {
+  dispatches: DeliveryDispatch[];
+  loading: boolean;
+  rider: NonNullable<ReturnType<typeof useAuth>['riderProfile']>;
+  isPreLaunchMode: boolean;
+  acceptingDispatchId: string | null;
+  nowTickMs: number;
+  onAccept: (dispatch: DeliveryDispatch) => void;
+}) {
+  const eligibility = isRiderEligibleForOpenDispatch(rider);
+
+  return (
+    <section className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-base font-bold text-white flex items-center gap-2">
+            <Package className="w-4 h-4 text-amber-400" />
+            <span>Available Deliveries ({dispatches.length})</span>
+          </h2>
+          <p className="text-[11px] text-zinc-400">
+            Confirmed Ready-to-Pickup orders · First eligible online rider to accept gets the delivery
+          </p>
+        </div>
+        {dispatches.length > 0 && (
+          <span className="text-[11px] font-bold text-amber-300 tabular-nums">
+            Live Open Queue
+          </span>
+        )}
+      </div>
+
+      {!eligibility.eligible && (
+        <div className="rounded-xl bg-amber-950/40 border border-amber-500/40 p-3.5 text-xs text-amber-200 flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <span>{eligibility.reason}</span>
+        </div>
+      )}
+
+      {loading ? (
+        <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-6 text-center text-xs text-zinc-400">
+          Listening for Ready-to-Pickup delivery requests...
+        </div>
+      ) : dispatches.length === 0 ? (
+        <div className="rounded-2xl bg-[#1A1A1E] border border-zinc-800 p-6 text-center space-y-1.5">
+          <Bike className="w-7 h-7 text-zinc-600 mx-auto" />
+          <p className="text-xs font-bold text-zinc-200">No open Ready-to-Pickup orders right now</p>
+          <p className="text-[11px] text-zinc-400">
+            When any Food, Grocery, Meat, or Fish seller marks an order Ready to Pickup, it appears here immediately.
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          {dispatches.map((dispatch) => {
+            const isAccepting = acceptingDispatchId === dispatch.orderId;
+            const waitText = formatDispatchWaitTimer(dispatch.readyAtMs, nowTickMs);
+            return (
+              <article
+                key={dispatch.dispatchId}
+                className="rounded-2xl bg-[#1A1A1E] border border-amber-500/35 p-4 flex flex-col justify-between gap-3.5 shadow-lg"
+              >
+                <div className="space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="text-sm font-extrabold text-white tabular-nums">
+                          #{dispatch.orderNumber}
+                        </p>
+                        <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-500/40 text-emerald-300">
+                          Ready for Pickup
+                        </span>
+                      </div>
+                      <p className="text-xs font-bold text-amber-300 mt-1 truncate">
+                        {dispatch.storeName} · {dispatch.storeCategory}
+                      </p>
+                    </div>
+                    <div className="text-right shrink-0 tabular-nums">
+                      <p className="text-sm font-extrabold text-emerald-400">
+                        Est. {formatPHP(dispatch.riderEarningsEstimate)}
+                      </p>
+                      <p className="text-[10px] text-zinc-400">
+                        Delivery Fee {formatPHP(dispatch.deliveryFee)}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-[#141416] border border-zinc-800 p-3 space-y-1.5 text-xs">
+                    <p className="text-zinc-300 flex items-center justify-between gap-2">
+                      <span className="text-zinc-400">Pickup Area</span>
+                      <span className="font-semibold text-white text-right">{dispatch.pickupArea}</span>
+                    </p>
+                    <p className="text-zinc-300 flex items-center justify-between gap-2">
+                      <span className="text-zinc-400">Drop-off Barangay</span>
+                      <span className="font-semibold text-amber-200 text-right">
+                        Brgy. {dispatch.deliveryBarangay}
+                      </span>
+                    </p>
+                    <p className="text-zinc-300 flex items-center justify-between gap-2">
+                      <span className="text-zinc-400">Distance / Items</span>
+                      <span className="font-semibold text-zinc-200 text-right tabular-nums">
+                        {typeof dispatch.deliveryDistanceKm === 'number'
+                          ? `${dispatch.deliveryDistanceKm.toFixed(2)} km · `
+                          : ''}
+                        {dispatch.itemCount} item{dispatch.itemCount !== 1 ? 's' : ''}
+                      </span>
+                    </p>
+                    {dispatch.itemSummaryPreview && (
+                      <p className="text-[11px] text-zinc-400 pt-1 border-t border-zinc-800/80">
+                        {dispatch.itemSummaryPreview}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300 tabular-nums whitespace-nowrap">
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>Waiting {waitText}</span>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!eligibility.eligible || isAccepting || Boolean(acceptingDispatchId) || isPreLaunchMode}
+                    onClick={() => onAccept(dispatch)}
+                    className="min-h-[44px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-45 disabled:cursor-not-allowed text-[#141416] text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    {isAccepting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Accepting...</span>
+                      </>
+                    ) : isPreLaunchMode ? (
+                      <span>Pre-Launch Locked</span>
+                    ) : (
+                      <>
+                        <Check className="w-4 h-4" />
+                        <span>Accept Delivery</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
 
 function RiderOrderSummaryCard({
   order,
@@ -1929,6 +2496,7 @@ function RiderOrderSummaryCard({
   onOpenDetails,
   onAction,
   onOpenCod,
+  onRequestRelease,
 }: {
   order: Order;
   liveStore: MarketplaceStore | null;
@@ -1937,6 +2505,7 @@ function RiderOrderSummaryCard({
   onOpenDetails: () => void;
   onAction: (act: RiderWorkflowAction) => void;
   onOpenCod: () => void;
+  onRequestRelease: () => void;
 }) {
   const stageInfo = resolveUnifiedOrderStage(order);
   const actions = getAvailableRiderActions(order);
@@ -1950,12 +2519,14 @@ function RiderOrderSummaryCard({
     order.status === 'ready_for_delivery' ||
     order.status === 'rider_assigned';
 
-  const quickNavCoords = isHeadingToPickup ? seller.coordinates : customer.coordinates;
-  const quickNavUrl = !hideContact
-    ? buildExactNavigationUrl(quickNavCoords) ||
-      buildAddressOnlyGoogleMapsUrl(
-        isHeadingToPickup ? seller.completeAddress : customer.completeAddress
-      )
+  const sellerNavUrl = !hideContact
+    ? buildExactNavigationUrl(seller.coordinates) ||
+      buildAddressOnlyGoogleMapsUrl(seller.completeAddress)
+    : null;
+
+  const customerNavUrl = !hideContact
+    ? buildExactNavigationUrl(customer.coordinates) ||
+      buildAddressOnlyGoogleMapsUrl(customer.completeAddress)
     : null;
 
   return (
@@ -1985,18 +2556,20 @@ function RiderOrderSummaryCard({
 
         {/* 1. Seller / Pickup Snapshot */}
         <div className="rounded-xl bg-[#141416] border border-amber-500/20 p-3 space-y-1.5 text-xs">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <p className="text-[10px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1">
               <Store className="w-3 h-3" />
               1. Seller Pickup
             </p>
             {!hideContact && (
               <span
-                className={`text-[10px] font-mono ${
+                className={`text-[10px] font-mono tabular-nums ${
                   seller.hasPin ? 'text-emerald-300' : 'text-amber-300'
                 }`}
               >
-                {seller.hasPin ? 'GPS Pin Ready' : 'No Store Pin'}
+                {seller.hasPin && seller.coordinates
+                  ? formatCoordinates(seller.coordinates.lat, seller.coordinates.lng)
+                  : 'No Store Pin'}
               </span>
             )}
           </div>
@@ -2031,18 +2604,20 @@ function RiderOrderSummaryCard({
 
         {/* 2. Customer / Delivery Snapshot */}
         <div className="rounded-xl bg-[#141416] border border-zinc-800/80 p-3 space-y-1.5 text-xs">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <p className="text-[10px] font-bold uppercase tracking-wider text-red-300 flex items-center gap-1">
               <User className="w-3 h-3" />
               2. Customer Delivery
             </p>
             {!hideContact && (
               <span
-                className={`text-[10px] font-mono ${
+                className={`text-[10px] font-mono tabular-nums ${
                   customer.hasPin ? 'text-emerald-300' : 'text-amber-300'
                 }`}
               >
-                {customer.hasPin ? 'GPS Pin Ready' : 'No Customer Pin'}
+                {customer.hasPin && customer.coordinates
+                  ? formatCoordinates(customer.coordinates.lat, customer.coordinates.lng)
+                  : 'No Customer Pin'}
               </span>
             )}
           </div>
@@ -2121,19 +2696,27 @@ function RiderOrderSummaryCard({
           Full Details
         </button>
 
-        {quickNavUrl && (
+        {isHeadingToPickup && sellerNavUrl && (
           <a
-            href={quickNavUrl}
+            href={sellerNavUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className={`min-h-[44px] px-3.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border ${
-              isHeadingToPickup
-                ? 'bg-amber-500/15 border-amber-500/45 hover:bg-amber-500/25 text-amber-300'
-                : 'bg-red-950/60 border-red-500/45 hover:bg-red-900/60 text-red-200'
-            }`}
+            className="min-h-[44px] px-3.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border bg-amber-500/15 border-amber-500/45 hover:bg-amber-500/25 text-amber-300"
           >
             <Navigation className="w-3.5 h-3.5" />
-            <span>{isHeadingToPickup ? 'Nav to Store' : 'Nav to Customer'}</span>
+            <span>Nav to Store</span>
+          </a>
+        )}
+
+        {customerNavUrl && (
+          <a
+            href={customerNavUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="min-h-[44px] px-3.5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 border bg-red-950/60 border-red-500/45 hover:bg-red-900/60 text-red-200"
+          >
+            <Navigation className="w-3.5 h-3.5" />
+            <span>Navigate to Customer</span>
           </a>
         )}
 
@@ -2166,7 +2749,7 @@ function RiderOrderSummaryCard({
             onClick={() => onAction('start_delivery')}
             className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold"
           >
-            {isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'On the Way to Customer'}
+            {isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Start Delivery'}
           </button>
         )}
 
@@ -2204,6 +2787,23 @@ function RiderOrderSummaryCard({
             <span>{isPreLaunchMode ? 'COD Paused' : 'Confirm COD Collected'}</span>
           </button>
         )}
+
+        {(order.status === 'rider_assigned' || order.status === 'ready_for_delivery') && (
+          order.releaseRequested ? (
+            <span className="min-h-[44px] px-3 rounded-xl border border-amber-500/40 bg-amber-950/40 text-amber-300 text-[11px] font-bold inline-flex items-center">
+              Release Requested · Pending Admin
+            </span>
+          ) : (
+            <button
+              type="button"
+              disabled={isBusy || isPreLaunchMode}
+              onClick={onRequestRelease}
+              className="min-h-[44px] px-3 rounded-xl border border-zinc-700 hover:border-amber-500/50 text-zinc-300 hover:text-amber-300 text-xs font-bold whitespace-nowrap"
+            >
+              Request Release
+            </button>
+          )
+        )}
       </div>
     </article>
   );
@@ -2219,6 +2819,7 @@ function RiderOrderDetailView({
   onCopyFeedback,
   onOpenIssue,
   onOpenCod,
+  onRequestRelease,
 }: {
   order: Order;
   liveStore: MarketplaceStore | null;
@@ -2229,6 +2830,7 @@ function RiderOrderDetailView({
   onCopyFeedback: (message: string) => void;
   onOpenIssue: () => void;
   onOpenCod: () => void;
+  onRequestRelease: () => void;
 }) {
   const stageInfo = resolveUnifiedOrderStage(order);
   const actions = getAvailableRiderActions(order);
@@ -2432,7 +3034,7 @@ function RiderOrderDetailView({
                   className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-extrabold flex items-center justify-center gap-2"
                 >
                   <Truck className="w-4 h-4" />
-                  <span>{isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Step 4: On the Way to Customer'}</span>
+                  <span>{isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Step 4: Start Delivery'}</span>
                 </button>
               )}
 
@@ -2458,6 +3060,23 @@ function RiderOrderDetailView({
                   <Check className="w-4 h-4" />
                   <span>{isPreLaunchMode ? 'Pre-Launch Locked' : isBusy ? 'Updating...' : 'Step 5: Confirm Successful Delivery'}</span>
                 </button>
+              )}
+
+              {(order.status === 'rider_assigned' || order.status === 'ready_for_delivery') && (
+                order.releaseRequested ? (
+                  <span className="min-h-[46px] px-4 rounded-xl border border-amber-500/40 bg-amber-950/40 text-amber-300 text-xs font-bold inline-flex items-center">
+                    Release Requested — Pending Admin Review
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isBusy || isPreLaunchMode}
+                    onClick={onRequestRelease}
+                    className="min-h-[46px] px-4 rounded-xl border border-zinc-700 hover:border-amber-500/50 text-zinc-300 hover:text-amber-300 text-xs font-bold whitespace-nowrap"
+                  >
+                    Request Dispatch Release
+                  </button>
+                )
               )}
             </div>
           )}

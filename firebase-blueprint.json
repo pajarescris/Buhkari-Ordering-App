@@ -463,6 +463,10 @@
           "type": "string",
           "enum": ["online", "offline"]
         },
+        "activeDispatchId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "uid": {
           "type": "string",
           "maxLength": 128
@@ -657,6 +661,14 @@
             "delivered"
           ]
         },
+        "dispatchStatus": {
+          "type": "string",
+          "enum": ["", "available", "accepted", "release_requested", "reopened", "completed", "cancelled"]
+        },
+        "assignedAtMs": { "type": "number" },
+        "releaseRequested": { "type": "boolean" },
+        "releaseRequestReason": { "type": "string", "maxLength": 240 },
+        "releaseRequestedAtMs": { "type": "number" },
         "statusHistory": {
           "type": "array"
         },
@@ -1236,7 +1248,7 @@
       "properties": {
         "notificationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "dedupeKey": { "type": "string", "minLength": 3, "maxLength": 160 },
-        "category": { "type": "string", "enum": ["new_order", "order_status", "rider_update", "customer_message"] },
+        "category": { "type": "string", "enum": ["new_order", "order_status", "rider_update", "customer_message", "store_registration", "withdrawal_request", "cash_in_verification", "seller_message", "dispatch_unassigned_alert", "rider_release_request"] },
         "title": { "type": "string", "minLength": 1, "maxLength": 140 },
         "message": { "type": "string", "minLength": 1, "maxLength": 600 },
         "customerName": { "type": "string", "maxLength": 100 },
@@ -1247,7 +1259,7 @@
         "previousStatus": { "type": "string", "maxLength": 60 },
         "newStatus": { "type": "string", "maxLength": 60 },
         "totalAmount": { "type": "number" },
-        "actionTarget": { "type": "string", "enum": ["order", "conversation"] },
+        "actionTarget": { "type": "string", "enum": ["order", "conversation", "customer_conversation", "store_registration", "withdrawal_request", "cash_in_verification", "seller_conversation", "dispatch"] },
         "isRead": { "type": "boolean" },
         "source": { "type": "string", "enum": ["cloud_function", "client_sync"] },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -2477,6 +2489,22 @@
     "/riderApplications/{applicationId}": {
       "schema": { "$ref": "#/entities/RiderApplication" },
       "description": "Delivery rider self-registration applications pending Admin review and approval."
+    },
+    "/deliveryDispatches/{dispatchId}": {
+      "schema": { "$ref": "#/entities/DeliveryDispatch" },
+      "description": "Strictly PII-free open rider dispatch queue keyed by orderId; atomically locked first-come first-served upon rider acceptance."
+    },
+    "/dispatchEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/DispatchEvent" },
+      "description": "Immutable audit log of dispatch publication, push notification, atomic acceptance, race loss, release requests, reopens, and reassignments."
+    },
+    "/dispatchSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/DispatchSettings" },
+      "description": "Admin-configurable unassigned dispatch overdue alert thresholds ('default')."
+    },
+    "/rider_fcm_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/RiderFcmToken" },
+      "description": "Approved active rider FCM device push tokens for open dispatch and assignment notifications."
     }
   }
 }

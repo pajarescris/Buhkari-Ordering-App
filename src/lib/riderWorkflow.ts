@@ -177,8 +177,17 @@ export function resolveSellerPickupDetails(
   const operatingHours = (liveStore?.operatingHours || '').trim();
   const pickupInstructions = (liveStore?.pickupInstructions || '').trim();
 
-  // Strictly real saved coordinates from Firestore — NEVER estimated/default
-  const coordinates = getStoreExactCoordinates(liveStore);
+  // Strictly real saved coordinates from Firestore store or order snapshot — NEVER fabricated
+  const orderStoreCoords =
+    typeof order.storeLatitude === 'number' &&
+    typeof order.storeLongitude === 'number' &&
+    isValidLatLng(order.storeLatitude, order.storeLongitude)
+      ? {
+          lat: Number(order.storeLatitude.toFixed(6)),
+          lng: Number(order.storeLongitude.toFixed(6)),
+        }
+      : null;
+  const coordinates = getStoreExactCoordinates(liveStore) || orderStoreCoords;
   const mapAddress = coordinates ? (liveStore?.mapAddress || '').trim() : '';
 
   return {

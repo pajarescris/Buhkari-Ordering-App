@@ -1,0 +1,26 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "trackingAdmins": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || (auth.token.email_verified === true && auth.token.email === 'pajareschristopher@gmail.com'))",
+        ".write": "auth != null && auth.token.email_verified === true && auth.token.email === 'pajareschristopher@gmail.com'"
+      }
+    },
+    "trackingAccess": {
+      "$orderId": {
+        ".read": "auth != null && (data.child('customerId').val() === auth.uid || data.child('riderAuthUid').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'pajareschristopher@gmail.com') || root.child('trackingAdmins/' + auth.uid).val() === true)",
+        ".write": "auth != null && ((auth.token.email_verified === true && auth.token.email === 'pajareschristopher@gmail.com') || root.child('trackingAdmins/' + auth.uid).val() === true || (!data.exists() && (newData.child('riderAuthUid').val() === auth.uid || newData.child('customerId').val() === auth.uid)) || (data.exists() && (data.child('riderAuthUid').val() === auth.uid || (data.child('customerId').val() === auth.uid && newData.child('customerId').val() === data.child('customerId').val() && (data.child('riderAuthUid').val() === '' || newData.child('riderAuthUid').val() === data.child('riderAuthUid').val())))))",
+        ".validate": "newData.hasChildren(['orderId', 'customerId', 'riderAuthUid', 'riderId', 'status', 'updatedAtMs']) && newData.child('orderId').val() === $orderId && newData.child('customerId').isString() && newData.child('riderAuthUid').isString() && newData.child('riderId').isString() && newData.child('status').isString() && newData.child('updatedAtMs').isNumber()"
+      }
+    },
+    "liveTracking": {
+      "$orderId": {
+        ".read": "auth != null && (auth.uid === root.child('trackingAccess/' + $orderId + '/customerId').val() || auth.uid === root.child('trackingAccess/' + $orderId + '/riderAuthUid').val() || data.child('customerId').val() === auth.uid || data.child('riderAuthUid').val() === auth.uid || (auth.token.email_verified === true && auth.token.email === 'pajareschristopher@gmail.com') || root.child('trackingAdmins/' + auth.uid).val() === true)",
+        ".write": "auth != null && ((auth.token.email_verified === true && auth.token.email === 'pajareschristopher@gmail.com') || root.child('trackingAccess/' + $orderId + '/riderAuthUid').val() === auth.uid || (!root.child('trackingAccess/' + $orderId).exists() && (!data.exists() || data.child('riderAuthUid').val() === auth.uid) && (newData.val() === null || newData.child('riderAuthUid').val() === auth.uid)))",
+        ".validate": "newData.val() === null || (newData.hasChildren(['latitude', 'longitude', 'timestamp', 'updatedAtMs', 'riderId', 'riderAuthUid', 'activeOrderId']) && newData.child('latitude').isNumber() && newData.child('latitude').val() >= -90 && newData.child('latitude').val() <= 90 && newData.child('longitude').isNumber() && newData.child('longitude').val() >= -180 && newData.child('longitude').val() <= 180 && newData.child('timestamp').isString() && newData.child('updatedAtMs').isNumber() && newData.child('riderId').isString() && newData.child('riderAuthUid').val() === auth.uid && newData.child('activeOrderId').val() === $orderId && (!newData.hasChild('heading') || newData.child('heading').val() === null || (newData.child('heading').isNumber() && newData.child('heading').val() >= 0 && newData.child('heading').val() <= 360)) && (!newData.hasChild('speedMps') || newData.child('speedMps').val() === null || (newData.child('speedMps').isNumber() && newData.child('speedMps').val() >= 0)) && (!newData.hasChild('accuracyMeters') || newData.child('accuracyMeters').val() === null || (newData.child('accuracyMeters').isNumber() && newData.child('accuracyMeters').val() >= 0)))"
+      }
+    }
+  }
+}

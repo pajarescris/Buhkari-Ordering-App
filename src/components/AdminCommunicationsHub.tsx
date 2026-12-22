@@ -2230,6 +2230,24 @@ export function AdminCommunicationsHub({
           badgeClass: 'bg-emerald-50 text-emerald-800 border border-emerald-200',
           icon: <MessageSquare className="w-3.5 h-3.5 text-emerald-700" />,
         };
+      case 'dispatch_unassigned_alert':
+        return {
+          label: 'Overdue Dispatch',
+          badgeClass: 'bg-red-50 text-[#991B1B] border border-red-200',
+          icon: <Truck className="w-3.5 h-3.5 text-[#991B1B]" />,
+        };
+      case 'rider_release_request':
+        return {
+          label: 'Release Request',
+          badgeClass: 'bg-orange-50 text-orange-800 border border-orange-200',
+          icon: <Truck className="w-3.5 h-3.5 text-orange-700" />,
+        };
+      default:
+        return {
+          label: 'Admin Alert',
+          badgeClass: 'bg-zinc-100 text-zinc-700 border border-zinc-200',
+          icon: <Bell className="w-3.5 h-3.5 text-zinc-600" />,
+        };
     }
   };
 

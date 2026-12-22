@@ -488,7 +488,7 @@ export default function App() {
           apiKey={GOOGLE_MAPS_API_KEY}
           language="en"
           region="PH"
-          libraries={['marker', 'places']}
+          libraries={['marker', 'places', 'routes']}
         >
           {appTree}
         </APIProvider>

@@ -79,11 +79,14 @@ self.addEventListener('notificationclick', (event) => {
     actionTarget === 'withdrawal_request' ||
     actionTarget === 'cash_in_verification' ||
     actionTarget === 'seller_conversation' ||
-    actionTarget === 'customer_conversation'
+    actionTarget === 'customer_conversation' ||
+    actionTarget === 'dispatch'
       ? 'admin'
-      : tab === 'seller' || tab === 'seller_messages'
-        ? 'seller'
-        : 'customer');
+      : actionTarget === 'rider_dispatch'
+        ? 'rider'
+        : tab === 'seller' || tab === 'seller_messages'
+          ? 'seller'
+          : 'customer');
 
   const params = new URLSearchParams();
   if (portal === 'admin') {
@@ -96,7 +99,9 @@ self.addEventListener('notificationclick', (event) => {
             ? 'cashin'
             : actionTarget === 'seller_conversation' || actionTarget === 'customer_conversation'
               ? 'messages'
-              : tab;
+              : actionTarget === 'dispatch'
+                ? 'dispatch'
+                : tab;
     if (resolvedAdminTab) params.set('tab', resolvedAdminTab);
     if (subTab) {
       params.set('subTab', subTab);
@@ -123,7 +128,14 @@ self.addEventListener('notificationclick', (event) => {
   if (sellerUid) params.set('sellerUid', sellerUid);
   if (notificationId) params.set('notificationId', notificationId);
 
-  const basePath = portal === 'admin' ? '/admin' : portal === 'seller' ? '/seller' : '/';
+  const basePath =
+    portal === 'admin'
+      ? '/admin'
+      : portal === 'rider'
+        ? '/rider'
+        : portal === 'seller'
+          ? '/seller'
+          : '/';
   const targetUrl = params.toString() ? `${basePath}?${params.toString()}` : basePath;
 
   event.waitUntil(

@@ -360,6 +360,14 @@ export function normalizeFirestoreOrder(docId: string, raw: Record<string, unkno
       raw.riderDeliveryStage === 'delivered'
         ? (raw.riderDeliveryStage as RiderDeliveryStage)
         : '',
+    dispatchStatus:
+      typeof raw.dispatchStatus === 'string'
+        ? (raw.dispatchStatus as Order['dispatchStatus'])
+        : '',
+    assignedAtMs: typeof raw.assignedAtMs === 'number' ? raw.assignedAtMs : 0,
+    releaseRequested: Boolean(raw.releaseRequested),
+    releaseRequestReason: String(raw.releaseRequestReason || ''),
+    releaseRequestedAtMs: typeof raw.releaseRequestedAtMs === 'number' ? raw.releaseRequestedAtMs : 0,
     statusHistory: Array.isArray(raw.statusHistory)
       ? (raw.statusHistory as StatusHistoryEntry[])
       : [],
@@ -1819,6 +1827,66 @@ export async function adminUpdateOrderInFirestore(params: {
       }
     }
 
+    // Sync Open Rider Dispatch state and rider activeDispatchId lock
+    try {
+      const dispatchRef = doc(db, 'deliveryDispatches', current.id);
+      const dispatchSnap = await getDoc(dispatchRef).catch(() => null);
+
+      if (action === 'status' && nextStatus === 'ready_for_delivery' && !nextRiderId) {
+        const { publishDispatchForReadyOrder } = await import('./dispatchService');
+        await publishDispatchForReadyOrder({
+          order: updatedOrder,
+          actorRole: 'admin',
+          actorId: adminUid,
+          actorName: 'Admin',
+        });
+      } else if (action === 'assign_rider' && params.rider) {
+        const oldRiderId = current.assignedRiderId || current.riderId || '';
+        if (oldRiderId && oldRiderId !== params.rider.id) {
+          const oldRef = doc(db, 'riders', oldRiderId);
+          const oldSnap = await getDoc(oldRef).catch(() => null);
+          if (oldSnap?.exists() && String(oldSnap.data()?.activeDispatchId || '') === current.id) {
+            await updateDoc(oldRef, { activeDispatchId: '', updatedAt: serverTimestamp() }).catch(() => {});
+          }
+        }
+        await updateDoc(doc(db, 'riders', params.rider.id), {
+          activeDispatchId: current.id,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        if (dispatchSnap?.exists()) {
+          await updateDoc(dispatchRef, {
+            status: 'accepted',
+            assignedRiderDocId: params.rider.id,
+            assignedRiderId: params.rider.riderId || params.rider.id,
+            assignedRiderName: nextRiderName,
+            assignedRiderAuthUid: params.rider.authUid || params.rider.uid || '',
+            acceptedAtMs: nowMs,
+            releaseRequestReason: '',
+            releaseRequestedByRiderDocId: '',
+            releaseRequestedAtMs: 0,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+      } else if (action === 'cancel' || (action === 'status' && nextStatus === 'delivered')) {
+        const targetDispatchStatus = action === 'cancel' ? 'cancelled' : 'completed';
+        if (dispatchSnap?.exists()) {
+          await updateDoc(dispatchRef, {
+            status: targetDispatchStatus,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+        if (nextRiderId) {
+          const rRef = doc(db, 'riders', nextRiderId);
+          const rSnap = await getDoc(rRef).catch(() => null);
+          if (rSnap?.exists() && String(rSnap.data()?.activeDispatchId || '') === current.id) {
+            await updateDoc(rRef, { activeDispatchId: '', updatedAt: serverTimestamp() }).catch(() => {});
+          }
+        }
+      }
+    } catch (dispErr) {
+      console.warn('Admin dispatch mirror sync note:', dispErr);
+    }
+
     return {
       updatedOrder,
       previousStatus,
@@ -1885,7 +1953,11 @@ export async function riderUpdateOrderInFirestore(params: {
 
   try {
     return await runTransaction(db, async (tx) => {
+      const dispatchRef = doc(db, 'deliveryDispatches', order.id);
+      const riderProfileRef = doc(db, 'riders', rider.id);
       const existingSnap = await tx.get(ref);
+      const dispatchSnapForDeliver = action === 'deliver' ? await tx.get(dispatchRef) : null;
+      const riderSnapForDeliver = action === 'deliver' ? await tx.get(riderProfileRef) : null;
       if (!existingSnap.exists()) {
         throw new Error('Order record was not found in the shared delivery database.');
       }
@@ -2181,16 +2253,53 @@ export async function riderUpdateOrderInFirestore(params: {
           status: 'delivered',
           orderStatus: 'delivered',
           riderDeliveryStage: 'delivered',
+          dispatchStatus: 'completed',
           deliveredAt: serverTimestamp(),
           statusHistory: nextHistory,
           updatedAt: serverTimestamp(),
         });
+        if (
+          dispatchSnapForDeliver?.exists() &&
+          String((dispatchSnapForDeliver.data() as Record<string, unknown>).assignedRiderDocId || '') === rider.id
+        ) {
+          tx.update(dispatchRef, {
+            status: 'completed',
+            updatedAt: serverTimestamp(),
+          });
+          const compEventId = `evt_comp_${current.id}_${nowMs.toString(36)}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+          tx.set(doc(db, 'dispatchEvents', compEventId), {
+            eventId: compEventId,
+            dispatchId: current.id,
+            orderId: current.id,
+            orderNumber: sanitizeStr(current.orderNumber || current.id, 40),
+            eventType: 'completed',
+            actorRole: 'rider',
+            actorId: safeActorUid,
+            actorName,
+            riderDocId: rider.id,
+            riderName: actorName,
+            previousRiderDocId: '',
+            note: sanitizeStr(`Delivery completed by Rider ${actorName}`, 240),
+            createdAt: serverTimestamp(),
+            createdAtMs: nowMs,
+          });
+        }
+        if (
+          riderSnapForDeliver?.exists() &&
+          String((riderSnapForDeliver.data() as Record<string, unknown>).activeDispatchId || '') === current.id
+        ) {
+          tx.update(riderProfileRef, {
+            activeDispatchId: '',
+            updatedAt: serverTimestamp(),
+          });
+        }
         return {
           updatedOrder: {
             ...current,
             status: 'delivered',
             orderStatus: 'delivered',
             riderDeliveryStage: 'delivered',
+            dispatchStatus: 'completed',
             deliveredAt: nowMs,
             statusHistory: nextHistory,
             updatedAt: nowMs,
@@ -2463,6 +2572,7 @@ export async function sellerUpdateOrderInFirestore(params: {
   action: 'accept' | 'preparing' | 'ready' | 'reject';
   cancelReason?: string;
   shippingPromoStatus?: Order['shippingPromoStatus'];
+  storeMeta?: { storeCategory?: string; pickupBarangay?: string };
 }): Promise<OrderUpdateResult> {
   await assertOfficialLaunchModeClient('Seller order management');
   const { order, storeName, action } = params;
@@ -2511,6 +2621,9 @@ export async function sellerUpdateOrderInFirestore(params: {
         FIELD_LIMITS.historyNote
       );
       patch.readyForDeliveryAt = nowMs;
+      if (!current.riderId && !current.assignedRiderId) {
+        patch.dispatchStatus = 'available';
+      }
     } else {
       if (previousStatus !== 'placed' && previousStatus !== 'confirmed') {
         throw new Error('Only pending or newly confirmed orders can be rejected by the store.');
@@ -2548,16 +2661,37 @@ export async function sellerUpdateOrderInFirestore(params: {
 
     await updateDoc(ref, patch);
 
+    const updatedOrder: Order = {
+      ...current,
+      status: nextStatus,
+      orderStatus: nextStatus,
+      dispatchStatus:
+        typeof patch.dispatchStatus === 'string'
+          ? (patch.dispatchStatus as Order['dispatchStatus'])
+          : current.dispatchStatus,
+      cancelReason:
+        typeof patch.cancelReason === 'string' ? patch.cancelReason : current.cancelReason,
+      statusHistory: nextHistory,
+      updatedAt: nowMs,
+    };
+
+    if (action === 'ready' && !current.riderId && !current.assignedRiderId) {
+      try {
+        const { publishDispatchForReadyOrder } = await import('./dispatchService');
+        await publishDispatchForReadyOrder({
+          order: updatedOrder,
+          actorRole: 'seller',
+          actorId: params.sellerUid,
+          actorName: storeName,
+          storeMeta: params.storeMeta,
+        });
+      } catch (dispErr) {
+        console.warn('Auto-publish open dispatch on Ready note:', dispErr);
+      }
+    }
+
     return {
-      updatedOrder: {
-        ...current,
-        status: nextStatus,
-        orderStatus: nextStatus,
-        cancelReason:
-          typeof patch.cancelReason === 'string' ? patch.cancelReason : current.cancelReason,
-        statusHistory: nextHistory,
-        updatedAt: nowMs,
-      },
+      updatedOrder,
       previousStatus,
       statusChanged: previousStatus !== nextStatus,
     };

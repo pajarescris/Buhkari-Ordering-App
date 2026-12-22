@@ -14,12 +14,37 @@ import {
   persistentLocalCache,
   persistentMultipleTabManager,
 } from 'firebase/firestore';
+import { getDatabase, type Database } from 'firebase/database';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export { firebaseConfig };
 export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
+
+export function resolveRealtimeDatabaseUrl(): string {
+  const fromEnv =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? String(import.meta.env.VITE_FIREBASE_DATABASE_URL || '').trim()
+      : '';
+  const fromJson = String(
+    (firebaseConfig as { databaseURL?: string }).databaseURL || ''
+  ).trim();
+  if (fromEnv) return fromEnv;
+  if (fromJson) return fromJson;
+  return `https://${firebaseConfig.projectId}-default-rtdb.firebaseio.com`;
+}
+
+function initRtdbClient(): Database | null {
+  try {
+    const databaseUrl = resolveRealtimeDatabaseUrl();
+    if (!databaseUrl) return null;
+    return getDatabase(app, databaseUrl);
+  } catch (err) {
+    console.warn('Firebase Realtime Database initialization note:', err);
+    return null;
+  }
+}
 
 function initFirestoreClient(): Firestore {
   const databaseId = firebaseConfig.firestoreDatabaseId;
@@ -54,6 +79,7 @@ function initFirestoreClient(): Firestore {
 
 export const db = initFirestoreClient();
 export const storage = getStorage(app);
+export const rtdb = initRtdbClient();
 
 // Keep customer, rider, and admin sessions persistent across reloads and Android restarts
 setPersistence(auth, browserLocalPersistence).catch((err) => {

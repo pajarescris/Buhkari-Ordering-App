@@ -4,7 +4,7 @@ import { PushNotifications } from '@capacitor/push-notifications';
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { getMessaging, getToken, isSupported, onMessage } from 'firebase/messaging';
 import { apiRequest, isNativeBundledApp } from './api';
-import { app, auth, db } from './firebase';
+import { app, auth, db, emailToId } from './firebase';
 import { saveAdminFcmTokenToFirestore } from './adminNotifications';
 
 export const ANDROID_NOTIFICATION_CHANNEL_ID = 'buhkari_updates';
@@ -27,7 +27,9 @@ export interface ForegroundPushPayload {
     | 'withdrawal_request'
     | 'cash_in_verification'
     | 'customer_conversation'
-    | 'seller_conversation';
+    | 'seller_conversation'
+    | 'dispatch'
+    | 'rider_dispatch';
   notificationType: 'order' | 'message' | 'promotion' | 'account' | 'customer_message' | 'seller_message';
   category?: string;
   subTab?: string;
@@ -41,7 +43,7 @@ export interface ForegroundPushPayload {
   requestId?: string;
   referenceNumber?: string;
   sellerUid?: string;
-  portal?: 'customer' | 'seller' | 'admin';
+  portal?: 'customer' | 'seller' | 'admin' | 'rider';
 }
 
 export interface PushSetupResult {
@@ -68,7 +70,9 @@ export interface NativeDeviceNotificationInput {
     | 'withdrawal_request'
     | 'cash_in_verification'
     | 'customer_conversation'
-    | 'seller_conversation';
+    | 'seller_conversation'
+    | 'dispatch'
+    | 'rider_dispatch';
   subTab?: string;
   category?: string;
   relatedOrderId?: string;
@@ -81,7 +85,7 @@ export interface NativeDeviceNotificationInput {
   requestId?: string;
   referenceNumber?: string;
   sellerUid?: string;
-  portal?: 'customer' | 'seller' | 'admin';
+  portal?: 'customer' | 'seller' | 'admin' | 'rider';
   channelId?: string;
 }
 
@@ -218,6 +222,58 @@ export async function saveCustomerFcmTokenToFirestore(params: {
     return true;
   } catch (err) {
     console.warn('Customer FCM token save note:', err);
+    return false;
+  }
+}
+
+export async function saveRiderFcmTokenToFirestore(params: {
+  token: string;
+  platform: 'android' | 'web';
+  appPackage?: string;
+}): Promise<boolean> {
+  const currentUser = auth.currentUser;
+  const cleanToken = String(params.token || '').trim().slice(0, 512);
+  if (!currentUser?.uid || !currentUser.email || cleanToken.length < 20) return false;
+
+  const riderDocId = emailToId(currentUser.email);
+  const safeRiderId = riderDocId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const tokenId = `rdr_${safeRiderId}_${params.platform}_${hashFcmTokenShort(cleanToken)}`.slice(0, 128);
+  const ref = doc(db, 'rider_fcm_tokens', tokenId);
+  const appPackage = String(
+    params.appPackage || (params.platform === 'android' ? 'com.buhkarihouse.rider' : 'web')
+  )
+    .trim()
+    .slice(0, 120);
+  const deviceLabel = getCustomerDeviceLabel(params.platform).replace('Customer', 'Rider');
+
+  try {
+    const snap = await getDoc(ref).catch(() => null);
+    if (snap?.exists()) {
+      await updateDoc(ref, {
+        token: cleanToken,
+        platform: params.platform,
+        deviceLabel,
+        appPackage,
+        isActive: true,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        tokenId,
+        riderDocId,
+        riderAuthUid: currentUser.uid,
+        token: cleanToken,
+        platform: params.platform,
+        deviceLabel,
+        appPackage,
+        isActive: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return true;
+  } catch (err) {
+    console.warn('Rider FCM token save note:', err);
     return false;
   }
 }
@@ -408,6 +464,12 @@ export async function registerDeviceForPush(
           platform: 'android',
           appPackage: 'com.buhkarihouse.admin',
         });
+      } else if (role === 'rider' && fcmToken) {
+        await saveRiderFcmTokenToFirestore({
+          token: fcmToken,
+          platform: 'android',
+          appPackage: 'com.buhkarihouse.rider',
+        });
       } else if ((role === 'customer' || role === 'seller') && fcmToken) {
         await saveCustomerFcmTokenToFirestore({
           token: fcmToken,
@@ -530,6 +592,12 @@ export async function registerDeviceForPush(
         platform: 'web',
         appPackage: 'web',
       });
+    } else if (role === 'rider') {
+      await saveRiderFcmTokenToFirestore({
+        token,
+        platform: 'web',
+        appPackage: 'web',
+      });
     } else if (role === 'customer' || role === 'seller') {
       await saveCustomerFcmTokenToFirestore({
         token,
@@ -538,11 +606,13 @@ export async function registerDeviceForPush(
       });
     }
 
-    await persistPushRegistrationToFirestore({
-      platform: 'web',
-      token,
-      pushEnabled: true,
-    });
+    if (role !== 'rider') {
+      await persistPushRegistrationToFirestore({
+        platform: 'web',
+        token,
+        pushEnabled: true,
+      });
+    }
 
     if (!isNativeBundledApp()) {
       try {
@@ -627,6 +697,35 @@ export function subscribeToCustomerPushTokenRefresh(): () => void {
       platform: 'android',
       token: tokenValue,
       pushEnabled: true,
+    });
+  })
+    .then((h) => {
+      if (active) handle = h;
+      else void h.remove();
+    })
+    .catch(() => {});
+
+  return () => {
+    active = false;
+    if (handle) {
+      void handle.remove().catch(() => {});
+    }
+  };
+}
+
+export function subscribeToRiderPushTokenRefresh(): () => void {
+  if (!isNativeAndroidApp() || !isAndroidFcmBundled()) {
+    return () => {};
+  }
+  let active = true;
+  let handle: PluginListenerHandle | null = null;
+
+  void PushNotifications.addListener('registration', (token) => {
+    if (!active || !token?.value) return;
+    void saveRiderFcmTokenToFirestore({
+      token: String(token.value),
+      platform: 'android',
+      appPackage: 'com.buhkarihouse.rider',
     });
   })
     .then((h) => {

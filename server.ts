@@ -57,6 +57,7 @@ import {
 } from './src/db/firestoreShared.ts';
 import {
   calculateAuthoritativeDeliveryQuote,
+  computeServerLiveRoute,
   computeServerRoadDistance,
   DeliveryPricingError,
 } from './src/db/deliveryPricing.ts';
@@ -500,6 +501,18 @@ async function startServer() {
       res.json(route);
     } catch (error) {
       handleRouteError(res, error, 'Road distance calculation failed.');
+    }
+  });
+
+  app.post('/api/maps/live-route', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const route = await computeServerLiveRoute(
+        { lat: Number(req.body?.originLat), lng: Number(req.body?.originLng) },
+        { lat: Number(req.body?.destLat), lng: Number(req.body?.destLng) }
+      );
+      res.json(route);
+    } catch (error) {
+      handleRouteError(res, error, 'Live delivery route calculation failed.');
     }
   });
 

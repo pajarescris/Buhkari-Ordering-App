@@ -90,13 +90,13 @@ function makeValidDocId(raw: string): string {
 }
 
 export function normalizeNotificationOrderStatus(status: OrderStatus): OrderStatus {
-  return status === 'rider_assigned' ? 'ready_for_delivery' : status;
+  return status;
 }
 
 export function buildOrderNotificationCopy(
   _orderNumber: string,
   status: OrderStatus,
-  _extra?: { riderName?: string; cancelReason?: string }
+  extra?: { riderName?: string; cancelReason?: string }
 ): { title: string; message: string } {
   const canonical = normalizeNotificationOrderStatus(status);
   switch (canonical) {
@@ -120,6 +120,13 @@ export function buildOrderNotificationCopy(
       return {
         title: 'Your Order Is Ready!',
         message: 'Your order is ready for delivery and waiting for rider pickup.',
+      };
+    case 'rider_assigned':
+      return {
+        title: 'Rider Assigned to Your Order',
+        message: extra?.riderName
+          ? `Rider ${extra.riderName} has accepted your order and is heading to the store for pickup.`
+          : 'A Bailen Food Hub rider has accepted your order and is heading to the store.',
       };
     case 'out_for_delivery':
       return {
@@ -1255,6 +1262,7 @@ export async function mirrorRiderToFirestore(rider: Rider): Promise<void> {
       accountStatus: isActive ? 'active' : 'inactive',
       isAvailable,
       availability: isAvailable ? 'online' : 'offline',
+      activeDispatchId: String(rider.activeDispatchId || ''),
       uid: cleanUid,
       authUid: cleanUid,
       createdAt: serverTimestamp(),

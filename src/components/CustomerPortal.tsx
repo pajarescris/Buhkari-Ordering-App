@@ -38,6 +38,7 @@ import {
 import { collection, doc, getDoc, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
 import { AppVersionUpdateCard } from './AppUpdatePrompt';
+import { LiveDeliveryTrackingMap } from './LiveDeliveryTrackingMap';
 import {
   BRAND_LOGO_URL,
   FOOD_IMAGES,
@@ -5783,6 +5784,15 @@ export function CustomerPortal({
                 {selectedOrder ? (
                   <OrderDetailView
                     order={selectedOrder}
+                    store={
+                      approvedStores.find(
+                        (s) => s.storeId === (selectedOrder.storeId || FLAGSHIP_STORE_ID)
+                      ) || null
+                    }
+                    flagshipCoords={{
+                      lat: coverageSettings.flagshipStoreLat,
+                      lng: coverageSettings.flagshipStoreLng,
+                    }}
                     isPreLaunchMode={isPreLaunchMode}
                     onBack={() => setSelectedOrderId(null)}
                     onRequestCancel={openCancelOrderDialog}
@@ -7388,12 +7398,16 @@ export function CustomerPortal({
 
 function OrderDetailView({
   order,
+  store = null,
+  flagshipCoords = null,
   isPreLaunchMode = false,
   onBack,
   onRequestCancel,
   cancelling,
 }: {
   order: Order;
+  store?: MarketplaceStore | null;
+  flagshipCoords?: { lat: number; lng: number } | null;
   isPreLaunchMode?: boolean;
   onBack: () => void;
   onRequestCancel: (order: Order) => void;
@@ -7574,8 +7588,9 @@ function OrderDetailView({
           </div>
         )}
 
-        {/* Assigned Rider Contact */}
-        {(order.assignedRiderId || order.riderId) && (
+        {/* Assigned Rider Contact (shown inside hero when terminal; active orders display this inside LiveDeliveryTrackingMap) */}
+        {(order.assignedRiderId || order.riderId) &&
+          (order.status === 'delivered' || order.status === 'cancelled') && (
           <div className="bg-zinc-50 border border-zinc-200 rounded-xl p-4 flex items-center justify-between gap-3">
             <div className="space-y-0.5">
               <p className="text-xs text-zinc-500">Assigned Delivery Rider</p>
@@ -7594,6 +7609,16 @@ function OrderDetailView({
           </div>
         )}
       </section>
+
+      {/* Grab-style Live Rider Tracking Map & Dynamic Route ETA (active orders) */}
+      {order.status !== 'delivered' && order.status !== 'cancelled' && (
+        <LiveDeliveryTrackingMap
+          order={order}
+          store={store}
+          flagshipCoords={flagshipCoords}
+          viewerRole="customer"
+        />
+      )}
 
       {/* Receipt & Delivery Details */}
       <section className="bg-white border border-zinc-200 rounded-2xl p-6 space-y-5">

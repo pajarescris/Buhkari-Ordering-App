@@ -314,3 +314,79 @@ export const PRELAUNCH_MODE_SECURITY_TESTS: SecurityTestCase[] = [
   },
 ];
 
+export const OPEN_DISPATCH_SECURITY_TESTS: SecurityTestCase[] = [
+  {
+    id: 'OD-01',
+    title: 'Unassigned rider reading order containing customer phone & street PII',
+    collection: 'orders/ord_ready_1',
+    operation: 'get',
+    actor: { uid: 'rider_a_uid', email: 'rider-a@example.com', email_verified: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'OD-02',
+    title: 'Injecting customerPhone PII shadow field into deliveryDispatches',
+    collection: 'deliveryDispatches/ord_ready_1',
+    operation: 'create',
+    actor: { uid: 'seller_a_uid', email: 'seller-a@example.com', email_verified: true },
+    payload: {
+      dispatchId: 'ord_ready_1',
+      orderId: 'ord_ready_1',
+      orderNumber: 'BH-20270101-1234',
+      customerPhone: '09171234567',
+      status: 'available',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'OD-03',
+    title: 'Offline or inactive rider attempting to accept open dispatch',
+    collection: 'deliveryDispatches/ord_ready_1',
+    operation: 'update',
+    actor: { uid: 'rider_offline_uid', email: 'rider-offline@example.com', email_verified: true },
+    payload: {
+      status: 'accepted',
+      assignedRiderDocId: 'rider_offline_example_com',
+      assignedRiderAuthUid: 'rider_offline_uid',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'OD-04',
+    title: 'Rider already assigned to active delivery accepting a second dispatch',
+    collection: 'orders/ord_ready_2',
+    operation: 'update',
+    actor: { uid: 'rider_busy_uid', email: 'rider-busy@example.com', email_verified: true },
+    payload: {
+      status: 'rider_assigned',
+      riderId: 'rider_busy_example_com',
+      assignedRiderId: 'rider_busy_example_com',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'OD-05',
+    title: 'Rider attempting to accept an unready preparing order',
+    collection: 'orders/ord_preparing_1',
+    operation: 'update',
+    actor: { uid: 'rider_a_uid', email: 'rider-a@example.com', email_verified: true },
+    payload: {
+      status: 'rider_assigned',
+      riderId: 'rider_a_example_com',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'OD-06',
+    title: 'Assigned rider attempting to self-reopen dispatch without Admin approval',
+    collection: 'deliveryDispatches/ord_assigned_1',
+    operation: 'update',
+    actor: { uid: 'rider_a_uid', email: 'rider-a@example.com', email_verified: true },
+    payload: {
+      status: 'reopened',
+      assignedRiderDocId: '',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+];
+

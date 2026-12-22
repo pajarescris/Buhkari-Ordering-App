@@ -89,7 +89,9 @@ import {
   triggerOrderStatusPush,
 } from '../lib/messaging';
 import { formatCoordinates, getOrderCoordinates } from '../lib/maps';
+import { stopAndClearLiveTracking } from '../lib/liveTrackingService';
 import { OrderLocationMapCard, OrderLocationMapModal } from './DeliveryMapPicker';
+import { LiveDeliveryTrackingMap } from './LiveDeliveryTrackingMap';
 import { OrderLineItemRow } from './OrderItemCustomizationSummary';
 import { ProductCustomizationEditor } from './ProductCustomizationEditor';
 import { AdminAppReleasesPanel } from './AdminAppReleasesPanel';
@@ -139,6 +141,9 @@ import {
   type CashInRequestStatus,
   type Conversation,
   type DeliveryArea,
+  type DeliveryDispatch,
+  type DispatchEvent,
+  type DispatchSettings,
   FIELD_LIMITS,
   FLAGSHIP_STORE_ID,
   FLAGSHIP_STORE_NAME,
@@ -158,6 +163,12 @@ import {
   type WithdrawalRequest,
   type WithdrawalStatus,
 } from '../types';
+import {
+  DEFAULT_DISPATCH_SETTINGS,
+  subscribeToAllDispatchesAdmin,
+  subscribeToDispatchEventsAdmin,
+  subscribeToDispatchSettings,
+} from '../lib/dispatchService';
 import {
   ensureOrderReceipt,
   fetchOrderByIdForReceipt,
@@ -192,9 +203,11 @@ import {
 import { subscribeToAllSellerAdminConversationsAdmin } from '../lib/sellerAdminMessaging';
 import { adminUpdateLaunchMode } from '../lib/launchMode';
 import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
+import { AdminDispatchMonitorPanel } from './AdminDispatchMonitorPanel';
 
 type AdminTab =
   | 'orders'
+  | 'dispatch'
   | 'stores'
   | 'withdrawals'
   | 'cashin'
@@ -290,6 +303,9 @@ export function AdminPortal({
   const [firestoreRiders, setFirestoreRiders] = useState<Rider[]>([]);
   const [sqlRiders, setSqlRiders] = useState<Rider[]>([]);
   const [codCollections, setCodCollections] = useState<RiderCodCollection[]>([]);
+  const [dispatches, setDispatches] = useState<DeliveryDispatch[]>([]);
+  const [dispatchEvents, setDispatchEvents] = useState<DispatchEvent[]>([]);
+  const [dispatchSettings, setDispatchSettings] = useState<DispatchSettings>(DEFAULT_DISPATCH_SETTINGS);
   const riders = useMemo(() => {
     const byId = new Map<string, Rider>();
     for (const r of sqlRiders) byId.set(r.id, r);
@@ -691,6 +707,19 @@ export function AdminPortal({
     [adminNotifications]
   );
 
+  const dispatchAlertsBadgeCount = useMemo(() => {
+    const thresholdMs =
+      Math.max(1, dispatchSettings.unassignedAlertThresholdMinutes || 5) * 60_000;
+    const nowMs = Date.now();
+    return dispatches.filter((d) => {
+      if (d.status === 'release_requested') return true;
+      if ((d.status === 'available' || d.status === 'reopened') && nowMs - (d.readyAtMs || nowMs) >= thresholdMs) {
+        return true;
+      }
+      return false;
+    }).length;
+  }, [dispatches, dispatchSettings.unassignedAlertThresholdMinutes]);
+
   const handleOpenOrderFromNotification = useCallback((orderId: string) => {
     if (!orderId) return;
     setActiveTab('orders');
@@ -758,6 +787,10 @@ export function AdminPortal({
       }
 
       const routeKey = String(target.tab || '').trim();
+      if (routeKey === 'dispatch') {
+        setActiveTab('dispatch');
+        return;
+      }
       if (routeKey === 'store_registration' || routeKey === 'stores') {
         handleOpenStoreApplicationFromNotification({
           storeId: target.storeId,
@@ -873,10 +906,22 @@ export function AdminPortal({
     const unsubReceipts = subscribeToOrderReceipts((items) => {
       setReceipts(items);
     });
+    const unsubDispatches = subscribeToAllDispatchesAdmin((items) => {
+      setDispatches(items);
+    });
+    const unsubDispatchEvents = subscribeToDispatchEventsAdmin((items) => {
+      setDispatchEvents(items);
+    });
+    const unsubDispatchSettings = subscribeToDispatchSettings((settings) => {
+      setDispatchSettings(settings);
+    });
     return () => {
       unsubNotifs();
       unsubTokens();
       unsubReceipts();
+      unsubDispatches();
+      unsubDispatchEvents();
+      unsubDispatchSettings();
     };
   }, [user?.uid]);
 
@@ -1435,6 +1480,10 @@ export function AdminPortal({
           },
           requireAuth: true,
         }).catch(() => {});
+      }
+
+      if (nextStatus === 'delivered' || nextStatus === 'cancelled') {
+        void stopAndClearLiveTracking(order.id, nextStatus);
       }
 
       if (result.statusChanged) {
@@ -2395,6 +2444,7 @@ export function AdminPortal({
             {(
               [
                 ['orders', 'Orders'],
+                ['dispatch', 'Dispatch Monitor'],
                 ['stores', 'Stores'],
                 ['withdrawals', 'Withdrawals'],
                 ['cashin', 'Cash-In'],
@@ -2419,7 +2469,9 @@ export function AdminPortal({
                 key={key}
                 type="button"
                 title={
-                  key === 'withdrawals'
+                  key === 'dispatch'
+                    ? 'Real-Time Open Rider Dispatch Monitor'
+                    : key === 'withdrawals'
                     ? 'Seller Withdrawal Requests & Wallets'
                     : key === 'cashin'
                       ? 'Seller Cash-In Verification'
@@ -2441,6 +2493,11 @@ export function AdminPortal({
                 }`}
               >
                 <span>{label}</span>
+                {key === 'dispatch' && dispatchAlertsBadgeCount > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                    {dispatchAlertsBadgeCount > 99 ? '99+' : dispatchAlertsBadgeCount}
+                  </span>
+                )}
                 {key === 'stores' && pendingStoreAppsCount > 0 && (
                   <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
                     {pendingStoreAppsCount > 99 ? '99+' : pendingStoreAppsCount}
@@ -2570,6 +2627,7 @@ export function AdminPortal({
           {(
             [
               ['orders', 'Orders'],
+              ['dispatch', 'Dispatch Monitor'],
               ['stores', 'Stores'],
               ['withdrawals', 'Seller Withdrawals'],
               ['cashin', 'Cash-In Verification'],
@@ -2601,6 +2659,11 @@ export function AdminPortal({
               }`}
             >
               <span>{label}</span>
+              {key === 'dispatch' && dispatchAlertsBadgeCount > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                  {dispatchAlertsBadgeCount > 99 ? '99+' : dispatchAlertsBadgeCount}
+                </span>
+              )}
               {key === 'stores' && pendingStoreAppsCount > 0 && (
                 <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
                   {pendingStoreAppsCount > 99 ? '99+' : pendingStoreAppsCount}
@@ -3308,6 +3371,21 @@ export function AdminPortal({
               )}
             </section>
           </div>
+        )}
+
+        {/* ================= OPEN RIDER DISPATCH MONITOR ================= */}
+        {activeTab === 'dispatch' && user && (
+          <AdminDispatchMonitorPanel
+            adminUid={user.uid}
+            orders={orders}
+            riders={riders}
+            dispatches={dispatches}
+            dispatchEvents={dispatchEvents}
+            dispatchSettings={dispatchSettings}
+            isPreLaunchMode={isPreLaunchMode}
+            onNotify={notify}
+            onOpenOrder={handleOpenOrderFromNotification}
+          />
         )}
 
         {/* ================= MULTI-VENDOR STORE MANAGEMENT ================= */}
@@ -4776,26 +4854,30 @@ cd android && ./gradlew assembleDebug`}
               })()}
             </div>
 
-            {(() => {
-              const coords = getOrderCoordinates(detailOrder);
-              if (!coords) return null;
-              return (
-                <div className="space-y-2">
-                  <p className="text-xs font-bold text-zinc-700 uppercase tracking-wider flex items-center gap-1.5">
-                    <MapPin className="w-3.5 h-3.5 text-[#991B1B]" />
-                    Customer Pinned Delivery Location
-                  </p>
-                  <OrderLocationMapCard
-                    latitude={coords.lat}
-                    longitude={coords.lng}
-                    mapAddress={detailOrder.deliveryAddress.mapAddress || detailOrder.mapAddress}
-                    customerName={detailOrder.customerName || detailOrder.deliveryAddress.fullName}
-                    mode="admin"
-                    onOpenFullMap={() => setMapLocationOrder(detailOrder)}
-                  />
-                </div>
-              );
-            })()}
+            {detailOrder.status !== 'delivered' && detailOrder.status !== 'cancelled' ? (
+              <LiveDeliveryTrackingMap order={detailOrder} viewerRole="admin" />
+            ) : (
+              (() => {
+                const coords = getOrderCoordinates(detailOrder);
+                if (!coords) return null;
+                return (
+                  <div className="space-y-2">
+                    <p className="text-xs font-bold text-zinc-700 uppercase tracking-wider flex items-center gap-1.5">
+                      <MapPin className="w-3.5 h-3.5 text-[#991B1B]" />
+                      Customer Pinned Delivery Location
+                    </p>
+                    <OrderLocationMapCard
+                      latitude={coords.lat}
+                      longitude={coords.lng}
+                      mapAddress={detailOrder.deliveryAddress.mapAddress || detailOrder.mapAddress}
+                      customerName={detailOrder.customerName || detailOrder.deliveryAddress.fullName}
+                      mode="admin"
+                      onOpenFullMap={() => setMapLocationOrder(detailOrder)}
+                    />
+                  </div>
+                );
+              })()
+            )}
 
             <div className="space-y-2">
               <p className="text-xs font-bold text-zinc-700 uppercase tracking-wider">

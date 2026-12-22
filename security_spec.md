@@ -110,4 +110,20 @@
 44. **Pre-Launch Financial / Withdrawal Bypass**: Seller attempts `create` on `/withdrawalRequests/wdr_prelaunch` or `/cashInRequests/cin_prelaunch`, or Rider attempts `create` on `/rider_cod_collections/ord_1` during Pre-Launch Mode.
 45. **Rider Self-Approving Application**: Applicant attempts `create` or `update` on `/riderApplications/riderapp_1` setting `status: 'APPROVED'`.
 
+## 8. Open Rider Dispatch System Invariants & Adversarial Payloads
+
+### Data Invariants
+30. **Strict Pre-Acceptance PII Isolation (`deliveryDispatches`)**: Dispatch documents under `/deliveryDispatches/{orderId}` ONLY store Order #, Store Name, Store Category, Pickup Barangay/Area summary, Delivery Barangay, Distance km, Delivery Fee, Rider Earnings Estimate, Item Count, Status, and Dispatch timestamps. Customer phone numbers, house numbers, street addresses, customer GPS coordinates, and seller private phone numbers are strictly forbidden from `/deliveryDispatches`. Unassigned riders are blocked from reading `/orders/{orderId}` until atomic acceptance assigns `orders.riderId == emailToId(request.auth.token.email)`.
+31. **Ready-to-Pickup Gating**: Open dispatch documents (`status in ['available', 'reopened']`) can ONLY reference orders whose status is `'ready_for_delivery'` with empty `riderId == ''`. Confirmed or preparing orders never enter the dispatch queue.
+32. **Eligible Rider Enforcement**: Accepting a dispatch requires ALL of: verified email signed-in user, existing `/riders/{riderDocId}` with `isActive == true`, `accountStatus == 'active'`, `isAvailable == true`, `availability == 'online'`, `activeDispatchId == ''`, and Official Launch Mode (`platformSettings/launch.mode == 'official_launch'`).
+33. **Atomic Single-Winner Lock (`getAfter` Cross-Document Verification)**: Accepting a dispatch must atomically update `/deliveryDispatches/{orderId}` (`available/reopened -> accepted`), `/orders/{orderId}` (`ready_for_delivery -> rider_assigned`), and `/riders/{riderDocId}` (`activeDispatchId == orderId`) in one Firestore transaction, mathematically preventing two riders from winning the same delivery or one rider from holding multiple simultaneous active deliveries.
+34. **Controlled Release Governance**: Assigned riders cannot self-reopen `/deliveryDispatches` or silently clear `riderId` on `/orders`. Riders can only submit `status: 'release_requested'` with a non-empty reason (>= 5 chars), while Admin retains sole authority to reopen to the queue or reassign another eligible rider.
+
+### Open Dispatch Adversarial Payloads (Must All Return `PERMISSION_DENIED`)
+46. **Unassigned Rider PII Snooping**: Active Rider A attempts `get` or `list` on `/orders/ord_unassigned` prior to winning the dispatch.
+47. **Offline / Inactive Rider Acceptance Bypass**: Offline (`isAvailable: false`) or Inactive (`isActive: false`) Rider attempts atomic acceptance on `/deliveryDispatches/ord_ready` or `/orders/ord_ready`.
+48. **Multi-Order Double Acceptance**: Active Online Rider A who already owns `activeDispatchId == 'ord_1'` attempts to accept `'ord_2'` before delivering `'ord_1'`.
+49. **Accepting Unready Order**: Active Online Rider A attempts to hijack `/orders/ord_preparing` whose `status == 'preparing'`.
+50. **Silent Abandonment / Self-Reopen**: Assigned Rider A attempts to set `deliveryDispatches/ord_1.status = 'reopened'` or clear `orders/ord_1.riderId = ''` directly without Admin authorization.
+51. **Overwriting Existing Winner**: Rider B attempts `update` on `/deliveryDispatches/ord_1` when `status == 'accepted'` by Rider A.
 

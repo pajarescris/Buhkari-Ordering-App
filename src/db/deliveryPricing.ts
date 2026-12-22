@@ -49,7 +49,8 @@ export interface ServerAuthoritativeDeliveryQuote {
  */
 export async function computeServerRoadDistance(
   origin: { lat: number; lng: number },
-  dest: { lat: number; lng: number }
+  dest: { lat: number; lng: number },
+  options?: { includePolyline?: boolean; preferTwoWheeler?: boolean }
 ): Promise<RouteDistanceResult> {
   const validCoord = (lat: number, lng: number) =>
     Number.isFinite(lat) &&
@@ -77,6 +78,7 @@ export async function computeServerRoadDistance(
     };
   }
 
+  const includePolyline = Boolean(options?.includePolyline);
   const apiKey = (
     process.env.VITE_GOOGLE_MAPS_API_KEY ||
     process.env.GOOGLE_MAPS_API_KEY ||
@@ -84,70 +86,89 @@ export async function computeServerRoadDistance(
   ).trim();
 
   if (apiKey) {
-    try {
-      const googleRes = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
-        method: 'POST',
-        signal: AbortSignal.timeout(8000),
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Goog-Api-Key': apiKey,
-          'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration',
-          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
-        },
-        body: JSON.stringify({
-          origin: {
-            location: { latLng: { latitude: origin.lat, longitude: origin.lng } },
-          },
-          destination: {
-            location: { latLng: { latitude: dest.lat, longitude: dest.lng } },
-          },
-          travelMode: 'DRIVE',
-          routingPreference: 'TRAFFIC_UNAWARE',
-        }),
-      });
+    const modesToTry: Array<'TWO_WHEELER' | 'DRIVE'> = options?.preferTwoWheeler
+      ? ['TWO_WHEELER', 'DRIVE']
+      : ['DRIVE'];
 
-      if (googleRes.status === 429) {
-        throw new DeliveryPricingError(
-          429,
-          'QUOTA_EXCEEDED',
-          'Google Maps routing quota exceeded. Please try again shortly.'
-        );
-      }
-      if (googleRes.status === 403 || googleRes.status === 400) {
-        throw new DeliveryPricingError(
-          googleRes.status,
-          'ROUTES_API_ERROR',
-          'Google Maps Routes API rejected the routing request.'
-        );
-      }
-      if (googleRes.ok) {
-        const data = (await googleRes.json()) as {
-          routes?: Array<{ distanceMeters?: number; duration?: string }>;
-        };
-        const first = data.routes?.[0];
-        const distanceMeters = Number(first?.distanceMeters);
-        const durationSeconds = Number(String(first?.duration || '0s').replace(/s$/i, '')) || 0;
-        if (Number.isFinite(distanceMeters) && distanceMeters >= 0) {
-          return {
-            distanceMeters: Math.round(distanceMeters),
-            distanceKm: Number((distanceMeters / 1000).toFixed(2)),
-            durationSeconds: Math.round(durationSeconds),
-            durationMinutes: Math.max(1, Math.round(durationSeconds / 60)),
-            source: 'google_routes',
-          };
+    for (const travelMode of modesToTry) {
+      try {
+        const googleRes = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+          method: 'POST',
+          signal: AbortSignal.timeout(8000),
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': apiKey,
+            'X-Goog-FieldMask': includePolyline
+              ? 'routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline'
+              : 'routes.distanceMeters,routes.duration',
+            'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+          },
+          body: JSON.stringify({
+            origin: {
+              location: { latLng: { latitude: origin.lat, longitude: origin.lng } },
+            },
+            destination: {
+              location: { latLng: { latitude: dest.lat, longitude: dest.lng } },
+            },
+            travelMode,
+            routingPreference: 'TRAFFIC_UNAWARE',
+          }),
+        });
+
+        if (googleRes.status === 429) {
+          throw new DeliveryPricingError(
+            429,
+            'QUOTA_EXCEEDED',
+            'Google Maps routing quota exceeded. Please try again shortly.'
+          );
         }
+        if ((googleRes.status === 403 || googleRes.status === 400) && travelMode === 'TWO_WHEELER') {
+          continue;
+        }
+        if (googleRes.status === 403 || googleRes.status === 400) {
+          throw new DeliveryPricingError(
+            googleRes.status,
+            'ROUTES_API_ERROR',
+            'Google Maps Routes API rejected the routing request.'
+          );
+        }
+        if (googleRes.ok) {
+          const data = (await googleRes.json()) as {
+            routes?: Array<{
+              distanceMeters?: number;
+              duration?: string;
+              polyline?: { encodedPolyline?: string };
+            }>;
+          };
+          const first = data.routes?.[0];
+          const distanceMeters = Number(first?.distanceMeters);
+          const durationSeconds = Number(String(first?.duration || '0s').replace(/s$/i, '')) || 0;
+          if (Number.isFinite(distanceMeters) && distanceMeters >= 0) {
+            return {
+              distanceMeters: Math.round(distanceMeters),
+              distanceKm: Number((distanceMeters / 1000).toFixed(2)),
+              durationSeconds: Math.round(durationSeconds),
+              durationMinutes: Math.max(1, Math.round(durationSeconds / 60)),
+              source: 'google_routes',
+              ...(includePolyline && first?.polyline?.encodedPolyline
+                ? { encodedPolyline: first.polyline.encodedPolyline }
+                : {}),
+            };
+          }
+        }
+      } catch (err) {
+        if (err instanceof DeliveryPricingError) {
+          throw err;
+        }
+        // Timeout or transient network failure on Google Routes — fall through to next mode / OSRM
       }
-    } catch (err) {
-      if (err instanceof DeliveryPricingError) {
-        throw err;
-      }
-      // Timeout or transient network failure on Google Routes — fall through to OSRM road routing
     }
   }
 
   // Real road-network routing via OSRM (never straight-line distance)
   try {
-    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${origin.lng.toFixed(6)},${origin.lat.toFixed(6)};${dest.lng.toFixed(6)},${dest.lat.toFixed(6)}?overview=false`;
+    const overviewParam = includePolyline ? 'overview=full&geometries=polyline' : 'overview=false';
+    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${origin.lng.toFixed(6)},${origin.lat.toFixed(6)};${dest.lng.toFixed(6)},${dest.lat.toFixed(6)}?${overviewParam}`;
     const osrmRes = await fetch(osrmUrl, {
       signal: AbortSignal.timeout(8000),
       headers: {
@@ -159,7 +180,7 @@ export async function computeServerRoadDistance(
     if (osrmRes.ok) {
       const osrmData = (await osrmRes.json()) as {
         code?: string;
-        routes?: Array<{ distance?: number; duration?: number }>;
+        routes?: Array<{ distance?: number; duration?: number; geometry?: string }>;
       };
       const route = osrmData.routes?.[0];
       const distanceMeters = Number(route?.distance);
@@ -171,6 +192,9 @@ export async function computeServerRoadDistance(
           durationSeconds: Math.round(durationSeconds),
           durationMinutes: Math.max(1, Math.round(durationSeconds / 60)),
           source: 'osrm_road',
+          ...(includePolyline && typeof route?.geometry === 'string' && route.geometry
+            ? { encodedPolyline: route.geometry }
+            : {}),
         };
       }
     }
@@ -183,6 +207,16 @@ export async function computeServerRoadDistance(
     'ROAD_ROUTING_UNAVAILABLE',
     'Unable to calculate actual road distance right now. Please try again.'
   );
+}
+
+export async function computeServerLiveRoute(
+  origin: { lat: number; lng: number },
+  dest: { lat: number; lng: number }
+): Promise<RouteDistanceResult> {
+  return computeServerRoadDistance(origin, dest, {
+    includePolyline: true,
+    preferTwoWheeler: true,
+  });
 }
 
 /**

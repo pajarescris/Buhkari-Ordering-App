@@ -33,7 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.scheduledWalletBalanceReconciliation = exports.runWalletBalanceReconciliation = exports.adminUpdateGcashPaymentSettings = exports.transferEarningToTopUp = exports.adminRejectCashInRequest = exports.adminApproveCashInRequest = exports.submitSellerCashInRequest = exports.onStoreUpdatedSyncFeaturedDishes = exports.onProductDeletedRemoveFeaturedDishes = exports.onProductUpdatedSyncFeaturedDishes = exports.processFeaturedDishSubscriptions = exports.adminUpdateFeaturedMenuSettings = exports.renewFeaturedDishSlot = exports.purchaseFeaturedDishSlot = exports.adminUpdateSellerCommissionSetting = exports.onOrderCancelledReverseCommission = exports.adminAdjustSellerWallet = exports.adminProcessWithdrawal = exports.submitSellerWithdrawal = exports.onRiderCollectionVerifiedCreditWallet = exports.onStoreApprovedSyncWallet = exports.onSellerAdminMessageNotifyAdmins = exports.onCashInRequestUpdatedSync = exports.onCashInRequestNotifyAdmins = exports.onWithdrawalRequestUpdatedSync = exports.onWithdrawalRequestNotifyAdmins = exports.onStoreApplicationReviewedSync = exports.onStoreApplicationNotifyAdmins = exports.onSellerNotificationSendPush = exports.onCustomerNotificationSendPush = exports.onCustomerMessageNotifyAdmins = exports.onOrderUpdatedNotifyAdmins = exports.onNewOrderNotifyAdmins = void 0;
+exports.scheduledUnassignedDispatchMonitor = exports.adminResolveDispatchRelease = exports.requestDeliveryRelease = exports.acceptDeliveryDispatch = exports.onDeliveryDispatchWrittenNotifyRiders = exports.scheduledWalletBalanceReconciliation = exports.runWalletBalanceReconciliation = exports.adminUpdateGcashPaymentSettings = exports.transferEarningToTopUp = exports.adminRejectCashInRequest = exports.adminApproveCashInRequest = exports.submitSellerCashInRequest = exports.onStoreUpdatedSyncFeaturedDishes = exports.onProductDeletedRemoveFeaturedDishes = exports.onProductUpdatedSyncFeaturedDishes = exports.processFeaturedDishSubscriptions = exports.adminUpdateFeaturedMenuSettings = exports.renewFeaturedDishSlot = exports.purchaseFeaturedDishSlot = exports.adminUpdateSellerCommissionSetting = exports.onOrderCancelledReverseCommission = exports.adminAdjustSellerWallet = exports.adminProcessWithdrawal = exports.submitSellerWithdrawal = exports.onRiderCollectionVerifiedCreditWallet = exports.onStoreApprovedSyncWallet = exports.onSellerAdminMessageNotifyAdmins = exports.onCashInRequestUpdatedSync = exports.onCashInRequestNotifyAdmins = exports.onWithdrawalRequestUpdatedSync = exports.onWithdrawalRequestNotifyAdmins = exports.onStoreApplicationReviewedSync = exports.onStoreApplicationNotifyAdmins = exports.onSellerNotificationSendPush = exports.onCustomerNotificationSendPush = exports.onCustomerMessageNotifyAdmins = exports.onOrderUpdatedNotifyAdmins = exports.onNewOrderNotifyAdmins = void 0;
 const app_1 = require("firebase-admin/app");
 const firestore_1 = require("firebase-admin/firestore");
 const messaging_1 = require("firebase-admin/messaging");
@@ -46,6 +46,7 @@ const FIRESTORE_DATABASE_ID = 'ai-studio-3f1c6657-3b11-47d0-884b-dd92d8e8554c';
 const BOOTSTRAPPED_ADMIN_EMAIL = 'pajareschristopher@gmail.com';
 const ADMIN_NOTIFICATION_CHANNEL_ID = 'buhkari_admin_notifications';
 const CUSTOMER_NOTIFICATION_CHANNEL_ID = 'buhkari_updates';
+const RIDER_NOTIFICATION_CHANNEL_ID = 'buhkari_rider_dispatch';
 const adminApp = (0, app_1.getApps)().length > 0 ? (0, app_1.getApps)()[0] : (0, app_1.initializeApp)();
 const db = (0, firestore_1.getFirestore)(adminApp, FIRESTORE_DATABASE_ID);
 const messaging = (0, messaging_1.getMessaging)(adminApp);
@@ -145,6 +146,8 @@ function formatIsoTimestamp(value) {
 }
 function resolveAdminDeepLinkRoute(actionTarget) {
     switch (actionTarget) {
+        case 'dispatch':
+            return { tab: 'dispatch', subTab: '' };
         case 'store_registration':
             return { tab: 'stores', subTab: 'pending' };
         case 'withdrawal_request':
@@ -761,7 +764,31 @@ exports.onOrderUpdatedNotifyAdmins = (0, firestore_2.onDocumentUpdated)({
             return;
         }
     }
-    // E. Order Status Transitions (mapped cleanly to rider delivery milestones or general status updates)
+    // F. Open Rider Dispatch auto-publish & completion/cancellation sync
+    if (nextStatus === 'ready_for_delivery' && !nextRiderId) {
+        try {
+            await ensureDispatchForReadyOrderServer(orderId, after);
+        }
+        catch (dispatchPubErr) {
+            logger.warn('Auto dispatch publish warning', {
+                orderId,
+                error: String(dispatchPubErr),
+            });
+        }
+    }
+    else if (statusChanged && (nextStatus === 'delivered' || nextStatus === 'cancelled')) {
+        try {
+            await finalizeDispatchAndReleaseRiderServer(orderId, nextStatus === 'delivered' ? 'completed' : 'cancelled', nextRiderId || prevRiderId);
+        }
+        catch (dispatchFinErr) {
+            logger.warn('Dispatch finalize warning', {
+                orderId,
+                nextStatus,
+                error: String(dispatchFinErr),
+            });
+        }
+    }
+    // G. Order Status Transitions (mapped cleanly to rider delivery milestones or general status updates)
     if (statusChanged) {
         if (nextStatus === 'picked_up') {
             const key = `adm_rider_pickup_${orderId}`;
@@ -976,7 +1003,7 @@ function isCustomerRegistrationAlert(entry) {
 }
 function normalizeCustomerOrderNotifStatus(rawStatus) {
     const s = String(rawStatus || '').trim().toLowerCase();
-    if (s === 'rider_assigned' || s === 'ready_for_pickup' || s === 'ready') {
+    if (s === 'ready_for_pickup' || s === 'ready') {
         return 'ready_for_delivery';
     }
     if (s === 'picked_up')
@@ -988,32 +1015,37 @@ function buildCustomerOrderNotifCopy(status) {
         case 'placed':
             return {
                 title: 'Order Received!',
-                message: 'Your BUHKARI HOUSE order has been successfully placed. Please wait for confirmation.',
+                message: 'Your Bailen Food Hub order has been successfully placed. Please wait for confirmation.',
             };
         case 'confirmed':
             return {
                 title: 'Order Confirmed!',
-                message: 'Good news! BUHKARI HOUSE has confirmed your order.',
+                message: 'Good news! Your order has been confirmed and queued for preparation.',
             };
         case 'preparing':
             return {
-                title: 'Your Food Is Being Prepared!',
-                message: 'Our kitchen is now preparing your delicious order.',
+                title: 'Your Order Is Being Prepared!',
+                message: 'The store is now preparing your order.',
             };
         case 'ready_for_delivery':
             return {
                 title: 'Your Order Is Ready!',
-                message: 'Your order is ready for delivery and waiting for rider pickup.',
+                message: 'Your order is ready for pickup and published to available riders.',
+            };
+        case 'rider_assigned':
+            return {
+                title: 'Rider Assigned to Your Order',
+                message: 'A rider has accepted your delivery and is heading to the store for pickup.',
             };
         case 'out_for_delivery':
             return {
                 title: 'Your Order Is On Its Way!',
-                message: 'Your BUHKARI HOUSE order is now out for delivery. Please get ready to receive it.',
+                message: 'Your order is now out for delivery. Please get ready to receive it.',
             };
         case 'delivered':
             return {
                 title: 'Order Successfully Delivered!',
-                message: 'Your order has been delivered. Thank you for choosing BUHKARI HOUSE!',
+                message: 'Your order has been delivered. Thank you for choosing Bailen Food Hub!',
             };
         case 'cancelled':
             return {
@@ -4724,5 +4756,1191 @@ exports.scheduledWalletBalanceReconciliation = (0, scheduler_1.onSchedule)({
     timeZone: 'Asia/Manila',
 }, async () => {
     await executeWalletReconciliationReport('system_scheduler', 'scheduled_function');
+});
+// ============================================================================
+// 11. REAL-TIME OPEN RIDER DISPATCH SYSTEM (FIRST-COME, FIRST-SERVED)
+// ============================================================================
+const DISPATCH_RACE_LOST_MESSAGE = 'Sorry, this delivery has already been accepted by another rider.';
+function emailToDocIdServer(email) {
+    return String(email || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '_');
+}
+function buildDispatchItemSummaryServer(order) {
+    const items = Array.isArray(order.items) ? order.items : [];
+    const itemCount = items.reduce((sum, item) => sum + Math.max(1, Math.floor(Number(item?.quantity || 1))), 0);
+    const parts = items
+        .slice(0, 3)
+        .map((item) => {
+        const qty = Math.max(1, Math.floor(Number(item?.quantity || 1)));
+        const name = clampString(item?.name || 'Item', 48);
+        return `${qty}x ${name}`;
+    })
+        .filter(Boolean);
+    const remaining = Math.max(0, items.length - 3);
+    const rawSummary = remaining > 0 ? `${parts.join(', ')} +${remaining} more` : parts.join(', ');
+    return {
+        itemCount: Math.max(1, itemCount || 1),
+        itemSummaryPreview: clampString(rawSummary || '1 item', 180),
+    };
+}
+async function computeDefaultRiderEarningsEstimateServer(deliveryFee) {
+    const fee = roundMoney(Math.max(0, deliveryFee));
+    try {
+        const defSnap = await db.collection('rider_commission_settings').doc('default').get();
+        if (defSnap.exists) {
+            const d = defSnap.data() || {};
+            if (d.commissionMethod === 'fixed') {
+                const riderEarnings = roundMoney(Math.min(fee, Math.max(0, Number(d.fixedRiderCommission || 0))));
+                return {
+                    riderEarningsEstimate: riderEarnings,
+                    platformCommissionEstimate: roundMoney(Math.max(0, fee - riderEarnings)),
+                };
+            }
+            const pct = Math.max(0, Math.min(100, Number(d.riderCommissionPercent ?? 80)));
+            const riderEarnings = roundMoney((fee * pct) / 100);
+            return {
+                riderEarningsEstimate: riderEarnings,
+                platformCommissionEstimate: roundMoney(Math.max(0, fee - riderEarnings)),
+            };
+        }
+    }
+    catch {
+        // fallback 80/20
+    }
+    const riderEarnings = roundMoney(fee * 0.8);
+    return {
+        riderEarningsEstimate: riderEarnings,
+        platformCommissionEstimate: roundMoney(Math.max(0, fee - riderEarnings)),
+    };
+}
+async function resolveStoreDispatchMetaServer(order) {
+    const storeId = clampString(order.storeId || 'buhkari_house', 128) || 'buhkari_house';
+    if (storeId === 'buhkari_house') {
+        return { storeCategory: 'Arabic & Biryani', pickupArea: 'Brgy. Poblacion I, Bailen' };
+    }
+    try {
+        const storeSnap = await db.collection('stores').doc(storeId).get();
+        if (storeSnap.exists) {
+            const s = storeSnap.data() || {};
+            const brgy = clampString(s.barangay, 60) || 'Bailen, Cavite';
+            const pickupArea = brgy.toLowerCase().includes('bailen') ? brgy : `Brgy. ${brgy}, Bailen`;
+            return {
+                storeCategory: clampString(s.category || 'Marketplace Store', 60) || 'Marketplace Store',
+                pickupArea: clampString(pickupArea, 100),
+            };
+        }
+    }
+    catch {
+        // Non-fatal fallback
+    }
+    return { storeCategory: 'Marketplace Store', pickupArea: 'Bailen, Cavite' };
+}
+/**
+ * Ensures a PII-free `deliveryDispatches/{orderId}` document exists whenever an
+ * unassigned order enters `ready_for_delivery` (READY TO PICKUP).
+ * Supports Food, Grocery, Meat, and Fish marketplace stores.
+ */
+async function ensureDispatchForReadyOrderServer(orderId, order) {
+    const status = getOrderStatus(order);
+    const riderId = getOrderRiderId(order);
+    if (status !== 'ready_for_delivery' || riderId)
+        return;
+    const settingsSnap = await db.collection('dispatchSettings').doc('default').get().catch(() => null);
+    if (settingsSnap?.exists && settingsSnap.data()?.autoPublishOnReady === false) {
+        return;
+    }
+    const dispatchRef = db.collection('deliveryDispatches').doc(orderId);
+    const existing = await dispatchRef.get();
+    if (existing.exists) {
+        return;
+    }
+    const deliveryAddr = (order.deliveryAddress || {});
+    const storeId = clampString(order.storeId || 'buhkari_house', 128) || 'buhkari_house';
+    const storeName = storeId === 'buhkari_house'
+        ? 'Bailen Food Hub'
+        : clampString(order.storeName || 'Partner Store', 100) || 'Partner Store';
+    const deliveryBarangay = clampString(order.barangay || deliveryAddr.barangay || 'Bailen, Cavite', 80) || 'Bailen, Cavite';
+    const fee = roundMoney(Number(order.deliveryFee || 0));
+    const [{ storeCategory, pickupArea }, split, itemMeta] = await Promise.all([
+        resolveStoreDispatchMetaServer(order),
+        computeDefaultRiderEarningsEstimateServer(fee),
+        Promise.resolve(buildDispatchItemSummaryServer(order)),
+    ]);
+    const readyAtMs = toTimestampMs(order.readyForDeliveryAt || order.updatedAt || Date.now());
+    const orderNumber = getOrderNumber(order, orderId);
+    const created = await db.runTransaction(async (tx) => {
+        const cur = await tx.get(dispatchRef);
+        if (cur.exists)
+            return false;
+        const now = firestore_1.FieldValue.serverTimestamp();
+        tx.set(dispatchRef, {
+            dispatchId: orderId,
+            orderId,
+            orderNumber,
+            storeId,
+            storeName,
+            storeCategory,
+            storeOwnerUid: clampString(order.storeOwnerUid, 128),
+            pickupArea,
+            deliveryBarangay,
+            deliveryDistanceKm: typeof order.deliveryDistanceKm === 'number' && Number.isFinite(order.deliveryDistanceKm)
+                ? Number(order.deliveryDistanceKm.toFixed(2))
+                : null,
+            estimatedDurationMinutes: typeof order.deliveryDurationMinutes === 'number' && Number.isFinite(order.deliveryDurationMinutes)
+                ? Math.round(order.deliveryDurationMinutes)
+                : null,
+            deliveryFee: fee,
+            riderEarningsEstimate: split.riderEarningsEstimate,
+            platformCommissionEstimate: split.platformCommissionEstimate,
+            orderTotalAmount: roundMoney(Number(order.totalAmount || 0)),
+            paymentMethod: 'COD',
+            itemCount: itemMeta.itemCount,
+            itemSummaryPreview: itemMeta.itemSummaryPreview,
+            preparationStatus: 'ready_for_pickup',
+            status: 'available',
+            assignedRiderDocId: '',
+            assignedRiderId: '',
+            assignedRiderName: '',
+            assignedRiderAuthUid: '',
+            acceptedAtMs: 0,
+            reopenCount: 0,
+            releaseRequestReason: '',
+            releaseRequestedByRiderDocId: '',
+            releaseRequestedAtMs: 0,
+            overdueAlertCount: 0,
+            lastOverdueAlertAtMs: 0,
+            lastPushSentVersion: 0,
+            publishVersion: 1,
+            readyAtMs,
+            createdAt: now,
+            updatedAt: now,
+        });
+        const eventId = sanitizeDocId(`evt_pub_${orderId}_v1`);
+        tx.set(db.collection('dispatchEvents').doc(eventId), {
+            eventId,
+            dispatchId: orderId,
+            orderId,
+            orderNumber,
+            eventType: 'published',
+            actorRole: 'system',
+            actorId: 'cloud_function',
+            actorName: 'Auto Dispatch',
+            riderDocId: '',
+            riderName: '',
+            previousRiderDocId: '',
+            note: clampString(`Order #${orderNumber} (${storeName}) marked Ready to Pickup and published to Open Dispatch.`, 240),
+            createdAt: now,
+            createdAtMs: Date.now(),
+        });
+        return true;
+    });
+    if (created) {
+        logger.info('Published open rider dispatch for ready order', { orderId, orderNumber, storeId });
+    }
+}
+async function finalizeDispatchAndReleaseRiderServer(orderId, finalDispatchStatus, riderDocId) {
+    const dispatchRef = db.collection('deliveryDispatches').doc(orderId);
+    const riderRef = riderDocId ? db.collection('riders').doc(riderDocId) : null;
+    await db.runTransaction(async (tx) => {
+        const [dispatchSnap, riderSnap] = await Promise.all([
+            tx.get(dispatchRef),
+            riderRef ? tx.get(riderRef) : Promise.resolve(null),
+        ]);
+        if (dispatchSnap.exists) {
+            const curStatus = clampString(dispatchSnap.data()?.status, 40);
+            if (curStatus !== finalDispatchStatus) {
+                tx.update(dispatchRef, {
+                    status: finalDispatchStatus,
+                    updatedAt: firestore_1.FieldValue.serverTimestamp(),
+                });
+            }
+        }
+        if (riderRef && riderSnap?.exists) {
+            const activeId = clampString(riderSnap.data()?.activeDispatchId, 128);
+            if (activeId === orderId) {
+                tx.update(riderRef, {
+                    activeDispatchId: '',
+                    updatedAt: firestore_1.FieldValue.serverTimestamp(),
+                });
+            }
+        }
+    });
+}
+/**
+ * Broadcasts strictly PII-free open delivery dispatch alerts + FCM pushes ONLY to
+ * eligible active, online, free (no other activeDispatchId) riders.
+ */
+async function sendPushToEligibleOnlineRiders(dispatchId, dispatchData) {
+    const publishVersion = Math.max(1, Math.floor(Number(dispatchData.publishVersion || 1)));
+    const dispatchRef = db.collection('deliveryDispatches').doc(dispatchId);
+    // Atomically claim lastPushSentVersion so concurrent updates never trigger duplicate pushes
+    const claimed = await db.runTransaction(async (tx) => {
+        const fresh = await tx.get(dispatchRef);
+        if (!fresh.exists)
+            return false;
+        const d = fresh.data() || {};
+        const status = clampString(d.status, 40);
+        const assigned = clampString(d.assignedRiderDocId, 128);
+        const lastSent = Number(d.lastPushSentVersion || 0);
+        if ((status !== 'available' && status !== 'reopened') || assigned || lastSent >= publishVersion) {
+            return false;
+        }
+        tx.update(dispatchRef, {
+            lastPushSentVersion: publishVersion,
+            updatedAt: firestore_1.FieldValue.serverTimestamp(),
+        });
+        return true;
+    });
+    if (!claimed)
+        return;
+    const ridersSnap = await db
+        .collection('riders')
+        .where('isActive', '==', true)
+        .where('isAvailable', '==', true)
+        .get();
+    const eligibleRiders = ridersSnap.docs.filter((docSnap) => {
+        const r = docSnap.data() || {};
+        const activeStatusOk = r.accountStatus !== 'inactive';
+        const availOk = r.availability !== 'offline';
+        const activeDispatch = clampString(r.activeDispatchId, 128);
+        return activeStatusOk && availOk && (!activeDispatch || activeDispatch === dispatchId);
+    });
+    if (eligibleRiders.length === 0) {
+        logger.info('No eligible online riders currently available for open dispatch push', {
+            dispatchId,
+            publishVersion,
+        });
+        return;
+    }
+    const orderId = clampString(dispatchData.orderId || dispatchId, 128);
+    const orderNumber = clampString(dispatchData.orderNumber || orderId, 40);
+    const storeName = clampString(dispatchData.storeName || 'Bailen Food Hub', 100);
+    const storeCategory = clampString(dispatchData.storeCategory || 'Food & Marketplace', 60);
+    const pickupArea = clampString(dispatchData.pickupArea || 'Bailen, Cavite', 100);
+    const deliveryBarangay = clampString(dispatchData.deliveryBarangay || 'Bailen, Cavite', 80);
+    const deliveryFee = roundMoney(Number(dispatchData.deliveryFee || 0));
+    const riderEarningsEstimate = roundMoney(Number(dispatchData.riderEarningsEstimate || 0));
+    const distanceKm = typeof dispatchData.deliveryDistanceKm === 'number' && Number.isFinite(dispatchData.deliveryDistanceKm)
+        ? `${dispatchData.deliveryDistanceKm.toFixed(1)} km`
+        : 'Bailen area';
+    const itemCount = Math.max(1, Math.floor(Number(dispatchData.itemCount || 1)));
+    const itemSummaryPreview = clampString(dispatchData.itemSummaryPreview, 180);
+    const notifTitle = `New Delivery Available · #${orderNumber}`;
+    const notifBody = `${storeName} (${pickupArea}) → Brgy. ${deliveryBarangay} (${distanceKm}) · Est. Earnings ₱${formatPhpAmount(riderEarningsEstimate)}`;
+    // 1. Write deduplicated in-app rider_notifications entries for every eligible rider
+    const eligibleDocIds = new Set();
+    const eligibleAuthUids = new Set();
+    const batch = db.batch();
+    let batchOps = 0;
+    for (const rDoc of eligibleRiders) {
+        const r = rDoc.data() || {};
+        const riderDocId = rDoc.id;
+        const riderId = clampString(r.riderId || riderDocId, 60);
+        const riderAuthUid = clampString(r.authUid || r.uid, 128);
+        eligibleDocIds.add(riderDocId);
+        if (riderAuthUid)
+            eligibleAuthUids.add(riderAuthUid);
+        const rNotifId = sanitizeDocId(`rdisp_${orderId}_v${publishVersion}_${riderDocId}`);
+        batch.set(db.collection('rider_notifications').doc(rNotifId), {
+            notificationId: rNotifId,
+            riderDocId,
+            riderId,
+            riderAuthUid,
+            type: 'dispatch_available',
+            title: notifTitle,
+            message: notifBody,
+            relatedOrderId: orderId,
+            orderNumber,
+            storeName,
+            deliveryBarangay,
+            deliveryFee,
+            riderEarningsEstimate,
+            isRead: false,
+            createdAt: firestore_1.FieldValue.serverTimestamp(),
+            updatedAt: firestore_1.FieldValue.serverTimestamp(),
+        }, { merge: true });
+        batchOps++;
+        if (batchOps >= 450) {
+            await batch.commit();
+            batchOps = 0;
+        }
+    }
+    if (batchOps > 0) {
+        await batch.commit();
+    }
+    // 2. Gather active rider FCM tokens ONLY for eligible online/free riders
+    const tokenDocs = [];
+    const seenTokens = new Set();
+    const tokensSnap = await db
+        .collection('rider_fcm_tokens')
+        .where('isActive', '==', true)
+        .get();
+    for (const tDoc of tokensSnap.docs) {
+        const t = tDoc.data() || {};
+        const tRiderDocId = clampString(t.riderDocId, 128);
+        const tAuthUid = clampString(t.riderAuthUid, 128);
+        const token = clampString(t.token, 512);
+        if (!token || token.length < 20 || seenTokens.has(token))
+            continue;
+        const belongsToEligible = (tRiderDocId && eligibleDocIds.has(tRiderDocId)) ||
+            (tAuthUid && eligibleAuthUids.has(tAuthUid));
+        if (!belongsToEligible)
+            continue;
+        seenTokens.add(token);
+        tokenDocs.push({ docId: tDoc.id, token });
+    }
+    if (tokenDocs.length === 0) {
+        logger.info('No active FCM tokens found for eligible online riders', {
+            dispatchId,
+            eligibleCount: eligibleRiders.length,
+        });
+        return;
+    }
+    // Strictly PII-free data payload
+    const payloadData = {
+        portal: 'rider',
+        notificationType: 'dispatch_available',
+        actionTarget: 'rider_dispatch',
+        tab: 'available',
+        dispatchId,
+        orderId,
+        orderNumber,
+        storeName,
+        storeCategory,
+        pickupArea,
+        deliveryBarangay,
+        deliveryFee: String(deliveryFee),
+        riderEarningsEstimate: String(riderEarningsEstimate),
+        deliveryDistanceKm: typeof dispatchData.deliveryDistanceKm === 'number'
+            ? String(dispatchData.deliveryDistanceKm)
+            : '',
+        itemCount: String(itemCount),
+        itemSummaryPreview,
+        publishVersion: String(publishVersion),
+        title: notifTitle,
+        body: notifBody,
+    };
+    const invalidTokenIds = [];
+    for (let i = 0; i < tokenDocs.length; i += 500) {
+        const chunk = tokenDocs.slice(i, i + 500);
+        const multicast = {
+            tokens: chunk.map((entry) => entry.token),
+            notification: {
+                title: notifTitle,
+                body: notifBody,
+            },
+            data: payloadData,
+            android: {
+                priority: 'high',
+                notification: {
+                    channelId: RIDER_NOTIFICATION_CHANNEL_ID,
+                    sound: 'default',
+                    defaultVibrateTimings: true,
+                    priority: 'max',
+                    visibility: 'public',
+                    tag: `dispatch_${orderId}_v${publishVersion}`,
+                },
+            },
+            webpush: {
+                headers: {
+                    Urgency: 'high',
+                },
+                notification: {
+                    title: notifTitle,
+                    body: notifBody,
+                    icon: '/pwa-192x192.png',
+                    badge: '/pwa-192x192.png',
+                    tag: `dispatch_${orderId}_v${publishVersion}`,
+                    requireInteraction: true,
+                },
+            },
+        };
+        const res = await messaging.sendEachForMulticast(multicast);
+        logger.info('Sent open dispatch FCM push to eligible online riders', {
+            dispatchId,
+            publishVersion,
+            successCount: res.successCount,
+            failureCount: res.failureCount,
+        });
+        res.responses.forEach((r, idx) => {
+            if (!r.success) {
+                const code = r.error?.code || '';
+                if (code === 'messaging/registration-token-not-registered' ||
+                    code === 'messaging/invalid-registration-token' ||
+                    code === 'messaging/mismatched-credential') {
+                    invalidTokenIds.push(chunk[idx].docId);
+                }
+            }
+        });
+    }
+    if (invalidTokenIds.length > 0) {
+        const cleanup = db.batch();
+        for (const id of invalidTokenIds) {
+            cleanup.delete(db.collection('rider_fcm_tokens').doc(id));
+        }
+        await cleanup.commit();
+    }
+}
+/**
+ * 11A. FIRESTORE TRIGGER: WHEN A DISPATCH IS PUBLISHED OR REOPENED -> PUSH TO ELIGIBLE RIDERS
+ */
+exports.onDeliveryDispatchWrittenNotifyRiders = (0, firestore_2.onDocumentWritten)({
+    document: 'deliveryDispatches/{dispatchId}',
+    database: FIRESTORE_DATABASE_ID,
+}, async (event) => {
+    const after = event.data?.after.data();
+    if (!after)
+        return;
+    const status = clampString(after.status, 40);
+    const assigned = clampString(after.assignedRiderDocId, 128);
+    if ((status !== 'available' && status !== 'reopened') || assigned)
+        return;
+    const lastSent = Number(after.lastPushSentVersion || 0);
+    const pubVer = Math.max(1, Math.floor(Number(after.publishVersion || 1)));
+    if (lastSent >= pubVer)
+        return;
+    await sendPushToEligibleOnlineRiders(event.params.dispatchId, after);
+});
+async function resolveAuthenticatedRiderServer(authContext, requestedRiderDocId) {
+    if (!authContext?.uid) {
+        throw new https_1.HttpsError('unauthenticated', 'Please sign in as an approved Rider.');
+    }
+    const uid = authContext.uid;
+    const email = clampString(authContext.token?.email, 160).toLowerCase();
+    const candidateIds = new Set();
+    if (requestedRiderDocId)
+        candidateIds.add(clampString(requestedRiderDocId, 128));
+    if (email)
+        candidateIds.add(emailToDocIdServer(email));
+    for (const cand of candidateIds) {
+        if (!cand)
+            continue;
+        const snap = await db.collection('riders').doc(cand).get();
+        if (snap.exists) {
+            const r = snap.data() || {};
+            const ownerMatches = clampString(r.authUid, 128) === uid ||
+                clampString(r.uid, 128) === uid ||
+                (email && clampString(r.email, 160).toLowerCase() === email);
+            if (ownerMatches) {
+                return { riderDocId: snap.id, riderData: r };
+            }
+        }
+    }
+    const byAuthSnap = await db.collection('riders').where('authUid', '==', uid).limit(1).get();
+    if (!byAuthSnap.empty) {
+        const docSnap = byAuthSnap.docs[0];
+        return { riderDocId: docSnap.id, riderData: docSnap.data() || {} };
+    }
+    throw new https_1.HttpsError('permission-denied', 'Your account is not registered as an approved Rider.');
+}
+/**
+ * 11B. CALLABLE: ATOMIC FIRST-COME, FIRST-SERVED DISPATCH ACCEPTANCE
+ */
+exports.acceptDeliveryDispatch = (0, https_1.onCall)(async (request) => {
+    await assertOfficialLaunchModeCallable('Accepting delivery requests');
+    const authCtx = request.auth;
+    const data = (request.data || {});
+    const orderId = clampString(data.orderId, 128);
+    const requestedRiderDocId = clampString(data.riderDocId, 128);
+    if (!orderId) {
+        throw new https_1.HttpsError('invalid-argument', 'Order ID is required.');
+    }
+    const { riderDocId } = await resolveAuthenticatedRiderServer(authCtx, requestedRiderDocId);
+    const authUid = authCtx.uid;
+    const orderRef = db.collection('orders').doc(orderId);
+    const dispatchRef = db.collection('deliveryDispatches').doc(orderId);
+    const riderRef = db.collection('riders').doc(riderDocId);
+    const nowMs = Date.now();
+    const txResult = await db.runTransaction(async (tx) => {
+        const [riderSnap, dispatchSnap, orderSnap] = await Promise.all([
+            tx.get(riderRef),
+            tx.get(dispatchRef),
+            tx.get(orderRef),
+        ]);
+        if (!riderSnap.exists) {
+            throw new https_1.HttpsError('permission-denied', 'Rider record not found.');
+        }
+        const r = riderSnap.data() || {};
+        const riderActive = r.isActive === true && r.accountStatus !== 'inactive';
+        const riderOnline = r.isAvailable === true && r.availability !== 'offline';
+        const existingActiveDispatch = clampString(r.activeDispatchId, 128);
+        if (!riderActive) {
+            throw new https_1.HttpsError('permission-denied', 'Your rider account is currently inactive.');
+        }
+        if (!riderOnline) {
+            throw new https_1.HttpsError('failed-precondition', 'You are currently Offline. Switch to Online to accept delivery requests.');
+        }
+        if (!orderSnap.exists) {
+            throw new https_1.HttpsError('not-found', 'Order no longer exists.');
+        }
+        const ord = orderSnap.data() || {};
+        const ordStatus = getOrderStatus(ord);
+        const ordRiderId = getOrderRiderId(ord);
+        const orderNumber = getOrderNumber(ord, orderId);
+        // Double-tap idempotency for the winning rider
+        if (ordStatus === 'rider_assigned' &&
+            ordRiderId === riderDocId &&
+            (!dispatchSnap.exists || clampString(dispatchSnap.data()?.assignedRiderDocId, 128) === riderDocId)) {
+            return {
+                outcome: 'already_yours',
+                orderId,
+                orderNumber,
+                riderName: clampString(r.fullName || 'Rider', 100),
+                orderData: ord,
+            };
+        }
+        if (existingActiveDispatch && existingActiveDispatch !== orderId) {
+            throw new https_1.HttpsError('failed-precondition', 'Complete your current active delivery before accepting a new request.');
+        }
+        if (!dispatchSnap.exists) {
+            throw new https_1.HttpsError('failed-precondition', 'This delivery request is not open for dispatch.');
+        }
+        const disp = dispatchSnap.data() || {};
+        const dispStatus = clampString(disp.status, 40);
+        const dispAssigned = clampString(disp.assignedRiderDocId, 128);
+        if ((dispStatus !== 'available' && dispStatus !== 'reopened') ||
+            dispAssigned !== '' ||
+            ordStatus !== 'ready_for_delivery' ||
+            ordRiderId !== '') {
+            throw new https_1.HttpsError('failed-precondition', DISPATCH_RACE_LOST_MESSAGE);
+        }
+        const riderName = clampString(r.fullName || 'Rider', 100) || 'Rider';
+        const riderPhone = clampString(r.phone || r.mobileNumber, 30);
+        const prevHistory = Array.isArray(ord.statusHistory)
+            ? ord.statusHistory
+            : [];
+        const trimmedHistory = prevHistory.length > 35 ? [prevHistory[0], ...prevHistory.slice(-34)] : [...prevHistory];
+        trimmedHistory.push({
+            status: 'rider_assigned',
+            previousStatus: 'ready_for_delivery',
+            newStatus: 'rider_assigned',
+            actorUid: authUid,
+            actorName: riderName,
+            note: `Accepted via Open Dispatch by Rider ${riderName}`,
+            timestampMs: nowMs,
+            actorRole: 'rider',
+        });
+        const now = firestore_1.FieldValue.serverTimestamp();
+        tx.update(orderRef, {
+            status: 'rider_assigned',
+            orderStatus: 'rider_assigned',
+            riderId: riderDocId,
+            assignedRiderId: riderDocId,
+            riderName,
+            riderPhone,
+            riderAcknowledged: true,
+            riderDeliveryStage: 'assigned',
+            dispatchStatus: 'accepted',
+            assignedAtMs: nowMs,
+            releaseRequested: false,
+            releaseRequestReason: '',
+            releaseRequestedAtMs: 0,
+            statusHistory: trimmedHistory,
+            updatedAt: now,
+        });
+        tx.update(dispatchRef, {
+            status: 'accepted',
+            assignedRiderDocId: riderDocId,
+            assignedRiderId: clampString(r.riderId || riderDocId, 60),
+            assignedRiderName: riderName,
+            assignedRiderAuthUid: authUid,
+            acceptedAtMs: nowMs,
+            releaseRequestReason: '',
+            releaseRequestedByRiderDocId: '',
+            releaseRequestedAtMs: 0,
+            updatedAt: now,
+        });
+        tx.update(riderRef, {
+            activeDispatchId: orderId,
+            updatedAt: now,
+        });
+        const eventId = sanitizeDocId(`evt_acc_${orderId}_${nowMs.toString(36)}`);
+        tx.set(db.collection('dispatchEvents').doc(eventId), {
+            eventId,
+            dispatchId: orderId,
+            orderId,
+            orderNumber,
+            eventType: 'accepted',
+            actorRole: 'rider',
+            actorId: authUid,
+            actorName: riderName,
+            riderDocId,
+            riderName,
+            previousRiderDocId: '',
+            note: clampString(`First-come accepted by ${riderName} (${r.riderId || riderDocId})`, 240),
+            createdAt: now,
+            createdAtMs: nowMs,
+        });
+        return {
+            outcome: 'accepted',
+            orderId,
+            orderNumber,
+            riderName,
+            orderData: ord,
+        };
+    });
+    if (txResult.outcome === 'accepted') {
+        const storeId = clampString(txResult.orderData.storeId, 128);
+        const storeOwnerUid = clampString(txResult.orderData.storeOwnerUid, 128);
+        const storeName = clampString(txResult.orderData.storeName || 'Your Store', 100);
+        const tasks = [
+            ensureCustomerOrderNotificationInCloudFunction(orderId, txResult.orderData, 'rider_assigned'),
+        ];
+        if (storeOwnerUid && storeId && storeId !== 'buhkari_house') {
+            const sellerNotifId = sanitizeDocId(`seller_rider_acc_${orderId}`);
+            tasks.push(db.collection('notifications').doc(sellerNotifId).set({
+                notificationId: sellerNotifId,
+                recipientUid: storeOwnerUid,
+                storeId,
+                storeName,
+                type: 'order_status',
+                title: 'Rider Accepted Delivery Request',
+                message: `Rider ${txResult.riderName} accepted Order #${txResult.orderNumber} and is heading to your store for pickup.`,
+                relatedOrderId: orderId,
+                orderNumber: txResult.orderNumber,
+                actionTarget: 'orders',
+                isRead: false,
+                createdAt: firestore_1.FieldValue.serverTimestamp(),
+                updatedAt: firestore_1.FieldValue.serverTimestamp(),
+            }, { merge: true }));
+        }
+        await Promise.allSettled(tasks);
+    }
+    return {
+        outcome: txResult.outcome,
+        orderId: txResult.orderId,
+        orderNumber: txResult.orderNumber,
+    };
+});
+/**
+ * 11C. CALLABLE: CONTROLLED RIDER RELEASE REQUEST (ADMIN REVIEW REQUIRED)
+ */
+exports.requestDeliveryRelease = (0, https_1.onCall)(async (request) => {
+    await assertOfficialLaunchModeCallable('Requesting delivery release');
+    const authCtx = request.auth;
+    const data = (request.data || {});
+    const orderId = clampString(data.orderId, 128);
+    const reason = clampString(data.reason, 220);
+    if (!orderId) {
+        throw new https_1.HttpsError('invalid-argument', 'Order ID is required.');
+    }
+    if (reason.length < 5) {
+        throw new https_1.HttpsError('invalid-argument', 'Please provide a release reason of at least 5 characters.');
+    }
+    const { riderDocId, riderData } = await resolveAuthenticatedRiderServer(authCtx, clampString(data.riderDocId, 128));
+    const authUid = authCtx.uid;
+    const riderName = clampString(riderData.fullName || 'Rider', 100) || 'Rider';
+    const nowMs = Date.now();
+    const orderRef = db.collection('orders').doc(orderId);
+    const dispatchRef = db.collection('deliveryDispatches').doc(orderId);
+    const meta = await db.runTransaction(async (tx) => {
+        const [orderSnap, dispatchSnap] = await Promise.all([
+            tx.get(orderRef),
+            tx.get(dispatchRef),
+        ]);
+        if (!orderSnap.exists || !dispatchSnap.exists) {
+            throw new https_1.HttpsError('not-found', 'Dispatch record not found.');
+        }
+        const ord = orderSnap.data() || {};
+        const disp = dispatchSnap.data() || {};
+        const ordStatus = getOrderStatus(ord);
+        const assigned = getOrderRiderId(ord);
+        if (assigned !== riderDocId) {
+            throw new https_1.HttpsError('permission-denied', 'Only the assigned rider can request release.');
+        }
+        if (ordStatus !== 'rider_assigned' && ordStatus !== 'ready_for_delivery') {
+            throw new https_1.HttpsError('failed-precondition', 'Release can only be requested before order pickup.');
+        }
+        if (clampString(disp.status, 40) !== 'accepted') {
+            throw new https_1.HttpsError('failed-precondition', 'A release request is already pending or resolved.');
+        }
+        const prevHistory = Array.isArray(ord.statusHistory)
+            ? ord.statusHistory
+            : [];
+        const trimmedHistory = prevHistory.length > 35 ? [prevHistory[0], ...prevHistory.slice(-34)] : [...prevHistory];
+        trimmedHistory.push({
+            status: ordStatus,
+            previousStatus: ordStatus,
+            newStatus: 'release_requested',
+            actorUid: authUid,
+            actorName: riderName,
+            note: `Rider ${riderName} requested release: ${reason}`,
+            timestampMs: nowMs,
+            actorRole: 'rider',
+        });
+        const orderNumber = getOrderNumber(ord, orderId);
+        const now = firestore_1.FieldValue.serverTimestamp();
+        tx.update(orderRef, {
+            releaseRequested: true,
+            releaseRequestReason: reason,
+            releaseRequestedAtMs: nowMs,
+            dispatchStatus: 'release_requested',
+            statusHistory: trimmedHistory,
+            updatedAt: now,
+        });
+        tx.update(dispatchRef, {
+            status: 'release_requested',
+            releaseRequestReason: reason,
+            releaseRequestedByRiderDocId: riderDocId,
+            releaseRequestedAtMs: nowMs,
+            updatedAt: now,
+        });
+        const eventId = sanitizeDocId(`evt_relreq_${orderId}_${nowMs.toString(36)}`);
+        tx.set(db.collection('dispatchEvents').doc(eventId), {
+            eventId,
+            dispatchId: orderId,
+            orderId,
+            orderNumber,
+            eventType: 'release_requested',
+            actorRole: 'rider',
+            actorId: authUid,
+            actorName: riderName,
+            riderDocId,
+            riderName,
+            previousRiderDocId: riderDocId,
+            note: clampString(`Release requested: ${reason}`, 240),
+            createdAt: now,
+            createdAtMs: nowMs,
+        });
+        return {
+            orderNumber,
+            customerName: getOrderCustomerName(ord),
+            customerId: clampString(ord.customerId, 128),
+            totalAmount: Number(ord.totalAmount || 0),
+            storeId: clampString(ord.storeId, 128),
+            storeName: clampString(ord.storeName || 'Bailen Food Hub', 100),
+            previousStatus: ordStatus,
+        };
+    });
+    await dispatchAdminNotification({
+        notificationId: `adm_relreq_${orderId}_${nowMs.toString(36)}`,
+        dedupeKey: `adm_relreq_${orderId}_${nowMs.toString(36)}`,
+        category: 'rider_release_request',
+        title: 'RIDER RELEASE REQUEST',
+        message: `Rider ${riderName} requested dispatch release for Order #${meta.orderNumber} (${meta.storeName}). Reason: ${reason}`,
+        customerName: meta.customerName,
+        customerId: meta.customerId,
+        orderId,
+        orderNumber: meta.orderNumber,
+        riderName,
+        previousStatus: meta.previousStatus,
+        newStatus: 'release_requested',
+        totalAmount: meta.totalAmount,
+        storeId: meta.storeId,
+        storeName: meta.storeName,
+        recordStatus: 'release_requested',
+        actionTarget: 'dispatch',
+    });
+    return { ok: true, status: 'release_requested' };
+});
+/**
+ * 11D. CALLABLE: ADMIN APPROVE RELEASE / REOPEN DISPATCH OR REASSIGN RIDER
+ */
+exports.adminResolveDispatchRelease = (0, https_1.onCall)(async (request) => {
+    await assertOfficialLaunchModeCallable('Resolving rider dispatch');
+    const adminUid = await assertVerifiedAdminCallable(request.auth);
+    const data = (request.data || {});
+    const orderId = clampString(data.orderId, 128);
+    const action = clampString(data.action, 24); // 'reopen' | 'reassign'
+    const targetRiderDocId = clampString(data.targetRiderDocId, 128);
+    const note = clampString(data.note, 200);
+    if (!orderId || (action !== 'reopen' && action !== 'reassign')) {
+        throw new https_1.HttpsError('invalid-argument', 'orderId and valid action ("reopen" or "reassign") are required.');
+    }
+    const orderRef = db.collection('orders').doc(orderId);
+    const dispatchRef = db.collection('deliveryDispatches').doc(orderId);
+    const nowMs = Date.now();
+    if (action === 'reopen') {
+        const cleanNote = note || 'Approved by Admin and reopened to rider dispatch queue';
+        let releasedRider = null;
+        await db.runTransaction(async (tx) => {
+            const [orderSnap, dispatchSnap] = await Promise.all([
+                tx.get(orderRef),
+                tx.get(dispatchRef),
+            ]);
+            if (!orderSnap.exists) {
+                throw new https_1.HttpsError('not-found', 'Order record not found.');
+            }
+            const ord = orderSnap.data() || {};
+            const ordStatus = getOrderStatus(ord);
+            if (ordStatus === 'delivered' || ordStatus === 'cancelled') {
+                throw new https_1.HttpsError('failed-precondition', 'Cannot reopen a delivered or cancelled order.');
+            }
+            const prevRiderDocId = getOrderRiderId(ord);
+            const prevRiderRef = prevRiderDocId ? db.collection('riders').doc(prevRiderDocId) : null;
+            const prevRiderSnap = prevRiderRef ? await tx.get(prevRiderRef) : null;
+            const orderNumber = getOrderNumber(ord, orderId);
+            const prevHistory = Array.isArray(ord.statusHistory)
+                ? ord.statusHistory
+                : [];
+            const trimmedHistory = prevHistory.length > 35 ? [prevHistory[0], ...prevHistory.slice(-34)] : [...prevHistory];
+            trimmedHistory.push({
+                status: 'ready_for_delivery',
+                previousStatus: ordStatus,
+                newStatus: 'reopened',
+                actorUid: adminUid,
+                actorName: 'Admin',
+                note: `Dispatch reopened by Admin: ${cleanNote}`,
+                timestampMs: nowMs,
+                actorRole: 'admin',
+            });
+            const now = firestore_1.FieldValue.serverTimestamp();
+            tx.update(orderRef, {
+                status: 'ready_for_delivery',
+                orderStatus: 'ready_for_delivery',
+                riderId: '',
+                assignedRiderId: '',
+                riderName: '',
+                riderPhone: '',
+                riderAcknowledged: false,
+                riderDeliveryStage: '',
+                dispatchStatus: 'reopened',
+                assignedAtMs: 0,
+                releaseRequested: false,
+                releaseRequestReason: '',
+                releaseRequestedAtMs: 0,
+                statusHistory: trimmedHistory,
+                updatedAt: now,
+            });
+            if (dispatchSnap.exists) {
+                const d = dispatchSnap.data() || {};
+                tx.update(dispatchRef, {
+                    status: 'reopened',
+                    assignedRiderDocId: '',
+                    assignedRiderId: '',
+                    assignedRiderName: '',
+                    assignedRiderAuthUid: '',
+                    acceptedAtMs: 0,
+                    reopenCount: Number(d.reopenCount || 0) + 1,
+                    publishVersion: Number(d.publishVersion || 1) + 1,
+                    releaseRequestReason: '',
+                    releaseRequestedByRiderDocId: '',
+                    releaseRequestedAtMs: 0,
+                    updatedAt: now,
+                });
+            }
+            if (prevRiderRef && prevRiderSnap?.exists) {
+                const r = prevRiderSnap.data() || {};
+                if (clampString(r.activeDispatchId, 128) === orderId) {
+                    tx.update(prevRiderRef, {
+                        activeDispatchId: '',
+                        updatedAt: now,
+                    });
+                }
+                releasedRider = {
+                    id: prevRiderDocId,
+                    riderId: clampString(r.riderId || prevRiderDocId, 60),
+                    authUid: clampString(r.authUid || r.uid, 128),
+                    orderNumber,
+                };
+            }
+            const eventId = sanitizeDocId(`evt_reopen_${orderId}_${nowMs.toString(36)}`);
+            tx.set(db.collection('dispatchEvents').doc(eventId), {
+                eventId,
+                dispatchId: orderId,
+                orderId,
+                orderNumber,
+                eventType: 'reopened',
+                actorRole: 'admin',
+                actorId: adminUid,
+                actorName: 'Admin',
+                riderDocId: '',
+                riderName: '',
+                previousRiderDocId: prevRiderDocId,
+                note: cleanNote,
+                createdAt: now,
+                createdAtMs: nowMs,
+            });
+        });
+        if (releasedRider) {
+            const info = releasedRider;
+            const notifId = sanitizeDocId(`rider_rel_${orderId}_${nowMs.toString(36)}`);
+            await db.collection('rider_notifications').doc(notifId).set({
+                notificationId: notifId,
+                riderDocId: info.id,
+                riderId: info.riderId,
+                riderAuthUid: info.authUid,
+                type: 'dispatch_released',
+                title: 'Dispatch Released by Admin',
+                message: `Order #${info.orderNumber} has been reopened to the delivery queue. You can now accept new deliveries.`,
+                relatedOrderId: orderId,
+                orderNumber: info.orderNumber,
+                isRead: false,
+                createdAt: firestore_1.FieldValue.serverTimestamp(),
+                updatedAt: firestore_1.FieldValue.serverTimestamp(),
+            }).catch(() => { });
+        }
+        return { ok: true, action: 'reopen' };
+    }
+    // action === 'reassign'
+    if (!targetRiderDocId) {
+        throw new https_1.HttpsError('invalid-argument', 'targetRiderDocId is required for reassignment.');
+    }
+    const targetRiderRef = db.collection('riders').doc(targetRiderDocId);
+    let targetMeta = null;
+    let prevMeta = null;
+    await db.runTransaction(async (tx) => {
+        const [orderSnap, dispatchSnap, targetSnap] = await Promise.all([
+            tx.get(orderRef),
+            tx.get(dispatchRef),
+            tx.get(targetRiderRef),
+        ]);
+        if (!orderSnap.exists)
+            throw new https_1.HttpsError('not-found', 'Order record not found.');
+        if (!targetSnap.exists)
+            throw new https_1.HttpsError('not-found', 'Target rider not found.');
+        const ord = orderSnap.data() || {};
+        const ordStatus = getOrderStatus(ord);
+        if (ordStatus === 'delivered' || ordStatus === 'cancelled') {
+            throw new https_1.HttpsError('failed-precondition', 'Cannot reassign a delivered or cancelled order.');
+        }
+        const targetData = targetSnap.data() || {};
+        if (targetData.isActive !== true) {
+            throw new https_1.HttpsError('failed-precondition', 'Target rider must be active.');
+        }
+        const targetBusy = clampString(targetData.activeDispatchId, 128);
+        if (targetBusy && targetBusy !== orderId) {
+            throw new https_1.HttpsError('failed-precondition', 'Target rider already has an active delivery.');
+        }
+        const prevRiderDocId = getOrderRiderId(ord);
+        const prevRiderRef = prevRiderDocId && prevRiderDocId !== targetRiderDocId
+            ? db.collection('riders').doc(prevRiderDocId)
+            : null;
+        const prevRiderSnap = prevRiderRef ? await tx.get(prevRiderRef) : null;
+        const targetName = clampString(targetData.fullName || 'Rider', 100) || 'Rider';
+        const targetPhone = clampString(targetData.phone || targetData.mobileNumber, 30);
+        const orderNumber = getOrderNumber(ord, orderId);
+        const nextStatus = ordStatus === 'out_for_delivery' ? 'out_for_delivery' : 'rider_assigned';
+        const nextStage = ordStatus === 'out_for_delivery'
+            ? clampString(ord.riderDeliveryStage || 'on_the_way', 40)
+            : 'assigned';
+        const prevHistory = Array.isArray(ord.statusHistory)
+            ? ord.statusHistory
+            : [];
+        const trimmedHistory = prevHistory.length > 35 ? [prevHistory[0], ...prevHistory.slice(-34)] : [...prevHistory];
+        trimmedHistory.push({
+            status: nextStatus,
+            previousStatus: ordStatus,
+            newStatus: nextStatus,
+            actorUid: adminUid,
+            actorName: 'Admin',
+            note: note || `Admin assigned Order #${orderNumber} to Rider ${targetName}`,
+            timestampMs: nowMs,
+            actorRole: 'admin',
+        });
+        const now = firestore_1.FieldValue.serverTimestamp();
+        tx.update(orderRef, {
+            status: nextStatus,
+            orderStatus: nextStatus,
+            riderId: targetRiderDocId,
+            assignedRiderId: targetRiderDocId,
+            riderName: targetName,
+            riderPhone: targetPhone,
+            riderAcknowledged: true,
+            riderDeliveryStage: nextStage,
+            dispatchStatus: 'accepted',
+            assignedAtMs: nowMs,
+            releaseRequested: false,
+            releaseRequestReason: '',
+            releaseRequestedAtMs: 0,
+            statusHistory: trimmedHistory,
+            updatedAt: now,
+        });
+        if (dispatchSnap.exists) {
+            tx.update(dispatchRef, {
+                status: 'accepted',
+                assignedRiderDocId: targetRiderDocId,
+                assignedRiderId: clampString(targetData.riderId || targetRiderDocId, 60),
+                assignedRiderName: targetName,
+                assignedRiderAuthUid: clampString(targetData.authUid || targetData.uid, 128),
+                acceptedAtMs: nowMs,
+                releaseRequestReason: '',
+                releaseRequestedByRiderDocId: '',
+                releaseRequestedAtMs: 0,
+                updatedAt: now,
+            });
+        }
+        tx.update(targetRiderRef, {
+            activeDispatchId: orderId,
+            updatedAt: now,
+        });
+        if (prevRiderRef && prevRiderSnap?.exists) {
+            const prevData = prevRiderSnap.data() || {};
+            if (clampString(prevData.activeDispatchId, 128) === orderId) {
+                tx.update(prevRiderRef, {
+                    activeDispatchId: '',
+                    updatedAt: now,
+                });
+            }
+            prevMeta = {
+                id: prevRiderDocId,
+                riderId: clampString(prevData.riderId || prevRiderDocId, 60),
+                authUid: clampString(prevData.authUid || prevData.uid, 128),
+                orderNumber,
+            };
+        }
+        targetMeta = {
+            riderId: clampString(targetData.riderId || targetRiderDocId, 60),
+            authUid: clampString(targetData.authUid || targetData.uid, 128),
+            name: targetName,
+            orderNumber,
+        };
+        const eventId = sanitizeDocId(`evt_reassign_${orderId}_${nowMs.toString(36)}`);
+        tx.set(db.collection('dispatchEvents').doc(eventId), {
+            eventId,
+            dispatchId: orderId,
+            orderId,
+            orderNumber,
+            eventType: 'admin_reassigned',
+            actorRole: 'admin',
+            actorId: adminUid,
+            actorName: 'Admin',
+            riderDocId: targetRiderDocId,
+            riderName: targetName,
+            previousRiderDocId: prevRiderDocId,
+            note: clampString(note || `Admin assigned Order #${orderNumber} to ${targetName}`, 240),
+            createdAt: now,
+            createdAtMs: nowMs,
+        });
+    });
+    if (targetMeta) {
+        const t = targetMeta;
+        const notifId = sanitizeDocId(`rider_asg_${orderId}_${targetRiderDocId}_${nowMs.toString(36)}`);
+        await db.collection('rider_notifications').doc(notifId).set({
+            notificationId: notifId,
+            riderDocId: targetRiderDocId,
+            riderId: t.riderId,
+            riderAuthUid: t.authUid,
+            type: prevMeta ? 'reassignment' : 'assignment',
+            title: 'Delivery Assigned by Admin',
+            message: `You have been assigned Order #${t.orderNumber}. Please check Active Deliveries.`,
+            relatedOrderId: orderId,
+            orderNumber: t.orderNumber,
+            isRead: false,
+            createdAt: firestore_1.FieldValue.serverTimestamp(),
+            updatedAt: firestore_1.FieldValue.serverTimestamp(),
+        }).catch(() => { });
+    }
+    if (prevMeta) {
+        const p = prevMeta;
+        const prevNotifId = sanitizeDocId(`rider_unassign_${orderId}_${nowMs.toString(36)}`);
+        await db.collection('rider_notifications').doc(prevNotifId).set({
+            notificationId: prevNotifId,
+            riderDocId: p.id,
+            riderId: p.riderId,
+            riderAuthUid: p.authUid,
+            type: 'dispatch_released',
+            title: 'Delivery Reassigned by Admin',
+            message: `Order #${p.orderNumber} was reassigned by Admin. You are free to accept other deliveries.`,
+            relatedOrderId: orderId,
+            orderNumber: p.orderNumber,
+            isRead: false,
+            createdAt: firestore_1.FieldValue.serverTimestamp(),
+            updatedAt: firestore_1.FieldValue.serverTimestamp(),
+        }).catch(() => { });
+    }
+    return { ok: true, action: 'reassign', targetRiderDocId };
+});
+/**
+ * 11E. SCHEDULED MONITOR: UNACCEPTED READY ORDERS TIMEOUT ALERT TO ADMIN
+ * Unaccepted orders remain in queue indefinitely (NEVER auto-cancelled) and alert Admin
+ * once waiting time crosses the configurable threshold (default 5 minutes).
+ */
+exports.scheduledUnassignedDispatchMonitor = (0, scheduler_1.onSchedule)({
+    schedule: 'every 2 minutes',
+    timeZone: 'Asia/Manila',
+}, async () => {
+    const settingsSnap = await db.collection('dispatchSettings').doc('default').get();
+    const s = settingsSnap.exists ? settingsSnap.data() || {} : {};
+    if (s.enableOverdueAdminAlerts === false)
+        return;
+    const thresholdMinutes = Math.max(1, Math.min(180, Math.round(Number(s.unassignedAlertThresholdMinutes || 5))));
+    const repeatMinutes = Math.max(1, Math.min(180, Math.round(Number(s.repeatAlertIntervalMinutes || 5))));
+    const thresholdMs = thresholdMinutes * 60 * 1000;
+    const repeatMs = repeatMinutes * 60 * 1000;
+    const openSnap = await db
+        .collection('deliveryDispatches')
+        .where('status', 'in', ['available', 'reopened'])
+        .get();
+    if (openSnap.empty)
+        return;
+    const nowMs = Date.now();
+    for (const dDoc of openSnap.docs) {
+        const d = dDoc.data() || {};
+        if (clampString(d.assignedRiderDocId, 128))
+            continue;
+        const readyAtMs = Number(d.readyAtMs || toTimestampMs(d.createdAt));
+        const waitingMs = Math.max(0, nowMs - readyAtMs);
+        if (waitingMs < thresholdMs)
+            continue;
+        const lastAlertMs = Number(d.lastOverdueAlertAtMs || 0);
+        if (lastAlertMs > 0 && nowMs - lastAlertMs < repeatMs)
+            continue;
+        const claimedCount = await db.runTransaction(async (tx) => {
+            const freshSnap = await tx.get(dDoc.ref);
+            if (!freshSnap.exists)
+                return 0;
+            const fresh = freshSnap.data() || {};
+            const freshStatus = clampString(fresh.status, 40);
+            if ((freshStatus !== 'available' && freshStatus !== 'reopened') || clampString(fresh.assignedRiderDocId, 128)) {
+                return 0;
+            }
+            const freshLast = Number(fresh.lastOverdueAlertAtMs || 0);
+            if (freshLast > 0 && nowMs - freshLast < repeatMs)
+                return 0;
+            const nextAlertCount = Number(fresh.overdueAlertCount || 0) + 1;
+            const now = firestore_1.FieldValue.serverTimestamp();
+            tx.update(dDoc.ref, {
+                overdueAlertCount: nextAlertCount,
+                lastOverdueAlertAtMs: nowMs,
+                updatedAt: now,
+            });
+            const orderNumber = clampString(fresh.orderNumber || dDoc.id, 40);
+            const waitMins = Math.max(1, Math.round(waitingMs / 60000));
+            const eventId = sanitizeDocId(`evt_ovd_${dDoc.id}_c${nextAlertCount}`);
+            tx.set(db.collection('dispatchEvents').doc(eventId), {
+                eventId,
+                dispatchId: dDoc.id,
+                orderId: clampString(fresh.orderId || dDoc.id, 128),
+                orderNumber,
+                eventType: 'overdue_alert',
+                actorRole: 'system',
+                actorId: 'scheduled_monitor',
+                actorName: 'Dispatch Monitor',
+                riderDocId: '',
+                riderName: '',
+                previousRiderDocId: '',
+                note: clampString(`Order #${orderNumber} has waited ${waitMins} min without a rider (Threshold: ${thresholdMinutes} min).`, 240),
+                createdAt: now,
+                createdAtMs: nowMs,
+            });
+            return nextAlertCount;
+        });
+        if (claimedCount > 0) {
+            const waitMins = Math.max(1, Math.round(waitingMs / 60000));
+            const orderId = clampString(d.orderId || dDoc.id, 128);
+            const orderNumber = clampString(d.orderNumber || orderId, 40);
+            const storeName = clampString(d.storeName || 'Bailen Food Hub', 100);
+            const brgy = clampString(d.deliveryBarangay || 'Bailen', 80);
+            await dispatchAdminNotification({
+                notificationId: `adm_disp_ovd_${orderId}_c${claimedCount}`,
+                dedupeKey: `adm_disp_ovd_${orderId}_c${claimedCount}`,
+                category: 'dispatch_unassigned_alert',
+                title: 'UNASSIGNED DISPATCH ALERT',
+                message: `Order #${orderNumber} (${storeName} → ${brgy}) has been READY TO PICKUP for ${waitMins} min with no rider accepted yet.`,
+                orderId,
+                orderNumber,
+                storeId: clampString(d.storeId, 128),
+                storeName,
+                totalAmount: Number(d.orderTotalAmount || 0),
+                newStatus: 'overdue_unassigned',
+                recordStatus: 'overdue_unassigned',
+                eventTimestampMs: nowMs,
+                actionTarget: 'dispatch',
+            });
+        }
+    }
 });
 //# sourceMappingURL=index.js.map

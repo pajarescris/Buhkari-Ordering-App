@@ -260,6 +260,8 @@ export interface Rider {
   accountStatus?: RiderAccountStatus;
   isAvailable: boolean;
   availability?: RiderAvailabilityStatus;
+  /** Non-empty when rider currently owns an active delivery; empty '' when free for dispatch */
+  activeDispatchId?: string;
   uid: string;
   authUid?: string;
   createdAt: TimestampLike;
@@ -267,6 +269,8 @@ export interface Rider {
 }
 
 export type RiderNotificationType =
+  | 'dispatch_available'
+  | 'dispatch_released'
   | 'assignment'
   | 'reassignment'
   | 'cancellation'
@@ -286,6 +290,110 @@ export interface RiderNotification {
   isRead: boolean;
   createdAt: TimestampLike;
   updatedAt: TimestampLike;
+}
+
+export interface RiderFcmToken {
+  tokenId: string;
+  riderDocId: string;
+  riderAuthUid: string;
+  token: string;
+  platform: 'android' | 'web';
+  deviceLabel: string;
+  appPackage: string;
+  isActive: boolean;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export type DeliveryDispatchStatus =
+  | 'available'
+  | 'accepted'
+  | 'release_requested'
+  | 'reopened'
+  | 'completed'
+  | 'cancelled';
+
+/**
+ * STRICTLY PII-FREE pre-acceptance dispatch document under /deliveryDispatches/{orderId}.
+ * Must NEVER store customerPhone, customer street/house address, customer GPS, or seller phone.
+ */
+export interface DeliveryDispatch {
+  dispatchId: string;
+  orderId: string;
+  orderNumber: string;
+  storeId: string;
+  storeName: string;
+  storeCategory: string;
+  storeOwnerUid: string;
+  pickupArea: string;
+  deliveryBarangay: string;
+  deliveryDistanceKm: number | null;
+  estimatedDurationMinutes: number | null;
+  deliveryFee: number;
+  riderEarningsEstimate: number;
+  platformCommissionEstimate: number;
+  orderTotalAmount: number;
+  paymentMethod: 'COD';
+  itemCount: number;
+  itemSummaryPreview: string;
+  preparationStatus: 'ready_for_pickup';
+  status: DeliveryDispatchStatus;
+  assignedRiderDocId: string;
+  assignedRiderId: string;
+  assignedRiderName: string;
+  assignedRiderAuthUid: string;
+  acceptedAtMs: number;
+  reopenCount: number;
+  releaseRequestReason: string;
+  releaseRequestedByRiderDocId: string;
+  releaseRequestedAtMs: number;
+  overdueAlertCount: number;
+  lastOverdueAlertAtMs: number;
+  lastPushSentVersion: number;
+  publishVersion: number;
+  readyAtMs: number;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export type DispatchEventType =
+  | 'published'
+  | 'push_sent'
+  | 'accepted'
+  | 'rejected_race'
+  | 'release_requested'
+  | 'reopened'
+  | 'admin_reassigned'
+  | 'overdue_alert'
+  | 'completed'
+  | 'cancelled';
+
+export interface DispatchEvent {
+  eventId: string;
+  dispatchId: string;
+  orderId: string;
+  orderNumber: string;
+  eventType: DispatchEventType;
+  actorRole: ActorRole;
+  actorId: string;
+  actorName: string;
+  riderDocId: string;
+  riderName: string;
+  previousRiderDocId: string;
+  note: string;
+  createdAt: TimestampLike;
+  createdAtMs: number;
+}
+
+export interface DispatchSettings {
+  settingId: 'default';
+  unassignedAlertThresholdMinutes: number;
+  repeatAlertIntervalMinutes: number;
+  enableOverdueAdminAlerts: boolean;
+  autoPublishOnReady: boolean;
+  updatedByAdminUid: string;
+  updatedAt: TimestampLike;
+  updatedAtMs: number;
 }
 
 export type CodReconciliationStatus = 'pending_verification' | 'verified' | 'discrepancy';
@@ -489,6 +597,11 @@ export interface Order {
   riderPhone: string;
   riderAcknowledged: boolean;
   riderDeliveryStage?: RiderDeliveryStage | '';
+  dispatchStatus?: DeliveryDispatchStatus | '';
+  assignedAtMs?: number;
+  releaseRequested?: boolean;
+  releaseRequestReason?: string;
+  releaseRequestedAtMs?: number;
   statusHistory: StatusHistoryEntry[];
   cancelReason: string;
   codCollectedAtMs: number;
@@ -686,7 +799,9 @@ export type AdminNotificationCategory =
   | 'store_registration'
   | 'withdrawal_request'
   | 'cash_in_verification'
-  | 'seller_message';
+  | 'seller_message'
+  | 'dispatch_unassigned_alert'
+  | 'rider_release_request';
 
 export type AdminNotificationActionTarget =
   | 'order'
@@ -695,7 +810,8 @@ export type AdminNotificationActionTarget =
   | 'store_registration'
   | 'withdrawal_request'
   | 'cash_in_verification'
-  | 'seller_conversation';
+  | 'seller_conversation'
+  | 'dispatch';
 
 export interface AdminFcmToken {
   tokenId: string;
@@ -1786,4 +1902,36 @@ export interface RouteDistanceResult {
   durationMinutes: number;
   source: 'google_routes' | 'osrm_road';
   encodedPolyline?: string;
+}
+
+export interface LiveRiderTrackingPoint {
+  activeOrderId: string;
+  orderNumber?: string;
+  customerId?: string;
+  riderId: string;
+  riderDocId?: string;
+  riderAuthUid: string;
+  riderName?: string;
+  riderPhone?: string;
+  vehicleType?: string;
+  plateNumber?: string;
+  latitude: number;
+  longitude: number;
+  heading?: number | null;
+  speedMps?: number | null;
+  accuracyMeters?: number | null;
+  timestamp: string;
+  updatedAtMs: number;
+  status: 'active' | 'stopped';
+  connectionState?: 'online' | 'reconnecting';
+}
+
+export interface TrackingAccessRecord {
+  orderId: string;
+  customerId: string;
+  riderAuthUid: string;
+  riderId: string;
+  storeOwnerUid?: string;
+  status: string;
+  updatedAtMs: number;
 }
