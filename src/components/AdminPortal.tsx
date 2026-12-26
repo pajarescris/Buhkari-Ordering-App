@@ -204,6 +204,7 @@ import { subscribeToAllSellerAdminConversationsAdmin } from '../lib/sellerAdminM
 import { adminUpdateLaunchMode } from '../lib/launchMode';
 import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
 import { AdminDispatchMonitorPanel } from './AdminDispatchMonitorPanel';
+import { AdminPreLaunchCleanupPanel } from './AdminPreLaunchCleanupPanel';
 
 type AdminTab =
   | 'orders'
@@ -225,7 +226,8 @@ type AdminTab =
   | 'riders'
   | 'menu'
   | 'reports'
-  | 'android';
+  | 'android'
+  | 'pre_launch_cleanup';
 type ReportPeriod = 'daily' | 'weekly' | 'monthly';
 
 interface AdminPortalProps {
@@ -2463,6 +2465,7 @@ export function AdminPortal({
                 ['menu', 'Menu'],
                 ['reports', 'Reports'],
                 ['android', 'Android'],
+                ['pre_launch_cleanup', 'Launch Cleanup'],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -2646,6 +2649,7 @@ export function AdminPortal({
               ['menu', 'Menu'],
               ['reports', 'Reports'],
               ['android', 'Android'],
+              ['pre_launch_cleanup', 'Launch Cleanup'],
             ] as const
           ).map(([key, label]) => (
             <button
@@ -4749,6 +4753,16 @@ cd android && ./gradlew assembleDebug`}
             onNotify={(title, message, type) =>
               notify(`${title}: ${message}`, type === 'error' ? 'error' : 'success')
             }
+          />
+        )}
+        {/* ================= PRE-LAUNCH DATABASE CLEANUP ================= */}
+        {activeTab === 'pre_launch_cleanup' && user && (
+          <AdminPreLaunchCleanupPanel
+            adminEmail={user.email || ''}
+            launchMode={launchMode}
+            onRequestSwitchToPreLaunch={() => setPendingLaunchMode('pre_launch')}
+            onRequestSwitchToOfficialLaunch={() => setPendingLaunchMode('official_launch')}
+            onNotify={(msg) => notify(msg)}
           />
         )}
       </main>

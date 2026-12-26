@@ -1,9 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import {
-  browserLocalPersistence,
   getAuth,
   GoogleAuthProvider,
-  setPersistence,
 } from 'firebase/auth';
 import {
   doc,
@@ -81,10 +79,9 @@ export const db = initFirestoreClient();
 export const storage = getStorage(app);
 export const rtdb = initRtdbClient();
 
-// Keep customer, rider, and admin sessions persistent across reloads and Android restarts
-setPersistence(auth, browserLocalPersistence).catch((err) => {
-  console.warn('Auth persistence initialization note:', err);
-});
+// Auth persistence is selected explicitly during sign-in/registration (`local` vs `session`).
+// Leaving `getAuth(app)` defaults intact ensures session-only logins remain in sessionStorage
+// across page reloads while remembered logins restore automatically across restarts and reboots.
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });

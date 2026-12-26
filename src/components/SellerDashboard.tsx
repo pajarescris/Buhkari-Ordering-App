@@ -4,11 +4,13 @@ import {
   ArrowLeft,
   BarChart3,
   Bell,
+  BookOpen,
   Check,
   CheckCircle2,
   ChefHat,
   Clock,
   Edit3,
+  HelpCircle,
   Image as ImageIcon,
   Loader2,
   Lock,
@@ -102,6 +104,16 @@ import { SellerFeaturedMenuView } from './SellerFeaturedMenuView';
 import { SellerMessagesView } from './SellerMessagesView';
 import { SellerPromotionsPanel } from './SellerPromotionsPanel';
 import { SellerWalletView } from './SellerWalletView';
+import { SellerOnboardingTutorial } from './SellerOnboardingTutorial';
+import {
+  SELLER_TUTORIAL_STEPS,
+  completeSellerTutorial,
+  getResumeStepIndex,
+  saveSellerTutorialProgress,
+  shouldAutoStartSellerTutorial,
+  type SellerTutorialPhase,
+  type SellerTutorialTabKey,
+} from '../lib/sellerTutorial';
 import {
   reserveSellerShippingPromoAtomic,
   reverseSellerShippingPromoAtomic,
@@ -189,6 +201,15 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   const [deepLinkRenewFeaturedId, setDeepLinkRenewFeaturedId] = useState<string | null>(null);
   const [openWalletCashIn, setOpenWalletCashIn] = useState(false);
   const sellerNotifsInitializedRef = useRef(false);
+
+  // Seller Onboarding Tutorial state
+  const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [tutorialPhase, setTutorialPhase] = useState<SellerTutorialPhase>('welcome');
+  const [tutorialStepIndex, setTutorialStepIndex] = useState(0);
+  const [tutorialSkippedSession, setTutorialSkippedSession] = useState(false);
+  const [savingTutorialCompletion, setSavingTutorialCompletion] = useState(false);
+  const [helpMenuOpen, setHelpMenuOpen] = useState(false);
+  const tutorialAutoEvaluatedStoreRef = useRef<string | null>(null);
 
   // Orders state
   const [orderFilter, setOrderFilter] = useState<OrderTabFilter>('new');
@@ -283,9 +304,131 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     };
   }, [openMenuCardId]);
 
+  // Close Help/Tutorial header menu on outside click or Escape
+  useEffect(() => {
+    if (!helpMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('[data-seller-help-menu="true"]')) return;
+      setHelpMenuOpen(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setHelpMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [helpMenuOpen]);
+
+  // Auto-open Seller Onboarding Tutorial strictly for newly approved stores that have not completed it
+  useEffect(() => {
+    if (!sellerStore || !isApprovedSeller) return;
+    if (sellerStore.tutorialCompleted === true) {
+      tutorialAutoEvaluatedStoreRef.current = sellerStore.storeId;
+      return;
+    }
+    if (tutorialAutoEvaluatedStoreRef.current === sellerStore.storeId) return;
+    tutorialAutoEvaluatedStoreRef.current = sellerStore.storeId;
+
+    if (shouldAutoStartSellerTutorial(sellerStore, tutorialSkippedSession)) {
+      setTutorialPhase('welcome');
+      setTutorialStepIndex(getResumeStepIndex(sellerStore));
+      setTutorialOpen(true);
+    }
+  }, [sellerStore, isApprovedSeller, tutorialSkippedSession]);
+
   const notify = useCallback((text: string, kind: 'ok' | 'err' = 'ok') => {
     setFeedback({ kind, text });
   }, []);
+
+  const handleOpenManualTutorial = useCallback(() => {
+    setHelpMenuOpen(false);
+    setTutorialPhase('welcome');
+    setTutorialStepIndex(
+      sellerStore && sellerStore.tutorialCompleted !== true ? getResumeStepIndex(sellerStore) : 0
+    );
+    setTutorialOpen(true);
+  }, [sellerStore]);
+
+  const handleStartTutorialSteps = useCallback(() => {
+    const startIndex =
+      sellerStore && sellerStore.tutorialCompleted !== true ? getResumeStepIndex(sellerStore) : 0;
+    const targetStep = SELLER_TUTORIAL_STEPS[startIndex];
+    setTutorialStepIndex(startIndex);
+    setActiveTab(targetStep.id);
+    setTutorialPhase('tour');
+    if (sellerStore) {
+      void saveSellerTutorialProgress({
+        store: sellerStore,
+        lastStepNumber: targetStep.stepNumber,
+      }).catch((err) => console.warn('[SellerTutorial] Failed to persist step progress:', err));
+    }
+  }, [sellerStore]);
+
+  const handleSelectTutorialStep = useCallback(
+    (nextIndex: number, tab: SellerTutorialTabKey) => {
+      setTutorialStepIndex(nextIndex);
+      setActiveTab(tab);
+      setTutorialPhase('tour');
+      if (sellerStore) {
+        const stepNum = SELLER_TUTORIAL_STEPS[nextIndex]?.stepNumber ?? nextIndex + 1;
+        void saveSellerTutorialProgress({
+          store: sellerStore,
+          lastStepNumber: stepNum,
+        }).catch((err) => console.warn('[SellerTutorial] Failed to persist step progress:', err));
+      }
+    },
+    [sellerStore]
+  );
+
+  const handleFinishTutorialSteps = useCallback(() => {
+    setTutorialPhase('completed');
+    if (sellerStore) {
+      void saveSellerTutorialProgress({
+        store: sellerStore,
+        lastStepNumber: SELLER_TUTORIAL_STEPS.length,
+      }).catch((err) => console.warn('[SellerTutorial] Failed to persist final step:', err));
+    }
+  }, [sellerStore]);
+
+  const handleSkipTutorial = useCallback(() => {
+    setTutorialOpen(false);
+    setTutorialSkippedSession(true);
+    if (sellerStore && sellerStore.tutorialCompleted !== true) {
+      const currentStepNum =
+        tutorialPhase === 'welcome'
+          ? sellerStore.tutorialLastStep ?? 0
+          : SELLER_TUTORIAL_STEPS[tutorialStepIndex]?.stepNumber ?? tutorialStepIndex + 1;
+      void saveSellerTutorialProgress({
+        store: sellerStore,
+        lastStepNumber: currentStepNum,
+      }).catch((err) => console.warn('[SellerTutorial] Failed to persist skip progress:', err));
+    }
+  }, [sellerStore, tutorialPhase, tutorialStepIndex]);
+
+  const handleCompleteTutorial = useCallback(async () => {
+    if (!sellerStore || savingTutorialCompletion) return;
+    setSavingTutorialCompletion(true);
+    try {
+      await completeSellerTutorial(sellerStore);
+      setTutorialOpen(false);
+      setTutorialSkippedSession(true);
+      setActiveTab('orders');
+      notify('Seller Dashboard Tutorial completed! Your store is ready to manage.', 'ok');
+    } catch (error) {
+      notify(
+        error instanceof Error
+          ? error.message
+          : 'Failed to save tutorial completion. Please try again.',
+        'err'
+      );
+    } finally {
+      setSavingTutorialCompletion(false);
+    }
+  }, [sellerStore, savingTutorialCompletion, notify]);
 
   // Subscribe strictly to THIS seller's own store collections + FCM push notifications
   useEffect(() => {
@@ -1017,6 +1160,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
               <button
                 key={key}
                 type="button"
+                data-tutorial-target={`seller-tab-${key}`}
                 onClick={() => setActiveTab(key)}
                 className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
                   activeTab === key
@@ -1093,6 +1237,65 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
               </span>
             </button>
 
+            <div className="relative" data-seller-help-menu="true">
+              <button
+                type="button"
+                onClick={() => setHelpMenuOpen((prev) => !prev)}
+                aria-expanded={helpMenuOpen}
+                aria-haspopup="menu"
+                title="Help & Seller Tutorial"
+                className={`px-2.5 sm:px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
+                  helpMenuOpen
+                    ? 'bg-amber-500/15 border-amber-400/50 text-amber-300'
+                    : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border-zinc-800'
+                }`}
+              >
+                <HelpCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="hidden sm:inline">Help</span>
+                {sellerStore.tutorialCompleted !== true && (
+                  <span
+                    aria-hidden="true"
+                    className="w-2 h-2 rounded-full bg-amber-400 shrink-0"
+                  />
+                )}
+              </button>
+
+              {helpMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-2 w-60 rounded-2xl border border-zinc-800 bg-[#141416] shadow-2xl overflow-hidden z-50"
+                >
+                  <div className="px-3.5 py-2.5 border-b border-zinc-800 bg-zinc-950/70">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                      Seller Help &amp; Guide
+                    </p>
+                  </div>
+                  <div className="p-1.5">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={handleOpenManualTutorial}
+                      className="w-full px-3 py-2.5 rounded-xl hover:bg-zinc-800/80 text-left flex items-center justify-between gap-2 transition-colors"
+                    >
+                      <span className="flex items-center gap-2 text-xs font-semibold text-white">
+                        <BookOpen className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span>Seller Tutorial</span>
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                          sellerStore.tutorialCompleted
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-amber-400/15 text-amber-300'
+                        }`}
+                      >
+                        {sellerStore.tutorialCompleted ? 'Replay' : '9 Steps'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={() => onSwitchPortal('customer')}
@@ -1132,6 +1335,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
             <button
               key={key}
               type="button"
+              data-tutorial-target={`seller-tab-${key}`}
               onClick={() => setActiveTab(key)}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 ${
                 activeTab === key ? 'bg-[#991B1B] text-white' : 'bg-zinc-900 text-zinc-400'
@@ -1931,6 +2135,41 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                 Keep your store details, operating hours, Bailen GPS pin, and open/closed status up
                 to date.
               </p>
+            </div>
+
+            {/* Seller Help & Tutorial Card */}
+            <div className="rounded-2xl border border-zinc-800 bg-[#141416] p-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/30 text-amber-300 flex items-center justify-center shrink-0">
+                  <BookOpen className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-sm font-bold text-white">Seller Dashboard Tutorial</h3>
+                    <span
+                      className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${
+                        sellerStore.tutorialCompleted
+                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                      }`}
+                    >
+                      {sellerStore.tutorialCompleted ? 'Completed' : 'Pending'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Review the interactive 9-step walkthrough of Orders, Menu, Featured Dishes,
+                    Promotions, Messages, Wallet, Sales, Store Profile, and Alerts anytime.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleOpenManualTutorial}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-white border border-zinc-700 transition-colors"
+              >
+                <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+                <span>Seller Tutorial</span>
+              </button>
             </div>
 
             {/* Temporary Closure Notice Card */}
@@ -2828,6 +3067,20 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
         selectedBarangay={storeBarangay}
         onClose={() => setPinPickerOpen(false)}
         onConfirm={handleConfirmStorePin}
+      />
+
+      {/* Interactive Seller Onboarding Tutorial */}
+      <SellerOnboardingTutorial
+        open={tutorialOpen}
+        store={sellerStore}
+        phase={tutorialPhase}
+        stepIndex={tutorialStepIndex}
+        savingCompletion={savingTutorialCompletion}
+        onStartTutorial={handleStartTutorialSteps}
+        onSelectStep={handleSelectTutorialStep}
+        onFinishSteps={handleFinishTutorialSteps}
+        onSkip={handleSkipTutorial}
+        onComplete={handleCompleteTutorial}
       />
     </div>
   );

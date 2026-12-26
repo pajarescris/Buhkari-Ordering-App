@@ -1007,6 +1007,10 @@ export interface MarketplaceStore {
   additionalDocsNote: string;
   approvedAt?: TimestampLike;
   approvedByAdminUid?: string;
+  tutorialCompleted?: boolean;
+  tutorialCompletedAt?: TimestampLike;
+  tutorialVersion?: string;
+  tutorialLastStep?: number;
   createdAt: TimestampLike;
   updatedAt: TimestampLike;
 }

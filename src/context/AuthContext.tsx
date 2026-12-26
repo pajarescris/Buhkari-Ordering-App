@@ -34,6 +34,11 @@ import {
 } from '../lib/firebase';
 import { apiRequest, isNativeBundledApp } from '../lib/api';
 import {
+  applyFirebaseAuthPersistence,
+  resolveLoginPersistenceMode,
+  type CustomerAuthPersistenceMode,
+} from '../lib/customerPersistence';
+import {
   linkRiderAuthUidInFirestore,
   subscribeToOwnRiderApplications,
   subscribeToOwnRiderProfile,
@@ -77,6 +82,11 @@ export interface ManualSignupInput {
   rememberMe?: boolean;
 }
 
+export interface GoogleSignInResult {
+  signedIn: boolean;
+  isNewUser: boolean;
+}
+
 interface AuthContextValue {
   user: User | null;
   profile: UserProfile | null;
@@ -100,9 +110,10 @@ interface AuthContextValue {
   loading: boolean;
   startupPhase: 'initializing' | 'connecting' | 'ready';
   authError: string | null;
-  signInWithGoogle: () => Promise<void>;
+  signInWithGoogle: (options?: { rememberMe?: boolean }) => Promise<GoogleSignInResult>;
   registerWithEmailPassword: (input: ManualSignupInput) => Promise<void>;
   signInWithEmailPassword: (email: string, password: string, rememberMe: boolean) => Promise<void>;
+  setCustomerAuthPersistence: (mode: CustomerAuthPersistenceMode) => Promise<void>;
   sendPasswordReset: (email: string) => Promise<void>;
   requestEmailChange: (newEmail: string, currentPassword: string) => Promise<void>;
   linkEmailPasswordToLegacyAccount: (
@@ -503,11 +514,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [user?.uid]);
 
-  const signInWithGoogle = async () => {
+  const signInWithGoogle = async (options?: {
+    rememberMe?: boolean;
+  }): Promise<GoogleSignInResult> => {
     setAuthError(null);
+    const shouldRemember =
+      options &&
+      typeof options === 'object' &&
+      'rememberMe' in options &&
+      typeof options.rememberMe === 'boolean'
+        ? options.rememberMe
+        : true;
     try {
+      await applyFirebaseAuthPersistence(auth, resolveLoginPersistenceMode(shouldRemember));
+
       if (Capacitor.isNativePlatform()) {
-        await setPersistence(auth, browserLocalPersistence);
         await ensureNativeSocialAuthInitialized();
         const response = await SocialLogin.login({
           provider: 'google',
@@ -522,7 +543,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         const credential = GoogleAuthProvider.credential(idToken);
         const nativeCred = await signInWithCredential(auth, credential);
-        if (getAdditionalUserInfo(nativeCred)?.isNewUser) {
+        const isNewUser = Boolean(getAdditionalUserInfo(nativeCred)?.isNewUser);
+        if (isNewUser) {
           const fsSync = await syncCustomerProfileToFirestore({
             uid: nativeCred.user.uid,
             displayName: nativeCred.user.displayName || 'Customer',
@@ -537,10 +559,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               : prev
           );
         }
-        return;
+        return { signedIn: true, isNewUser };
       }
       const popupCred = await signInWithPopup(auth, googleProvider);
-      if (getAdditionalUserInfo(popupCred)?.isNewUser) {
+      const isNewUser = Boolean(getAdditionalUserInfo(popupCred)?.isNewUser);
+      if (isNewUser) {
         const fsSync = await syncCustomerProfileToFirestore({
           uid: popupCred.user.uid,
           displayName: popupCred.user.displayName || 'Customer',
@@ -555,6 +578,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             : prev
         );
       }
+      return { signedIn: true, isNewUser };
     } catch (err) {
       const errCode =
         typeof err === 'object' && err !== null && 'code' in err
@@ -565,7 +589,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (errCode === 'USER_CANCELLED' || lower.includes('cancel')) {
         setAuthError('Sign-in was cancelled before completion.');
-        return;
+        return { signedIn: false, isNewUser: false };
       }
       if (
         Capacitor.isNativePlatform() &&
@@ -582,9 +606,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setAuthError(
           'Google Sign-In inside the Android APK requires registering this APK package name and SHA-1 fingerprint (shown in your GitHub Actions build summary) in Firebase Console, or you can sign in with Email & Password below.'
         );
-        return;
+        return { signedIn: false, isNewUser: false };
       }
       setAuthError(formatUserFriendlyError(err));
+      return { signedIn: false, isNewUser: false };
     }
   };
 
@@ -755,10 +780,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       try {
-        await setPersistence(
-          auth,
-          rememberMe ? browserLocalPersistence : browserSessionPersistence
-        );
+        await applyFirebaseAuthPersistence(auth, resolveLoginPersistenceMode(rememberMe));
         await signInWithEmailAndPassword(auth, cleanEmail, password);
       } catch (err) {
         const friendly = formatUserFriendlyError(err);
@@ -768,6 +790,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     },
     []
   );
+
+  const setCustomerAuthPersistence = useCallback(async (mode: CustomerAuthPersistenceMode) => {
+    await applyFirebaseAuthPersistence(auth, mode);
+  }, []);
 
   const sendPasswordReset = useCallback(async (email: string) => {
     setAuthError(null);
@@ -1109,6 +1135,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         signInWithGoogle,
         registerWithEmailPassword,
         signInWithEmailPassword,
+        setCustomerAuthPersistence,
         sendPasswordReset,
         requestEmailChange,
         linkEmailPasswordToLegacyAccount,

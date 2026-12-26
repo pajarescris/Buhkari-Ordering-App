@@ -15,16 +15,25 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { BRAND_LOGO_URL } from '../lib/catalog';
+import {
+  resolveGoogleSignInPersistenceMode,
+  resolveInitialRegistrationPersistenceMode,
+} from '../lib/customerPersistence';
 import { formatPhoneDisplay, isValidEmailAddress, normalizePhoneToE164 } from '../lib/firebase';
 import { FIELD_LIMITS } from '../types';
 
 export type CustomerAuthMode = 'login' | 'signup' | 'forgot';
 
+export interface CustomerAuthSuccessInfo {
+  method: 'login' | 'signup' | 'google';
+  isNewRegistration: boolean;
+}
+
 export interface CustomerAuthModalProps {
   open: boolean;
   initialMode?: CustomerAuthMode;
   onClose: () => void;
-  onAuthenticated?: (mode: 'login' | 'signup' | 'google') => void;
+  onAuthenticated?: (result: CustomerAuthSuccessInfo) => void;
   contextMessage?: string;
 }
 
@@ -79,10 +88,12 @@ export function CustomerAuthModal({
   // Sync mode & clear stale errors ONLY when the modal transitions between closed and open
   const wasOpenRef = useRef(false);
   const authNotifiedRef = useRef(false);
+  const lastAuthWasNewRegistrationRef = useRef(false);
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       wasOpenRef.current = true;
       authNotifiedRef.current = false;
+      lastAuthWasNewRegistrationRef.current = false;
       setMode(initialMode);
       setLocalError(null);
       setResetSentTo(null);
@@ -90,6 +101,7 @@ export function CustomerAuthModal({
     } else if (!open && wasOpenRef.current) {
       wasOpenRef.current = false;
       authNotifiedRef.current = false;
+      lastAuthWasNewRegistrationRef.current = false;
       setLoginPassword('');
       setSignupPassword('');
       setConfirmPassword('');
@@ -105,12 +117,15 @@ export function CustomerAuthModal({
 
   // Automatically close once authentication AND account registration finish cleanly
   useEffect(() => {
-    if (open && user && !submitting && !authNotifiedRef.current) {
+    if (open && user && !submitting && !signingInGoogle && !authNotifiedRef.current) {
       authNotifiedRef.current = true;
-      onAuthenticated?.(lastSubmittedMethod);
+      onAuthenticated?.({
+        method: lastSubmittedMethod,
+        isNewRegistration: lastAuthWasNewRegistrationRef.current,
+      });
       onClose();
     }
-  }, [open, user, submitting, lastSubmittedMethod, onAuthenticated, onClose]);
+  }, [open, user, submitting, signingInGoogle, lastSubmittedMethod, onAuthenticated, onClose]);
 
   if (!open) return null;
 
@@ -142,6 +157,7 @@ export function CustomerAuthModal({
       return;
     }
 
+    lastAuthWasNewRegistrationRef.current = false;
     setLastSubmittedMethod('login');
     setSubmitting(true);
     try {
@@ -187,17 +203,21 @@ export function CustomerAuthModal({
       return;
     }
 
+    lastAuthWasNewRegistrationRef.current = true;
     setLastSubmittedMethod('signup');
     setSubmitting(true);
     try {
+      // Start newly registered accounts in session-only persistence until the user chooses
+      // "Yes, Stay Signed In" or "No, Not Now" in the post-registration confirmation dialog.
       await registerWithEmailPassword({
         fullName: cleanName,
         mobileNumber: canonicalMobile,
         email: cleanEmail,
         password: signupPassword,
-        rememberMe: true,
+        rememberMe: resolveInitialRegistrationPersistenceMode() === 'local',
       });
     } catch (err) {
+      lastAuthWasNewRegistrationRef.current = false;
       setLocalError(
         err instanceof Error ? err.message : 'Unable to create your account right now.'
       );
@@ -234,10 +254,17 @@ export function CustomerAuthModal({
   const handleGoogleSignIn = async () => {
     setLocalError(null);
     clearAuthError();
+    lastAuthWasNewRegistrationRef.current = false;
     setLastSubmittedMethod('google');
     setSigningInGoogle(true);
     try {
-      await signInWithGoogle();
+      const targetPersistenceMode = resolveGoogleSignInPersistenceMode({ mode, rememberMe });
+      const result = await signInWithGoogle({
+        rememberMe: targetPersistenceMode === 'local',
+      });
+      if (result.signedIn) {
+        lastAuthWasNewRegistrationRef.current = mode === 'signup' || result.isNewUser;
+      }
     } finally {
       setSigningInGoogle(false);
     }
@@ -398,12 +425,13 @@ export function CustomerAuthModal({
               <div className="flex items-center justify-between gap-2 pt-0.5">
                 <label className="inline-flex items-center gap-2 text-xs text-zinc-700 cursor-pointer select-none min-h-[36px]">
                   <input
+                    id="login-remember-me-checkbox"
                     type="checkbox"
                     checked={rememberMe}
                     onChange={(e) => setRememberMe(e.target.checked)}
                     className="w-4 h-4 rounded border-zinc-300 accent-[#991B1B]"
                   />
-                  <span>Keep me signed in</span>
+                  <span>Remember Me</span>
                 </label>
                 <button
                   type="button"

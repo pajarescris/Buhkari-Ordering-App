@@ -1366,6 +1366,7 @@
         "coverPhotoUrl": { "type": "string", "maxLength": 500 },
         "businessPermitUrl": { "type": "string", "maxLength": 500 },
         "operatingHours": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "pickupInstructions": { "type": "string", "maxLength": 240 },
         "approvalStatus": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED", "SUSPENDED", "INACTIVE"] },
         "isActive": { "type": "boolean" },
         "isOpen": { "type": "boolean" },
@@ -1380,6 +1381,10 @@
         "additionalDocsNote": { "type": "string", "maxLength": 300 },
         "approvedAt": { "type": "string", "format": "date-time" },
         "approvedByAdminUid": { "type": "string", "maxLength": 128 },
+        "tutorialCompleted": { "type": "boolean" },
+        "tutorialCompletedAt": { "type": "string", "format": "date-time" },
+        "tutorialVersion": { "type": "string", "maxLength": 32 },
+        "tutorialLastStep": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

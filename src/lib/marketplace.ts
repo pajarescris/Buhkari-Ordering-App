@@ -107,6 +107,13 @@ export function normalizeFirestoreStore(
     additionalDocsNote: String(raw.additionalDocsNote || ''),
     approvedAt: (raw.approvedAt as MarketplaceStore['approvedAt']) ?? null,
     approvedByAdminUid: String(raw.approvedByAdminUid || ''),
+    tutorialCompleted: raw.tutorialCompleted === true,
+    tutorialCompletedAt: (raw.tutorialCompletedAt as MarketplaceStore['tutorialCompletedAt']) ?? null,
+    tutorialVersion: typeof raw.tutorialVersion === 'string' ? raw.tutorialVersion : '',
+    tutorialLastStep:
+      typeof raw.tutorialLastStep === 'number' && Number.isFinite(raw.tutorialLastStep)
+        ? Math.max(0, Math.min(9, Math.trunc(raw.tutorialLastStep)))
+        : 0,
     createdAt: (raw.createdAt as MarketplaceStore['createdAt']) ?? null,
     updatedAt: (raw.updatedAt as MarketplaceStore['updatedAt']) ?? null,
   };

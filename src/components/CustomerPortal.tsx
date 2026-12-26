@@ -204,7 +204,9 @@ import {
   CustomerAuthModal,
   type CustomerAuthMode,
 } from './CustomerAuthModal';
+import { CustomerStaySignedInModal } from './CustomerStaySignedInModal';
 import { CustomerWelcomeModal } from './CustomerWelcomeModal';
+import { shouldShowStaySignedInPrompt } from '../lib/customerPersistence';
 import { PWAInstallButton } from './PWAInstallButton';
 import { MarketplaceHome } from './MarketplaceHome';
 import { StorefrontPage } from './StorefrontPage';
@@ -286,6 +288,7 @@ export function CustomerPortal({
     authError,
     clearAuthError,
     signInWithGoogle,
+    setCustomerAuthPersistence,
     signOut,
     updateProfileContact,
     acknowledgeWelcomeMessage,
@@ -621,6 +624,7 @@ export function CustomerPortal({
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<CustomerAuthMode>('login');
   const [authModalContext, setAuthModalContext] = useState<string | undefined>(undefined);
+  const [showStaySignedInModal, setShowStaySignedInModal] = useState(false);
 
   const openCustomerSignIn = useCallback(
     (context?: string, mode: CustomerAuthMode = 'login') => {
@@ -631,6 +635,21 @@ export function CustomerPortal({
     },
     []
   );
+
+  const handleDirectGoogleSignIn = useCallback(async () => {
+    const res = await signInWithGoogle({ rememberMe: true });
+    if (
+      res.signedIn &&
+      shouldShowStaySignedInPrompt({
+        isNewRegistration: res.isNewUser,
+        isAdmin,
+        isRider,
+      })
+    ) {
+      await setCustomerAuthPersistence('session').catch(() => undefined);
+      setShowStaySignedInModal(true);
+    }
+  }, [signInWithGoogle, isAdmin, isRider, setCustomerAuthPersistence]);
 
   // Real-time Messaging, Notifications, Promotions, Announcements & Settings state
   const [conversation, setConversation] = useState<Conversation | null>(null);
@@ -1494,6 +1513,11 @@ export function CustomerPortal({
         setCancelOrderTarget(null);
         setCancelOrderReason('');
       }
+      return true;
+    }
+    if (showStaySignedInModal) {
+      void setCustomerAuthPersistence('session').catch(() => undefined);
+      setShowStaySignedInModal(false);
       return true;
     }
     if (showAuthModal) {
@@ -3084,7 +3108,13 @@ export function CustomerPortal({
     if (signingOut) return;
     setSigningOut(true);
     try {
+      setShowStaySignedInModal(false);
+      setShowAuthModal(false);
       await signOut();
+      setSelectedOrderId(null);
+      setActiveStoreChatTarget(null);
+      setActiveStorefrontId(null);
+      showToast('Signed Out', 'You have been signed out safely. Sign in again anytime.', 'info');
     } catch (err) {
       showToast('Could not sign out', formatUserFriendlyError(err), 'error');
     } finally {
@@ -5138,7 +5168,7 @@ export function CustomerPortal({
                           </button>
                           <button
                             type="button"
-                            onClick={signInWithGoogle}
+                            onClick={() => void handleDirectGoogleSignIn()}
                             className="min-h-[48px] px-5 py-3 rounded-xl bg-[#141416] text-white text-sm font-semibold hover:bg-zinc-800 transition-colors"
                           >
                             Continue with Google
@@ -5745,7 +5775,7 @@ export function CustomerPortal({
                   </button>
                   <button
                     type="button"
-                    onClick={signInWithGoogle}
+                    onClick={() => void handleDirectGoogleSignIn()}
                     className="min-h-[48px] px-6 py-3 rounded-xl bg-[#141416] text-white text-sm font-semibold hover:bg-zinc-800 transition-colors"
                   >
                     Continue with Google
@@ -5977,7 +6007,7 @@ export function CustomerPortal({
                   </button>
                   <button
                     type="button"
-                    onClick={signInWithGoogle}
+                    onClick={() => void handleDirectGoogleSignIn()}
                     className="min-h-[48px] px-6 py-3 rounded-xl bg-[#141416] text-white text-sm font-semibold hover:bg-zinc-800 transition-colors"
                   >
                     Continue with Google
@@ -6050,7 +6080,7 @@ export function CustomerPortal({
                   </button>
                   <button
                     type="button"
-                    onClick={signInWithGoogle}
+                    onClick={() => void handleDirectGoogleSignIn()}
                     className="min-h-[48px] px-6 py-3 rounded-xl bg-[#141416] text-white text-sm font-semibold hover:bg-zinc-800 transition-colors"
                   >
                     Continue with Google
@@ -6119,7 +6149,7 @@ export function CustomerPortal({
                   </button>
                   <button
                     type="button"
-                    onClick={signInWithGoogle}
+                    onClick={() => void handleDirectGoogleSignIn()}
                     className="min-h-[48px] px-6 py-3 rounded-xl bg-[#141416] text-white text-sm font-semibold hover:bg-zinc-800 transition-colors"
                   >
                     Continue with Google
@@ -7209,7 +7239,46 @@ export function CustomerPortal({
         open={showAuthModal}
         initialMode={authModalMode}
         onClose={() => setShowAuthModal(false)}
+        onAuthenticated={({ isNewRegistration }) => {
+          if (
+            shouldShowStaySignedInPrompt({
+              isNewRegistration,
+              isAdmin,
+              isRider,
+            })
+          ) {
+            setShowStaySignedInModal(true);
+          }
+        }}
         contextMessage={authModalContext}
+      />
+
+      {/* Post-Registration "Save Login for Next Time?" Confirmation Modal */}
+      <CustomerStaySignedInModal
+        open={Boolean(user && !isAdmin && !isRider && !showAuthModal && showStaySignedInModal)}
+        onStaySignedIn={async () => {
+          await setCustomerAuthPersistence('local');
+          setShowStaySignedInModal(false);
+          setActiveStorefrontId(null);
+          setActiveTab('menu');
+          if (typeof window !== 'undefined') {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+          showToast(
+            'Stay Signed In Enabled',
+            'You will stay signed in on this device across app restarts.',
+            'success'
+          );
+        }}
+        onSessionOnly={async () => {
+          await setCustomerAuthPersistence('session');
+          setShowStaySignedInModal(false);
+          setActiveStorefrontId(null);
+          setActiveTab('menu');
+          if (typeof window !== 'undefined') {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        }}
       />
 
       {/* One-Time Post-Registration Customer Welcome Modal (synced via Firestore welcome_message_shown) */}
@@ -7220,7 +7289,8 @@ export function CustomerPortal({
             profile.welcome_message_shown === false &&
             !isAdmin &&
             !isRider &&
-            !showAuthModal
+            !showAuthModal &&
+            !showStaySignedInModal
         )}
         customerName={profile?.displayName || user?.displayName}
         onStartOrdering={async () => {

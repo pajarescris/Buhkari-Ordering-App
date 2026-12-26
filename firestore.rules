@@ -23,16 +23,13 @@ service cloud.firestore {
     function upNow() { return incoming().updatedAt == request.time; }
     function crNow() { return incoming().createdAt == request.time; }
     function crSame() { return incoming().createdAt == existing().createdAt; }
-    function sameOpt(d, p, k) { return d.get(k, null) == p.get(k, null); }
     function optStr(d, k, m) { return !(k in d) || (d[k] is string && d[k].size() <= m); }
     function optNum(d, k, m) { return !(k in d) || (d[k] is number && d[k] >= 0 && d[k] <= m); }
     function optBool(d, k) { return !(k in d) || d[k] is bool; }
     function optTs(d, k) { return !(k in d) || d[k] == null || d[k] is timestamp; }
     function optReqTs(d, k) { return !(k in d) || d[k] is timestamp; }
-    function optLat(d) { return !('latitude' in d) || d.latitude == null || (d.latitude is number && d.latitude >= -90 && d.latitude <= 90); }
-    function optLng(d) { return !('longitude' in d) || d.longitude == null || (d.longitude is number && d.longitude >= -180 && d.longitude <= 180); }
     function inBailenGps(lat, lng) { return lat is number && lng is number && lat >= 14.1314 && lat <= 14.238 && lng >= 120.7717 && lng <= 120.8392; }
-    function optBailenGps(d) { return (!('latitude' in d) || d.latitude == null || !('longitude' in d) || d.longitude == null) ? (optLat(d) && optLng(d)) : inBailenGps(d.latitude, d.longitude); }
+    function optBailenGps(d) { let lat = d.get('latitude', null); let lng = d.get('longitude', null); return (lat == null || lng == null) ? ((lat == null || (lat is number && lat >= -90 && lat <= 90)) && (lng == null || (lng is number && lng >= -180 && lng <= 180))) : inBailenGps(lat, lng); }
 
 
     function isVerifiedEmailSignedIn() {
@@ -94,6 +91,10 @@ service cloud.firestore {
     // explicitly specifies mode == 'official_launch'.
     function isOfficialLaunchMode() {
       return get(/databases/$(database)/documents/platformSettings/launch).data.mode == 'official_launch';
+    }
+
+    function isPreLaunchCleanupAdmin() {
+      return isBootstrappedAdmin() && !isOfficialLaunchMode();
     }
 
     function isOwner(userId) {
@@ -606,10 +607,6 @@ service cloud.firestore {
           featuredId,
           getAfter(/databases/$(database)/documents/featuredDishSubscriptions/$(data.activeSubscriptionId)).data
         );
-    }
-
-    function isStr(val, maxLen) {
-      return val is string && val.size() <= maxLen;
     }
 
     function isStringBetween(val, minLen, maxLen) {
@@ -1539,6 +1536,7 @@ service cloud.firestore {
           'approvalStatus', 'isActive', 'isOpen', 'temporaryClosure', 'temporaryClosureReason',
           'isFeatured', 'featuredActive', 'featuredPriority', 'ratingAverage', 'ratingCount',
           'rejectionReason', 'additionalDocsNote', 'approvedAt', 'approvedByAdminUid',
+          'tutorialCompleted', 'tutorialCompletedAt', 'tutorialVersion', 'tutorialLastStep',
           'createdAt', 'updatedAt'
         ]) &&
         data.storeId == storeId &&
@@ -1551,6 +1549,10 @@ service cloud.firestore {
         data.approvalStatus in ['PENDING', 'APPROVED', 'REJECTED', 'SUSPENDED', 'INACTIVE'] &&
         data.isActive is bool && data.isOpen is bool && data.temporaryClosure is bool &&
         data.isFeatured is bool && data.featuredActive is bool &&
+        optBool(data, 'tutorialCompleted') &&
+        optTs(data, 'tutorialCompletedAt') &&
+        optStr(data, 'tutorialVersion', 32) &&
+        optNum(data, 'tutorialLastStep', 9) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -2465,8 +2467,8 @@ service cloud.firestore {
               )
         );
 
-      // Financial audit trail: orders cannot be deleted
-      allow delete: if false;
+      // Financial audit trail: orders cannot be deleted during launch
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 7. Customer Support Conversations (Strict 1-to-1 Customer & Admin Privacy)
@@ -2536,7 +2538,7 @@ service cloud.firestore {
                 )
               )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 8. Customer Messages (Private Real-Time Chat Messages with Atomic Conversation Sync)
@@ -2587,7 +2589,7 @@ service cloud.firestore {
                 )
               )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 9. Customer Notification Inbox (Private Per-Customer Alerts)
@@ -2939,7 +2941,7 @@ service cloud.firestore {
                 incoming().sellerUid == existing().sellerUid
               )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 18D. Seller-to-Admin Direct Support Messages (Approved Store Owner + Admin Only)
@@ -2980,22 +2982,21 @@ service cloud.firestore {
           (existing().senderRole == 'seller' && isAdmin()) ||
           (existing().senderRole == 'admin' && existing().sellerUid == request.auth.uid)
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
-    // 19. Atomic Receipt Number Counter (Admin-Only Monotonic Increment, No Reset/Delete)
+    // 19. Atomic Receipt Number Counter (Admin-Only Monotonic Increment; Resettable Before Launch Only)
     match /receipt_counters/{counterId} {
-      allow get: if isValidId(counterId) && isAdmin();
-      allow list, delete: if false;
+      allow get: if isAdmin();
+      allow list: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
       allow create, update: if isOfficialLaunchMode() &&
         isAdmin() &&
-        isValidId(counterId) &&
         isValidReceiptCounter(incoming(), counterId) &&
         upNow() &&
         (resource == null
           ? incoming().lastSequence == 1
           : (
-              incoming().counterId == existing().counterId &&
               incoming().lastSequence == existing().lastSequence + 1 &&
               onlyChanged(['lastSequence', 'updatedAt'])
             )
@@ -3036,7 +3037,7 @@ service cloud.firestore {
                 onlyChanged(['printCount', 'lastPrintedAtMs', 'updatedAt'])
               )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 21. Customer FCM Device Tokens (Owner-Only Multi-Device Background Push Registration)
@@ -3123,19 +3124,15 @@ service cloud.firestore {
                         existing().ownerUid == request.auth.uid &&
                         existing().approvalStatus == 'APPROVED' &&
                         existing().isActive == true &&
-                        incoming().approvalStatus == existing().approvalStatus &&
-                        incoming().isActive == existing().isActive &&
-                        incoming().isFeatured == existing().isFeatured &&
-                        incoming().featuredActive == existing().featuredActive &&
-                        incoming().featuredPriority == existing().featuredPriority &&
-                        incoming().ratingAverage == existing().ratingAverage &&
-                        incoming().ratingCount == existing().ratingCount &&
+                        (!existing().get('tutorialCompleted', false) || incoming().get('tutorialCompleted', false)) &&
+                        (!incoming().get('tutorialCompleted', false) || existing().get('tutorialCompleted', false) || incoming().get('tutorialCompletedAt', null) == request.time) &&
                         onlyChanged([
                           'name', 'description', 'category', 'specialties',
                           'barangay', 'streetAddress', 'completeAddress',
                           'latitude', 'longitude', 'mapAddress', 'pickupInstructions',
                           'ownerPhone', 'logoUrl', 'coverPhotoUrl', 'operatingHours',
                           'isOpen', 'temporaryClosure', 'temporaryClosureReason',
+                          'tutorialCompleted', 'tutorialCompletedAt', 'tutorialVersion', 'tutorialLastStep',
                           'updatedAt'
                         ])
                       ) ||
@@ -3423,7 +3420,7 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 29. Customer-to-Seller Conversations (Strict Participant & Approved-Store Privacy)
@@ -3523,7 +3520,7 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 30. Customer-to-Seller Messages (Atomic, Immutable Content, Strict Delivery & Read Receipts)
@@ -3592,7 +3589,7 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 31. Message Participants (Explicit Participant Membership & Unread Tracking)
@@ -3644,7 +3641,7 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 32. Seller Wallets (Admin Governance + Atomic Idempotent Rider COD Credit; Sellers Read Own Only)
@@ -3658,67 +3655,63 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.sellerUid == request.auth.uid
       );
-      allow create, update: if isValidId(sellerUid) &&
+      allow create: if isValidId(sellerUid) &&
         isValidSellerWallet(incoming(), sellerUid) &&
         upNow() &&
-        (
-          resource == null
-            ? crNow()
-            : (incoming().sellerUid == existing().sellerUid && crSame())
-        ) && (
+        crNow() && (
+          isAdmin()
+            ? (isZeroBalanceWallet(incoming()) || isOfficialLaunchMode())
+            : (isOfficialLaunchMode() && isAtomicRiderWalletCredit(incoming(), incoming(), sellerUid, true))
+        );
+      allow update: if isValidId(sellerUid) &&
+        isValidSellerWallet(incoming(), sellerUid) &&
+        upNow() &&
+        incoming().sellerUid == existing().sellerUid &&
+        crSame() && (
           isAdmin()
             ? (
-                (resource == null
-                  ? isZeroBalanceWallet(incoming())
-                  : onlyChanged([
-                      'walletStatus', 'suspensionReason', 'storeName', 'sellerName', 'sellerEmail', 'updatedAt'
-                    ])
-                ) ||
-                isOfficialLaunchMode()
+                onlyChanged([
+                  'walletStatus', 'suspensionReason', 'storeName', 'sellerName', 'sellerEmail', 'updatedAt'
+                ]) ||
+                isOfficialLaunchMode() ||
+                isPreLaunchCleanupAdmin()
               )
             : (
                 isOfficialLaunchMode() && (
                   (
-                    (
-                      resource == null ||
-                      onlyChanged([
-                        'availableBalance', 'totalEarnings', 'totalCommissionPaid',
-                        'lastTransactionId', 'updatedAt'
-                      ])
-                    ) &&
-                    isAtomicRiderWalletCredit(incoming(), resource == null ? incoming() : existing(), sellerUid, resource == null)
+                    onlyChanged([
+                      'availableBalance', 'totalEarnings', 'totalCommissionPaid',
+                      'lastTransactionId', 'updatedAt'
+                    ]) &&
+                    isAtomicRiderWalletCredit(incoming(), existing(), sellerUid, false)
                   ) ||
                   (
-                    resource != null && (
-                      (
-                        onlyChanged([
-                          'topUpBalance', 'totalPromoSpent', 'lastTransactionId', 'updatedAt'
-                        ]) &&
-                        isAtomicSellerFeaturedFeeDebit(incoming(), existing(), sellerUid)
-                      ) ||
-                      (
-                        onlyChanged([
-                          'availableBalance', 'topUpBalance', 'lastTransactionId', 'updatedAt'
-                        ]) &&
-                        isAtomicSellerEarningToTopUpTransfer(incoming(), existing(), sellerUid)
-                      ) ||
-                      (
-                        isOwner(sellerUid) &&
-                        onlyChanged([
-                          'availableBalance', 'reservedPromoBalance', 'lastTransactionId', 'updatedAt'
-                        ]) &&
-                        incoming().lastTransactionId.matches('^pship_(res|rev)_[a-zA-Z0-9_-]+$') &&
-                        incoming().availableBalance >= 0
-                      ) ||
-                      (
-                        (isActiveRider() || isOwner(sellerUid)) &&
-                        onlyChanged([
-                          'reservedPromoBalance', 'totalPromoShippingSpent', 'lastTransactionId', 'updatedAt'
-                        ]) &&
-                        incoming().lastTransactionId.matches('^pship_set_[a-zA-Z0-9_-]+$') &&
-                        incoming().get('reservedPromoBalance', 0) >= 0
-                      )
-                    )
+                    onlyChanged([
+                      'topUpBalance', 'totalPromoSpent', 'lastTransactionId', 'updatedAt'
+                    ]) &&
+                    isAtomicSellerFeaturedFeeDebit(incoming(), existing(), sellerUid)
+                  ) ||
+                  (
+                    onlyChanged([
+                      'availableBalance', 'topUpBalance', 'lastTransactionId', 'updatedAt'
+                    ]) &&
+                    isAtomicSellerEarningToTopUpTransfer(incoming(), existing(), sellerUid)
+                  ) ||
+                  (
+                    isOwner(sellerUid) &&
+                    onlyChanged([
+                      'availableBalance', 'reservedPromoBalance', 'lastTransactionId', 'updatedAt'
+                    ]) &&
+                    incoming().lastTransactionId.matches('^pship_(res|rev)_[a-zA-Z0-9_-]+$') &&
+                    incoming().availableBalance >= 0
+                  ) ||
+                  (
+                    (isActiveRider() || isOwner(sellerUid)) &&
+                    onlyChanged([
+                      'reservedPromoBalance', 'totalPromoShippingSpent', 'lastTransactionId', 'updatedAt'
+                    ]) &&
+                    incoming().lastTransactionId.matches('^pship_set_[a-zA-Z0-9_-]+$') &&
+                    incoming().get('reservedPromoBalance', 0) >= 0
                   )
                 )
               )
@@ -3834,7 +3827,8 @@ service cloud.firestore {
           isAdmin() ||
           isValidRiderWalletTransactionCreate(incoming(), transactionId)
         );
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 35. Seller Withdrawal Requests (Seller Pending Create Only; Strict Admin Two-Stage Governance)
@@ -3873,7 +3867,7 @@ service cloud.firestore {
                 canSellerCreateVerifiedWithdrawal(request.auth.uid, incoming())
               )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 36. Platform Wallet Configuration (Commission % & Withdrawal Limits)
@@ -3890,14 +3884,15 @@ service cloud.firestore {
 
     // 37. Immutable Wallet Admin Audit Logs
     match /walletAuditLogs/{logId} {
-      allow get: if isValidId(logId) && isAdmin();
+      allow get: if isAdmin();
       allow list: if isBootstrappedAdmin();
       allow create: if isAdmin() &&
         isValidId(logId) &&
         isValidWalletAuditLog(incoming(), logId) &&
         incoming().adminUid == request.auth.uid &&
         crNow();
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 38. Per-Seller Commission Configuration (Strictly Admin-Writable; Sellers Read Own Only)
@@ -3940,7 +3935,8 @@ service cloud.firestore {
           isAdmin() ||
           isValidRiderCommissionTransactionCreate(incoming(), commissionId)
         );
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 40. Featured Menu Settings (Admin-Configurable Paid Slot Price & Limits; Public Read)
@@ -4091,7 +4087,7 @@ service cloud.firestore {
                     )
               )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 43. Immutable Featured Menu Payment History (Admin + Owner Seller Read; Atomic Seller Create Only)
@@ -4113,7 +4109,8 @@ service cloud.firestore {
           isValidSellerFeaturedPaymentCreate(incoming(), paymentId) ||
           isAdmin()
         );
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 44. Official Admin GCash Payment Settings (Verified Signed-In Read; Admin-Only Write)
@@ -4181,12 +4178,12 @@ service cloud.firestore {
                 isApprovedActiveStoreOwner(incoming().storeId)
               )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 46. Immutable Wallet Balance Reconciliation Reports (Admin-Only Read & Create)
     match /walletReconciliationReports/{reportId} {
-      allow get: if isValidId(reportId) && isAdmin();
+      allow get: if isAdmin();
       allow list: if isBootstrappedAdmin();
       allow create: if isAdmin() &&
         isValidId(reportId) &&
@@ -4195,7 +4192,8 @@ service cloud.firestore {
         incoming().status in ['healthy', 'discrepancies_found'] &&
         incoming().discrepancies is list &&
         crNow();
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 47. Immutable Wallet Security & Fraud Audit Logs (Admin Read; Append-Only Create)
@@ -4238,7 +4236,8 @@ service cloud.firestore {
           isAdmin() ||
           isValidRiderFeeCreateByRider(incoming(), transactionId)
         );
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 50. Connectivity test probe (read-only non-existent doc check)
@@ -4326,57 +4325,55 @@ service cloud.firestore {
         resource.data.isActive == true ||
         (isVerifiedSignedIn() && resource.data.ownerUid == request.auth.uid);
 
-      allow create: if isVerifiedSignedIn() &&
+      allow create, update: if isVerifiedSignedIn() &&
         promoId.matches('^[A-Z0-9_-]{3,32}$') &&
-        incoming().promoId == promoId &&
-        incoming().code == promoId &&
-        incoming().usedCount == 0 &&
-        incoming().discountType in ['fixed', 'percentage', 'free_shipping'] &&
-        incoming().scope in ['platform', 'store', 'dish'] &&
-        incoming().fundingSource in ['platform', 'seller'] &&
-        incoming().ownerRole in ['admin', 'seller'] &&
-        crNow() &&
-        upNow() &&
-        (
-          isAdmin() ||
-          (
-            incoming().ownerRole == 'seller' &&
-            incoming().fundingSource == 'seller' &&
-            incoming().scope in ['store', 'dish'] &&
-            incoming().ownerUid == request.auth.uid &&
-            incoming().storeId is string &&
-            isApprovedActiveStoreOwner(incoming().storeId)
-          )
-        );
-
-      allow update: if isVerifiedSignedIn() &&
-        promoId.matches('^[A-Z0-9_-]{3,32}$') &&
-        upNow() &&
-        (
-          isAdmin() ||
-          (
-            existing().ownerRole == 'seller' &&
-            existing().ownerUid == request.auth.uid &&
-            incoming().ownerUid == existing().ownerUid &&
-            incoming().storeId == existing().storeId &&
-            incoming().fundingSource == 'seller' &&
-            incoming().ownerRole == 'seller' &&
-            incoming().scope in ['store', 'dish'] &&
-            incoming().usedCount == existing().usedCount &&
-            incoming().totalDiscountGranted == existing().totalDiscountGranted &&
-            incoming().totalShippingDiscountGranted == existing().totalShippingDiscountGranted
-          ) ||
-          (
-            // Customer atomic redemption counter increment only (+1 per order)
-            onlyChanged([
-              'usedCount', 'totalDiscountGranted', 'totalShippingDiscountGranted', 'updatedAt'
-            ]) &&
-            existing().isActive == true &&
-            existing().isPaused == false &&
-            incoming().usedCount == existing().usedCount + 1 &&
-            incoming().totalDiscountGranted >= existing().totalDiscountGranted &&
-            incoming().totalShippingDiscountGranted >= existing().totalShippingDiscountGranted
-          )
+        upNow() && (
+          resource == null
+            ? (
+                incoming().promoId == promoId &&
+                incoming().code == promoId &&
+                incoming().usedCount == 0 &&
+                incoming().discountType in ['fixed', 'percentage', 'free_shipping'] &&
+                incoming().scope in ['platform', 'store', 'dish'] &&
+                incoming().fundingSource in ['platform', 'seller'] &&
+                incoming().ownerRole in ['admin', 'seller'] &&
+                crNow() && (
+                  isAdmin() ||
+                  (
+                    incoming().ownerRole == 'seller' &&
+                    incoming().fundingSource == 'seller' &&
+                    incoming().scope in ['store', 'dish'] &&
+                    incoming().ownerUid == request.auth.uid &&
+                    incoming().storeId is string &&
+                    isApprovedActiveStoreOwner(incoming().storeId)
+                  )
+                )
+              )
+            : (
+                isAdmin() ||
+                (
+                  existing().ownerRole == 'seller' &&
+                  existing().ownerUid == request.auth.uid &&
+                  incoming().ownerUid == existing().ownerUid &&
+                  incoming().storeId == existing().storeId &&
+                  incoming().fundingSource == 'seller' &&
+                  incoming().ownerRole == 'seller' &&
+                  incoming().scope in ['store', 'dish'] &&
+                  incoming().usedCount == existing().usedCount &&
+                  incoming().totalDiscountGranted == existing().totalDiscountGranted &&
+                  incoming().totalShippingDiscountGranted == existing().totalShippingDiscountGranted
+                ) ||
+                (
+                  onlyChanged([
+                    'usedCount', 'totalDiscountGranted', 'totalShippingDiscountGranted', 'updatedAt'
+                  ]) &&
+                  existing().isActive == true &&
+                  existing().isPaused == false &&
+                  incoming().usedCount == existing().usedCount + 1 &&
+                  incoming().totalDiscountGranted >= existing().totalDiscountGranted &&
+                  incoming().totalShippingDiscountGranted >= existing().totalShippingDiscountGranted
+                )
+              )
         );
 
       allow delete: if isVerifiedSignedIn() &&
@@ -4399,32 +4396,34 @@ service cloud.firestore {
         resource.data.sellerUid == request.auth.uid ||
         resource.data.customerId == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
-        redemptionId.matches('^pr_[a-zA-Z0-9_-]+$') &&
-        incoming().redemptionId == redemptionId &&
-        incoming().customerId == request.auth.uid &&
-        incoming().status == 'active' &&
-        crNow() &&
-        upNow() &&
-        exists(/databases/$(database)/documents/promoCodes/$(incoming().promoId));
-      allow update: if isVerifiedSignedIn() &&
-        upNow() && (
-          isAdmin() ||
-          (
-            existing().sellerUid == request.auth.uid &&
-            onlyChanged([
-              'walletDeductionStatus', 'walletTransactionId', 'reversalTransactionId', 'status', 'updatedAt'
-            ])
-          ) ||
-          (
-            isActiveRider() &&
-            onlyChanged([
-              'walletDeductionStatus', 'updatedAt'
-            ]) &&
-            incoming().walletDeductionStatus == 'settled'
-          )
-        );
-      allow delete: if false;
+      allow create, update: if isVerifiedSignedIn() && upNow() && (
+        resource == null
+          ? (
+              redemptionId.matches('^pr_[a-zA-Z0-9_-]+$') &&
+              incoming().redemptionId == redemptionId &&
+              incoming().customerId == request.auth.uid &&
+              incoming().status == 'active' &&
+              crNow() &&
+              exists(/databases/$(database)/documents/promoCodes/$(incoming().promoId))
+            )
+          : (
+              isAdmin() ||
+              (
+                existing().sellerUid == request.auth.uid &&
+                onlyChanged([
+                  'walletDeductionStatus', 'walletTransactionId', 'reversalTransactionId', 'status', 'updatedAt'
+                ])
+              ) ||
+              (
+                isActiveRider() &&
+                onlyChanged([
+                  'walletDeductionStatus', 'updatedAt'
+                ]) &&
+                incoming().walletDeductionStatus == 'settled'
+              )
+            )
+      );
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 56. Per-Customer Promo Usage Tracker (Deterministic id {promoId}_{customerId})
@@ -4438,18 +4437,18 @@ service cloud.firestore {
         isBootstrappedAdmin() ||
         resource.data.customerId == request.auth.uid
       );
-      allow create: if isVerifiedSignedIn() &&
-        incoming().usageId == usageId &&
-        incoming().customerId == request.auth.uid &&
-        incoming().count == 1 &&
-        upNow();
-      allow update: if isVerifiedSignedIn() &&
-        existing().customerId == request.auth.uid &&
-        incoming().customerId == existing().customerId &&
-        incoming().promoId == existing().promoId &&
-        incoming().count == existing().count + 1 &&
-        upNow();
-      allow delete: if false;
+      allow create, update: if isVerifiedSignedIn() &&
+        upNow() &&
+        incoming().customerId == request.auth.uid && (
+          resource == null
+            ? (incoming().usageId == usageId && incoming().count == 1)
+            : (
+                existing().customerId == request.auth.uid &&
+                incoming().promoId == existing().promoId &&
+                incoming().count == existing().count + 1
+              )
+        );
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 57. Open Rider Dispatch Queue (Strictly PII-Free Pre-Acceptance, Atomic Winner Lock)
@@ -4481,7 +4480,7 @@ service cloud.firestore {
                 )
               )
         );
-      allow delete: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 58. Immutable Dispatch Event Audit Trail
@@ -4521,7 +4520,8 @@ service cloud.firestore {
             get(/databases/$(database)/documents/orders/$(incoming().orderId)).data.get('storeOwnerUid', '') == request.auth.uid
           )
         );
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isPreLaunchCleanupAdmin();
     }
 
     // 59. Admin Dispatch Alert Threshold Settings ('default')
@@ -4578,7 +4578,7 @@ service cloud.firestore {
         (resource != null && (existing().customerId == request.auth.uid || existing().riderAuthUid == request.auth.uid)) ||
         get(/databases/$(database)/documents/orders/$(orderId)).data.customerId == request.auth.uid
       ));
-      allow list: if false;
+      allow list: if isPreLaunchCleanupAdmin();
       allow create, update: if isValidId(orderId) &&
         hasCustomerEmailSignedIn() &&
         isValidLiveTrackingPoint(incoming(), orderId) &&
