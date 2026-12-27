@@ -15,7 +15,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { auth, db, firebaseConfig, handleFirestoreError, OperationType } from './firebase';
-import { assertOfficialLaunchModeClient } from './launchMode';
+import { assertOfficialLaunchModeClient, isOfficialLaunchModeClient } from './launchMode';
 import {
   BAILEN_MUNICIPALITY,
   BAILEN_PROVINCE,
@@ -1482,6 +1482,13 @@ export async function reconcileCustomerPlacedOrdersToFirestore(
     (ord) => ord?.id && !fsIds.has(ord.id) && normalizeOrderStatus(ord.orderStatus ?? ord.status) === 'placed'
   );
   if (missing.length === 0) {
+    return { syncedIds, failedIds };
+  }
+
+  // In Pre-Launch Mode, customer orders cannot be written to Firestore by design; skip
+  // background SQL reconciliation cleanly without throwing or logging console errors.
+  const isOfficialLaunch = await isOfficialLaunchModeClient();
+  if (!isOfficialLaunch) {
     return { syncedIds, failedIds };
   }
 

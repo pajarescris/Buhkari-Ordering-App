@@ -287,3 +287,21 @@ test('firestore.rules enforces !isOfficialLaunchMode() lock on isPreLaunchCleanu
   }
   assert.ok(rulesText.includes('allow delete: if isPreLaunchCleanupAdmin();'));
 });
+
+test('reconcileCustomerPlacedOrdersToFirestore and CustomerPortal skip reconciliation cleanly in Pre-Launch Mode', () => {
+  const ordersSyncText = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/ordersSync.ts'), 'utf8');
+  const customerPortalText = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/CustomerPortal.tsx'),
+    'utf8'
+  );
+
+  assert.ok(
+    ordersSyncText.includes('const isOfficialLaunch = await isOfficialLaunchModeClient();') &&
+      ordersSyncText.includes('if (!isOfficialLaunch) {\n    return { syncedIds, failedIds };\n  }'),
+    'reconcileCustomerPlacedOrdersToFirestore must short-circuit cleanly during Pre-Launch Mode'
+  );
+  assert.ok(
+    customerPortalText.includes('if (isPreLaunchMode) {\n      setOrderSyncWarning(null);\n      return;\n    }'),
+    'CustomerPortal runCustomerOrderReconcile must skip reconciliation during Pre-Launch Mode'
+  );
+});

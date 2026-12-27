@@ -247,13 +247,21 @@ export function StorefrontPage({
       </div>
 
       {/* Storefront Hero Banner */}
-      <div className="rounded-3xl overflow-hidden border border-zinc-200 bg-white shadow-sm">
-        <div className="relative h-44 sm:h-60 bg-zinc-900">
-          <FoodImage src={store.coverPhotoUrl} alt={store.name} aspectClass="w-full h-full" />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
-          <div className="absolute top-4 right-4">
+      <section
+        aria-label={`${store.name} header`}
+        className="rounded-3xl overflow-hidden border border-zinc-200 bg-white shadow-sm"
+      >
+        {/* Separate Fixed-Height Responsive Cover Photo Section */}
+        <div className="relative z-0 w-full h-44 sm:h-60 md:h-64 overflow-hidden bg-zinc-900">
+          <FoodImage
+            src={store.coverPhotoUrl}
+            alt={`${store.name} cover photo`}
+            aspectClass="w-full h-full"
+          />
+          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/20 to-transparent" />
+          <div className="absolute top-3.5 right-3.5 sm:top-4 sm:right-4 z-10">
             <span
-              className={`px-3 py-1 rounded-lg text-xs font-bold uppercase tracking-wide ${
+              className={`inline-flex items-center px-3 py-1 rounded-lg text-xs font-bold uppercase tracking-wide shadow-sm ${
                 acceptingOrders
                   ? 'bg-emerald-600 text-white'
                   : 'bg-zinc-900/90 text-red-300 border border-red-400/40'
@@ -268,23 +276,29 @@ export function StorefrontPage({
           </div>
         </div>
 
-        <div className="px-5 sm:px-7 pb-6">
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 -mt-10 relative z-10">
-            <div className="flex items-end gap-4">
-              <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl overflow-hidden border-4 border-white bg-zinc-900 shadow-lg shrink-0">
-                <FoodImage src={store.logoUrl} alt={store.name} aspectClass="w-full h-full" />
+        {/* Separate Store Information Section Below Cover Photo */}
+        <div className="relative z-10 bg-white px-4 sm:px-7 pt-5 sm:pt-6 pb-6 border-t border-zinc-100">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 sm:gap-5">
+            <div className="flex items-end gap-3.5 sm:gap-4 min-w-0 flex-1">
+              <div className="w-16 h-16 sm:w-20 sm:h-20 md:w-24 md:h-24 rounded-2xl overflow-hidden border-2 border-zinc-200 bg-zinc-900 shadow-md shrink-0">
+                <FoodImage
+                  src={store.logoUrl}
+                  alt={`${store.name} logo`}
+                  aspectClass="w-full h-full"
+                />
               </div>
-              <div className="pb-1">
-                <h1 className="font-display text-2xl sm:text-3xl font-bold text-zinc-900">
+
+              <div className="min-w-0 flex-1 space-y-1">
+                <h1 className="font-display text-xl sm:text-2xl md:text-3xl font-bold text-zinc-900 leading-tight break-words [overflow-wrap:anywhere]">
                   {store.name}
                 </h1>
-                <p className="text-xs sm:text-sm text-zinc-600 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
+                <p className="text-xs sm:text-sm text-zinc-600 flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span className="font-semibold text-[#991B1B]">{store.category}</span>
-                  <span>·</span>
+                  <span aria-hidden="true">·</span>
                   <span>Brgy. {store.barangay}, Bailen</span>
-                  <span>·</span>
+                  <span aria-hidden="true">·</span>
                   <span className="inline-flex items-center gap-1 font-semibold text-amber-600 tabular-nums">
-                    <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
+                    <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500 shrink-0" />
                     {store.ratingCount > 0
                       ? `${store.ratingAverage.toFixed(1)} (${store.ratingCount})`
                       : 'New Store'}
@@ -293,19 +307,19 @@ export function StorefrontPage({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-2 text-xs text-zinc-600">
-                <Clock className="w-4 h-4 text-[#991B1B]" />
-                <span>{store.operatingHours}</span>
+            <div className="flex flex-col sm:flex-row sm:items-center lg:flex-col lg:items-end gap-2.5 sm:gap-3 shrink-0">
+              <div className="flex items-center gap-1.5 text-xs sm:text-sm text-zinc-600">
+                <Clock className="w-4 h-4 text-[#991B1B] shrink-0" />
+                <span className="tabular-nums">{store.operatingHours}</span>
               </div>
 
               {(canMessageStore || isOwnStore) && (
                 <button
                   type="button"
                   onClick={handleMessageStoreClick}
-                  className="relative min-h-[42px] px-4 py-2 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 shadow-xs transition-colors"
+                  className="relative min-h-[44px] w-full sm:w-auto px-4 py-2 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-xs transition-colors whitespace-nowrap shrink-0"
                 >
-                  <MessageSquare className="w-4 h-4" />
+                  <MessageSquare className="w-4 h-4 shrink-0" />
                   <span>{isOwnStore ? 'Store Messages' : 'Message Store'}</span>
                   {storeUnreadBadge && (
                     <span
@@ -371,7 +385,7 @@ export function StorefrontPage({
             ))}
           </div>
         </div>
-      </div>
+      </section>
 
       {/* Section: MENU */}
       {section === 'menu' && (

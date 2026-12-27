@@ -1015,6 +1015,10 @@ export function CustomerPortal({
   const reconcilingOrderIdsRef = useRef<Set<string>>(new Set());
   const lastReconcileAttemptMsRef = useRef<Map<string, number>>(new Map());
   const runCustomerOrderReconcile = useCallback(async (force = false) => {
+    if (isPreLaunchMode) {
+      setOrderSyncWarning(null);
+      return;
+    }
     if (!user || !firestoreOrdersLoaded || sqlOrders.length === 0) return;
     const now = Date.now();
     const fsIds = new Set(firestoreOrders.map((o) => o.id));
@@ -1055,7 +1059,7 @@ export function CustomerPortal({
     } finally {
       for (const o of missingPlaced) reconcilingOrderIdsRef.current.delete(o.id);
     }
-  }, [user, firestoreOrdersLoaded, sqlOrders, firestoreOrders]);
+  }, [isPreLaunchMode, user, firestoreOrdersLoaded, sqlOrders, firestoreOrders]);
 
   useEffect(() => {
     void runCustomerOrderReconcile(false);
