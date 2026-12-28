@@ -42,6 +42,7 @@ You can build an installable APK for **BUHKARI HOUSE (Customer & Admin App)**, *
   - `ANDROID_DEBUG_KEYSTORE_BASE64` (optional permanent debug keystore so SHA-1 never resets even after GitHub's 7-day cache expiration)
   - `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (for Play Store / signed release APKs)
   - `GOOGLE_SERVICES_JSON_BASE64` (base64-encoded `google-services.json` from Firebase Console if enabling native Capacitor FCM push)
+  - **Bailen AI Assistant inside standalone APKs**: Leave `site_url` blank and deploy `bailenAiAssistant` via Firebase Cloud Functions (`functions/.env` with `GEMINI_API_KEY=...`, then `firebase deploy --only functions:bailenAiAssistant`), OR enter a hosted custom backend domain in `site_url` / `VITE_API_BASE_URL` when running the APK workflow.
 
 ---
 

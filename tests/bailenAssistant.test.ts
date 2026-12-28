@@ -152,7 +152,15 @@ test('AI chat and ticket escalation check server document state before batching 
   assert.ok(serviceCode.includes('resolveExistingAiConversation'));
   assert.ok(serviceCode.includes('hasExistingCreatedAtTs'));
   assert.ok(serviceCode.includes('skipSaveUserMessage'));
+  assert.ok(serviceCode.includes("httpsCallable"));
+  assert.ok(serviceCode.includes("'bailenAiAssistant'"));
   assert.ok(threadCode.includes('handleSendPrompt(lastFailedPrompt, true)'));
   assert.ok(apiCode.includes('resolveApiUrl'));
   assert.ok(serverCode.includes('Access-Control-Allow-Origin'));
+
+  const fnCode = readRel('functions/src/index.ts');
+  const fnPkg = readRel('functions/package.json');
+  assert.ok(fnCode.includes('export const bailenAiAssistant = onCall'));
+  assert.ok(fnCode.includes('ai.interactions.create'));
+  assert.ok(fnPkg.includes('@google/genai'));
 });

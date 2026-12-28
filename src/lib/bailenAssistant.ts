@@ -11,7 +11,8 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { getFunctions, httpsCallable } from 'firebase/functions';
+import { app, db, handleFirestoreError, OperationType } from './firebase';
 import {
   apiRequest,
   getConfiguredApiBaseUrl,
@@ -474,39 +475,72 @@ export async function sendMessageToBailenAi(params: {
     }
   }
 
+  const requestBody = {
+    role: params.role,
+    userName: safeUserName,
+    message: trimmed,
+    history: (params.history || [])
+      .filter((m) => m.sender !== 'system')
+      .slice(-14)
+      .map((m) => ({
+        sender: m.sender,
+        text: m.text,
+      })),
+    knowledgeArticles: (params.knowledgeEntries || []).slice(0, 20).map((k) => ({
+      title: k.title,
+      category: k.category,
+      content: k.content,
+    })),
+    contextSummary: params.contextSummary || '',
+  };
+
+  const invokeCloudFunction = async (): Promise<AiAssistantReplyPayload> => {
+    const fns = getFunctions(app, 'us-central1');
+    const callable = httpsCallable<typeof requestBody, AiAssistantReplyPayload>(
+      fns,
+      'bailenAiAssistant',
+      { timeout: 45_000 }
+    );
+    const res = await callable(requestBody);
+    return res.data;
+  };
+
   const startedAt = Date.now();
   let payload: AiAssistantReplyPayload;
-  try {
-    payload = await apiRequest<AiAssistantReplyPayload>('/api/ai/assistant', {
-      method: 'POST',
-      requireAuth: true,
-      timeoutMs: 45_000,
-      body: {
-        role: params.role,
-        userName: safeUserName,
-        message: trimmed,
-        history: (params.history || [])
-          .filter((m) => m.sender !== 'system')
-          .slice(-14)
-          .map((m) => ({
-            sender: m.sender,
-            text: m.text,
-          })),
-        knowledgeArticles: (params.knowledgeEntries || []).slice(0, 20).map((k) => ({
-          title: k.title,
-          category: k.category,
-          content: k.content,
-        })),
-        contextSummary: params.contextSummary || '',
-      },
-    });
-  } catch (err) {
-    if (isNativeBundledApp() && !getConfiguredApiBaseUrl()) {
-      throw new Error(
-        'Bailen AI Assistant requires a connected AI server URL in the standalone Android APK. You can tap Request Admin below to send your concern directly to Admin.'
-      );
+  const standaloneApkWithoutRemoteUrl = isNativeBundledApp() && !getConfiguredApiBaseUrl();
+
+  if (standaloneApkWithoutRemoteUrl) {
+    try {
+      payload = await invokeCloudFunction();
+    } catch {
+      try {
+        payload = await apiRequest<AiAssistantReplyPayload>('/api/ai/assistant', {
+          method: 'POST',
+          requireAuth: true,
+          timeoutMs: 45_000,
+          body: requestBody,
+        });
+      } catch {
+        throw new Error(
+          'Bailen AI Assistant requires either the bailenAiAssistant Firebase Cloud Function (with GEMINI_API_KEY) deployed or a hosted server URL (site_url) configured for the Android APK. You can tap Request Admin below to send your concern directly to Admin.'
+        );
+      }
     }
-    throw err;
+  } else {
+    try {
+      payload = await apiRequest<AiAssistantReplyPayload>('/api/ai/assistant', {
+        method: 'POST',
+        requireAuth: true,
+        timeoutMs: 45_000,
+        body: requestBody,
+      });
+    } catch (apiErr) {
+      try {
+        payload = await invokeCloudFunction();
+      } catch {
+        throw apiErr;
+      }
+    }
   }
 
   const replyMs = Date.now();

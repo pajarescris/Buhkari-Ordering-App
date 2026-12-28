@@ -6950,6 +6950,262 @@ export const onAdminDocWrittenSyncRtdb = onDocumentWritten(
   }
 );
 
+const AI_ASSISTANT_MODEL = 'gemini-3.5-flash-lite';
+const aiRateLimitTimestamps = new Map<string, number[]>();
+
+function buildAiSystemInstruction(role: 'customer' | 'seller'): string {
+  const common = [
+    'You are the Bailen AI Assistant inside Bailen Food Hub (serving General Emilio Aguinaldo / Bailen, Cavite, Philippines).',
+    "Language: Reply clearly in warm, polite English or Tagalog/Taglish matching the user's language.",
+    'Accuracy & Honesty: Only state policies, numbers, and steps that you know from the provided platform guidelines, knowledge articles, or user context. NEVER invent order statuses, wallet balances, refund approvals, delivery fees, or admin decisions.',
+    'Conciseness: Keep "reply" helpful, well-structured, and under 5 sentences unless step-by-step instructions are clearly needed.',
+    'Human Escalation Rules: Set "needsHumanSupport": true and "confidence": "low" whenever manual admin review is needed, live order/account context is missing, or the user asks for human support.',
+    'When "needsHumanSupport" is true, briefly tell the user they can tap "Request Admin Assistance" right inside this chat to forward this conversation to a Bailen Food Hub Admin support ticket.',
+  ].join('\n\n');
+
+  if (role === 'seller') {
+    return [
+      common,
+      'Role Scope: Assisting a SELLER / PARTNER STORE OWNER in Bailen Food Hub.',
+      'Ticket Categories for Sellers: Pick one of ["Seller Wallet & Top-Up", "Order Fulfillment Issue", "Store Verification & Profile", "Promos & Featured Ads", "Violation Appeal", "Technical / App Issue", "Other Seller Support"].',
+    ].join('\n\n');
+  }
+
+  return [
+    common,
+    'Role Scope: Assisting a CUSTOMER in the Bailen Food Hub app.',
+    'Ticket Categories for Customers: Pick one of ["Order Status & Tracking", "Missing or Wrong Item", "Delivery & Rider Concern", "Account & Login Help", "Store Feedback / Dispute", "Technical / App Issue", "Other Customer Support"].',
+  ].join('\n\n');
+}
+
+const AI_CALLABLE_SCHEMA = {
+  type: 'object',
+  properties: {
+    reply: { type: 'string' },
+    confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+    needsHumanSupport: { type: 'boolean' },
+    escalationReason: { type: 'string' },
+    suggestedTicketSubject: { type: 'string' },
+    suggestedTicketCategory: { type: 'string' },
+    quickFollowUps: { type: 'array', items: { type: 'string' } },
+    sourceTitles: { type: 'array', items: { type: 'string' } },
+  },
+  required: [
+    'reply',
+    'confidence',
+    'needsHumanSupport',
+    'escalationReason',
+    'suggestedTicketSubject',
+    'suggestedTicketCategory',
+    'quickFollowUps',
+    'sourceTitles',
+  ],
+} as const;
+
+/**
+ * 13. BAILEN AI ASSISTANT (Authenticated Customer & Seller Support Callable for Mobile APKs)
+ */
+export const bailenAiAssistant = onCall(
+  {
+    timeoutSeconds: 60,
+    memory: '256MiB',
+  },
+  async (request) => {
+    const uid = request.auth?.uid;
+    if (!uid) {
+      throw new HttpsError('unauthenticated', 'Please sign in to use Bailen AI Assistant.');
+    }
+
+    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+    if (!apiKey) {
+      throw new HttpsError(
+        'failed-precondition',
+        'GEMINI_API_KEY is not configured for Firebase Cloud Functions.'
+      );
+    }
+
+    const data = (request.data || {}) as Record<string, unknown>;
+    const role: 'customer' | 'seller' = data.role === 'seller' ? 'seller' : 'customer';
+    const message = clampString(data.message, 2000);
+    if (!message) {
+      throw new HttpsError('invalid-argument', 'Please enter a message before sending.');
+    }
+
+    const nowMs = Date.now();
+    const rateKey = `${role}:${uid}`;
+    const recent = (aiRateLimitTimestamps.get(rateKey) || []).filter(
+      (ts) => nowMs - ts < 60_000
+    );
+    if (recent.length >= 20) {
+      throw new HttpsError(
+        'resource-exhausted',
+        'You are sending messages too quickly. Please wait a moment and try again.'
+      );
+    }
+    recent.push(nowMs);
+    aiRateLimitTimestamps.set(rateKey, recent);
+
+    const userName = clampString(data.userName, 100);
+    const contextSummary = clampString(data.contextSummary, 1600);
+    const historyList = Array.isArray(data.history) ? data.history.slice(-16) : [];
+    const articleList = Array.isArray(data.knowledgeArticles)
+      ? data.knowledgeArticles.slice(0, 24)
+      : [];
+
+    const sections: string[] = [];
+    if (userName) {
+      sections.push(`User Display Name: ${userName} (${role})`);
+    }
+    if (contextSummary) {
+      sections.push(`Account/Portal Context:\n${contextSummary}`);
+    }
+    if (articleList.length > 0) {
+      const formatted = articleList
+        .filter(
+          (a): a is Record<string, unknown> =>
+            Boolean(a) &&
+            typeof (a as Record<string, unknown>).title === 'string' &&
+            typeof (a as Record<string, unknown>).content === 'string'
+        )
+        .map(
+          (a, idx) =>
+            `[${idx + 1}] ${clampString(a.title, 140)}${
+              a.category ? ` (${clampString(a.category, 80)})` : ''
+            }\n${clampString(a.content, 1200)}`
+        )
+        .join('\n\n');
+      if (formatted) {
+        sections.push(`Published Knowledge Base Articles:\n${formatted}`);
+      }
+    }
+    if (historyList.length > 0) {
+      const formattedHistory = historyList
+        .filter(
+          (h): h is Record<string, unknown> =>
+            Boolean(h) &&
+            typeof (h as Record<string, unknown>).text === 'string' &&
+            clampString((h as Record<string, unknown>).text, 1000).length > 0
+        )
+        .map((h) => {
+          const senderLabel =
+            h.sender === 'assistant' ? 'ASSISTANT' : h.sender === 'system' ? 'SYSTEM' : 'USER';
+          return `${senderLabel}: ${clampString(h.text, 1000)}`;
+        })
+        .join('\n');
+      if (formattedHistory) {
+        sections.push(`Recent Conversation History:\n${formattedHistory}`);
+      }
+    }
+    sections.push(`Current User Message:\n${message}`);
+
+    try {
+      const { GoogleGenAI } = await import('@google/genai');
+      const ai = new GoogleGenAI({ apiKey });
+      const interaction = await ai.interactions.create({
+        model: AI_ASSISTANT_MODEL,
+        system_instruction: buildAiSystemInstruction(role),
+        input: sections.join('\n\n---\n\n'),
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: AI_CALLABLE_SCHEMA,
+        },
+        store: false,
+      });
+
+      let rawOutput =
+        typeof interaction?.output_text === 'string' ? interaction.output_text : '';
+      if (!rawOutput.trim() && Array.isArray(interaction?.steps)) {
+        for (const step of interaction.steps) {
+          if (step && step.type === 'model_output' && Array.isArray(step.content)) {
+            for (const part of step.content) {
+              if (part && part.type === 'text' && typeof part.text === 'string') {
+                rawOutput += part.text;
+              }
+            }
+          }
+        }
+      }
+
+      const cleaned = rawOutput
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+
+      if (!cleaned) {
+        throw new HttpsError(
+          'internal',
+          'Bailen AI Assistant returned an empty response. Please try again.'
+        );
+      }
+
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(cleaned) as Record<string, unknown>;
+      } catch {
+        parsed = {
+          reply: cleaned.slice(0, 1800),
+          confidence: 'medium',
+          needsHumanSupport: false,
+          escalationReason: '',
+          suggestedTicketSubject: 'Bailen Food Hub Support Request',
+          suggestedTicketCategory:
+            role === 'seller' ? 'Other Seller Support' : 'Other Customer Support',
+          quickFollowUps: [],
+          sourceTitles: [],
+        };
+      }
+
+      const replyText = clampString(parsed.reply, 2400);
+      if (!replyText) {
+        throw new HttpsError(
+          'internal',
+          'Bailen AI Assistant could not generate a complete answer right now.'
+        );
+      }
+
+      const confidence =
+        parsed.confidence === 'high' || parsed.confidence === 'low'
+          ? parsed.confidence
+          : 'medium';
+
+      return {
+        reply: replyText,
+        confidence,
+        needsHumanSupport: Boolean(parsed.needsHumanSupport) || confidence === 'low',
+        escalationReason: clampString(parsed.escalationReason, 240),
+        suggestedTicketSubject:
+          clampString(parsed.suggestedTicketSubject, 120) ||
+          (role === 'seller'
+            ? 'Seller Support Request via Bailen AI'
+            : 'Customer Support Request via Bailen AI'),
+        suggestedTicketCategory:
+          clampString(parsed.suggestedTicketCategory, 80) ||
+          (role === 'seller' ? 'Other Seller Support' : 'Other Customer Support'),
+        quickFollowUps: Array.isArray(parsed.quickFollowUps)
+          ? parsed.quickFollowUps.map((q) => clampString(q, 80)).filter(Boolean).slice(0, 3)
+          : [],
+        sourceTitles: Array.isArray(parsed.sourceTitles)
+          ? parsed.sourceTitles.map((s) => clampString(s, 140)).filter(Boolean).slice(0, 5)
+          : [],
+        fallbackUsed: false,
+        modelUsed: AI_ASSISTANT_MODEL,
+      };
+    } catch (err) {
+      if (err instanceof HttpsError) throw err;
+      logger.error('bailenAiAssistant Cloud Function error:', String(err));
+      throw new HttpsError(
+        'unavailable',
+        'Unable to reach Bailen AI Assistant right now. Please try again or request Admin assistance.'
+      );
+    }
+  }
+);
 
 
 
