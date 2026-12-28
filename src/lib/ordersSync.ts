@@ -13,6 +13,7 @@ import {
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { auth, db, firebaseConfig, handleFirestoreError, OperationType } from './firebase';
 import { assertOfficialLaunchModeClient, isOfficialLaunchModeClient } from './launchMode';
@@ -30,6 +31,7 @@ import {
   sanitizeStr,
 } from './catalog';
 import { normalizeOrderLineItem } from './customization';
+import { isPackagingChecklistComplete, PACKAGING_CHECKLIST_ITEMS } from './sellerLegal';
 import {
   FIELD_LIMITS,
   FLAGSHIP_STORE_ID,
@@ -38,6 +40,7 @@ import {
   type OrderStatus,
   type Rider,
   type RiderDeliveryStage,
+  type SellerPackagingChecklistPayload,
   type StatusHistoryEntry,
 } from '../types';
 
@@ -2580,6 +2583,9 @@ export async function sellerUpdateOrderInFirestore(params: {
   cancelReason?: string;
   shippingPromoStatus?: Order['shippingPromoStatus'];
   storeMeta?: { storeCategory?: string; pickupBarangay?: string };
+  packagingChecklist?: SellerPackagingChecklistPayload;
+  storeApprovalStatus?: string;
+  requiresTermsReacceptance?: boolean;
 }): Promise<OrderUpdateResult> {
   await assertOfficialLaunchModeClient('Seller order management');
   const { order, storeName, action } = params;
@@ -2605,6 +2611,12 @@ export async function sellerUpdateOrderInFirestore(params: {
     };
 
     if (action === 'accept') {
+      if (params.storeApprovalStatus === 'SUSPENDED') {
+        throw new Error('Suspended stores are restricted from accepting new incoming orders.');
+      }
+      if (params.requiresTermsReacceptance) {
+        throw new Error('Please accept the updated Seller Terms and Conditions before accepting new orders.');
+      }
       if (previousStatus !== 'placed') {
         throw new Error('Only newly placed orders can be accepted.');
       }
@@ -2622,9 +2634,14 @@ export async function sellerUpdateOrderInFirestore(params: {
       if (previousStatus !== 'preparing' && previousStatus !== 'confirmed') {
         throw new Error('Order must be confirmed or preparing before marking Ready for Pickup.');
       }
+      if (!isPackagingChecklistComplete(params.packagingChecklist)) {
+        throw new Error(
+          'Please complete all 5 mandatory packaging checklist confirmations before marking Ready for Pickup.'
+        );
+      }
       nextStatus = 'ready_for_delivery';
       historyNote = sanitizeStr(
-        `Order is packed and ready for rider pickup at ${storeName}`,
+        `Order is packed, checklist-verified, and ready for rider pickup at ${storeName}`,
         FIELD_LIMITS.historyNote
       );
       patch.readyForDeliveryAt = nowMs;
@@ -2666,7 +2683,32 @@ export async function sellerUpdateOrderInFirestore(params: {
       patch.shippingPromoStatus = params.shippingPromoStatus;
     }
 
-    await updateDoc(ref, patch);
+    if (action === 'ready' && params.packagingChecklist) {
+      const batch = writeBatch(db);
+      const packRef = doc(db, 'sellerPackagingConfirmations', order.id);
+      batch.set(packRef, {
+        confirmationId: order.id,
+        orderId: order.id,
+        orderNumber: sanitizeStr(current.orderNumber || order.id, 60),
+        storeId: sanitizeStr(current.storeId || current.items[0]?.storeId || '', 128),
+        storeName: sanitizeStr(storeName, 100),
+        sellerUid: params.sellerUid,
+        cleanAppropriateContainers: Boolean(params.packagingChecklist.cleanAppropriateContainers),
+        lidsAndSealsSecured: Boolean(params.packagingChecklist.lidsAndSealsSecured),
+        liquidsLeakResistant: Boolean(params.packagingChecklist.liquidsLeakResistant),
+        securedAgainstTippingSpilling: Boolean(params.packagingChecklist.securedAgainstTippingSpilling),
+        properlyPackedReadyForPickup: Boolean(params.packagingChecklist.properlyPackedReadyForPickup),
+        allConfirmed: true,
+        confirmedAllFive: true,
+        checklistTexts: PACKAGING_CHECKLIST_ITEMS.map((i) => i.label),
+        confirmedAt: serverTimestamp(),
+        confirmedAtMs: nowMs,
+      });
+      batch.update(ref, patch);
+      await batch.commit();
+    } else {
+      await updateDoc(ref, patch);
+    }
 
     const updatedOrder: Order = {
       ...current,
@@ -2707,7 +2749,10 @@ export async function sellerUpdateOrderInFirestore(params: {
       error instanceof Error &&
       (error.message.includes('Only ') ||
         error.message.includes('Order must be') ||
-        error.message.includes('could not be found'))
+        error.message.includes('could not be found') ||
+        error.message.includes('packaging checklist') ||
+        error.message.includes('Suspended stores') ||
+        error.message.includes('updated Seller Terms'))
     ) {
       throw error;
     }

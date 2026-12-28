@@ -36,6 +36,7 @@ import {
   subscribeToAllStoreApplicationsAdmin,
   subscribeToAllStoresAdmin,
 } from '../lib/marketplace';
+import { adminReinstateSuspendedStore } from '../lib/sellerGovernance';
 import {
   STORE_CATEGORIES,
   type MarketplaceStore,
@@ -531,6 +532,30 @@ export function AdminStoreManagementPanel({
                         </span>
                       </>
                     )}
+                    <span>·</span>
+                    <span
+                      className={
+                        store.termsAccepted
+                          ? 'text-emerald-400 font-medium'
+                          : 'text-zinc-400'
+                      }
+                    >
+                      {store.termsAccepted
+                        ? `Terms v${store.acceptedTermsVersion || '1.0'} ✓`
+                        : 'Legacy Terms'}
+                    </span>
+                    <span>·</span>
+                    <span
+                      className={
+                        (store.strikeCount || 0) >= 3
+                          ? 'text-red-400 font-bold'
+                          : (store.strikeCount || 0) > 0
+                          ? 'text-amber-300 font-semibold'
+                          : 'text-zinc-400'
+                      }
+                    >
+                      Strikes: {store.strikeCount || 0}/3
+                    </span>
                   </div>
 
                   <div className="pt-2 mt-auto border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-2">
@@ -775,6 +800,18 @@ export function AdminStoreManagementPanel({
                   <span className="text-zinc-500 block">Description</span>
                   <p className="text-zinc-200 mt-0.5 leading-relaxed">{selectedStore.description}</p>
                 </div>
+                <div>
+                  <span className="text-zinc-500 block">Seller Terms &amp; Compliance</span>
+                  <span className="text-white font-medium">
+                    {selectedStore.termsAccepted
+                      ? `Accepted v${selectedStore.acceptedTermsVersion || '1.0'}`
+                      : 'Legacy Registration'}{' '}
+                    · Strikes: {selectedStore.strikeCount || 0}/3
+                  </span>
+                  {selectedStore.suspensionReason && (
+                    <p className="text-red-300 mt-1">{selectedStore.suspensionReason}</p>
+                  )}
+                </div>
                 {selectedApp?.additionalDocsResponseNote && (
                   <div className="sm:col-span-2 rounded-lg border border-amber-500/30 bg-amber-950/20 p-3">
                     <span className="text-amber-300 font-semibold block">
@@ -957,8 +994,30 @@ export function AdminStoreManagementPanel({
                   </>
                 )}
 
-                {(selectedStore.approvalStatus === 'SUSPENDED' ||
-                  selectedStore.approvalStatus === 'INACTIVE') && (
+                {selectedStore.approvalStatus === 'SUSPENDED' && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      void runAction(
+                        'reinstate_suspended',
+                        () =>
+                          adminReinstateSuspendedStore({
+                            store: selectedStore,
+                            adminUid,
+                            reason: 'Store reinstated after Admin inspection.',
+                          }),
+                        `"${selectedStore.name}" reinstated and restored to APPROVED.`
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                  >
+                    <PlayCircle className="w-4 h-4" />
+                    Reinstate Suspended Store
+                  </button>
+                )}
+
+                {selectedStore.approvalStatus === 'INACTIVE' && (
                   <button
                     type="button"
                     disabled={busyAction !== null}

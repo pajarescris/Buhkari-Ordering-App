@@ -23,6 +23,12 @@ import { FSMEDIA_PREFIX } from './catalogSync';
 import { normalizeCustomizationGroups } from './customization';
 import { ensureApprovedSellerWallet, syncWalletOnStoreStatusChange } from './sellerWallet';
 import {
+  DEFAULT_SELLER_TERMS_VERSION,
+  DEFAULT_SELLER_TERMS_VERSION_ID,
+  buildSellerTermsAcceptanceId,
+  buildSellerTermsAcceptanceRecordPayload,
+} from './sellerLegal';
+import {
   FIELD_LIMITS,
   type MarketplaceStore,
   type ProductCustomizationGroup,
@@ -114,6 +120,28 @@ export function normalizeFirestoreStore(
       typeof raw.tutorialLastStep === 'number' && Number.isFinite(raw.tutorialLastStep)
         ? Math.max(0, Math.min(9, Math.trunc(raw.tutorialLastStep)))
         : 0,
+    termsAccepted: raw.termsAccepted === true,
+    acceptedTermsVersion: typeof raw.acceptedTermsVersion === 'string' ? raw.acceptedTermsVersion : '',
+    acceptedTermsVersionId:
+      typeof raw.acceptedTermsVersionId === 'string' ? raw.acceptedTermsVersionId : '',
+    acceptedTermsAt: (raw.acceptedTermsAt as MarketplaceStore['acceptedTermsAt']) ?? null,
+    strikeCount: Math.max(0, Math.floor(Number(raw.strikeCount ?? 0))),
+    activeSuspensionUntilMs:
+      typeof raw.activeSuspensionUntilMs === 'number' && Number.isFinite(raw.activeSuspensionUntilMs)
+        ? raw.activeSuspensionUntilMs
+        : null,
+    suspensionReason: typeof raw.suspensionReason === 'string' ? raw.suspensionReason : '',
+    featuredStoreAdExpiresAtMs:
+      typeof raw.featuredStoreAdExpiresAtMs === 'number' &&
+      Number.isFinite(raw.featuredStoreAdExpiresAtMs)
+        ? raw.featuredStoreAdExpiresAtMs
+        : null,
+    featuredStoreAdPlanKey:
+      raw.featuredStoreAdPlanKey === '1d' ||
+      raw.featuredStoreAdPlanKey === '7d' ||
+      raw.featuredStoreAdPlanKey === '30d'
+        ? raw.featuredStoreAdPlanKey
+        : '',
     createdAt: (raw.createdAt as MarketplaceStore['createdAt']) ?? null,
     updatedAt: (raw.updatedAt as MarketplaceStore['updatedAt']) ?? null,
   };
@@ -151,6 +179,11 @@ export function normalizeFirestoreStoreApplication(
     additionalDocsResponseNote: String(raw.additionalDocsResponseNote || ''),
     reviewedByAdminUid: String(raw.reviewedByAdminUid || ''),
     reviewedAt: (raw.reviewedAt as StoreApplication['reviewedAt']) ?? null,
+    termsAccepted: raw.termsAccepted === true,
+    acceptedTermsVersion: typeof raw.acceptedTermsVersion === 'string' ? raw.acceptedTermsVersion : '',
+    acceptedTermsVersionId:
+      typeof raw.acceptedTermsVersionId === 'string' ? raw.acceptedTermsVersionId : '',
+    acceptedTermsAt: (raw.acceptedTermsAt as StoreApplication['acceptedTermsAt']) ?? null,
     createdAt: (raw.createdAt as StoreApplication['createdAt']) ?? null,
     updatedAt: (raw.updatedAt as StoreApplication['updatedAt']) ?? null,
   };
@@ -240,6 +273,11 @@ export function normalizeFirestoreSellerNotification(
     'withdrawal_rejected',
     'withdrawal_paid',
     'wallet_suspended',
+    'seller_violation',
+    'seller_appeal_update',
+    'store_featured_activated',
+    'store_featured_expired',
+    'refund_dispute_update',
   ];
   const rawActionTarget = String(raw.actionTarget || '');
   const validActionTargets = [
@@ -249,6 +287,7 @@ export function normalizeFirestoreSellerNotification(
     'customer_messages',
     'orders',
     'wallet',
+    'governance',
   ] as const;
   return {
     notificationId: String(raw.notificationId || id),
@@ -430,8 +469,15 @@ export function isStoreCurrentlyAcceptingOrders(store: MarketplaceStore): boolea
   return isStoreEligibleForMarketplace(store) && store.isOpen && !store.temporaryClosure;
 }
 
-export function isStoreFeaturedOnHomepage(store: MarketplaceStore): boolean {
-  return isStoreEligibleForMarketplace(store) && store.isFeatured && store.featuredActive;
+export function isStoreFeaturedOnHomepage(store: MarketplaceStore, nowMs = Date.now()): boolean {
+  if (!isStoreEligibleForMarketplace(store) || !store.isFeatured || !store.featuredActive) {
+    return false;
+  }
+  const adExp = Number(store.featuredStoreAdExpiresAtMs || 0);
+  if (adExp > 0 && adExp <= nowMs) {
+    return false;
+  }
+  return true;
 }
 
 // === Store Owner Registration & Application Tracking ===
@@ -454,6 +500,10 @@ export interface SubmitStoreApplicationInput {
   businessPermitUrl?: string;
   operatingHours: string;
   specialties: string;
+  termsAccepted: boolean;
+  termsVersion?: string;
+  termsVersionId?: string;
+  platform?: 'web' | 'android';
 }
 
 export async function submitStoreApplication(
@@ -496,6 +546,11 @@ export async function submitStoreApplication(
   if (!input.coverPhotoUrl) throw new Error('Please upload your store cover photo.');
   if (operatingHours.length < 3) throw new Error('Please specify your operating hours.');
   if (specialties.length < 3) throw new Error('Please list your food types and specialties.');
+  if (input.termsAccepted !== true) {
+    throw new Error(
+      'You must read and agree to the Bailen Food Hub Seller Terms and Conditions before submitting your store application.'
+    );
+  }
 
   // Deterministic store & application IDs per owner allow clean re-application only if previously rejected
   const existingAppsSnap = await getDocs(
@@ -515,9 +570,15 @@ export async function submitStoreApplication(
 
   const storeId = generateSafeId('store');
   const applicationId = generateSafeId('app');
+  const termsVersion = sanitizeStr(input.termsVersion || DEFAULT_SELLER_TERMS_VERSION, 40) || DEFAULT_SELLER_TERMS_VERSION;
+  const termsVersionId =
+    sanitizeStr(input.termsVersionId || DEFAULT_SELLER_TERMS_VERSION_ID, 80) ||
+    DEFAULT_SELLER_TERMS_VERSION_ID;
+  const acceptanceId = buildSellerTermsAcceptanceId(input.ownerUid, termsVersionId);
 
   const storeRef = doc(db, 'stores', storeId);
   const appRef = doc(db, 'storeApplications', applicationId);
+  const acceptanceRef = doc(db, 'sellerTermsAcceptances', acceptanceId);
 
   const batch = writeBatch(db);
   batch.set(storeRef, {
@@ -555,6 +616,11 @@ export async function submitStoreApplication(
     rejectionReason: '',
     additionalDocsNote: '',
     approvedByAdminUid: '',
+    termsAccepted: true,
+    acceptedTermsVersion: termsVersion,
+    acceptedTermsVersionId: termsVersionId,
+    acceptedTermsAt: serverTimestamp(),
+    strikeCount: 0,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -586,9 +652,29 @@ export async function submitStoreApplication(
     additionalDocsRequest: '',
     additionalDocsResponseNote: '',
     reviewedByAdminUid: '',
+    termsAccepted: true,
+    acceptedTermsVersion: termsVersion,
+    acceptedTermsVersionId: termsVersionId,
+    acceptedTermsAt: serverTimestamp(),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
+
+  batch.set(
+    acceptanceRef,
+    buildSellerTermsAcceptanceRecordPayload({
+      sellerUid: input.ownerUid,
+      sellerName: ownerName,
+      sellerEmail: email,
+      storeId,
+      storeName,
+      applicationId,
+      termsVersion,
+      termsVersionId,
+      acceptanceContext: 'registration',
+      platform: input.platform === 'android' ? 'Android' : input.platform === 'web' ? 'Web' : undefined,
+    })
+  );
 
   try {
     await batch.commit();
@@ -1331,6 +1417,8 @@ export async function adminUpdateStoreStatus(params: {
     // Automatically remove from Featured Stores when suspended, inactive, or rejected
     isFeatured: isApproved ? store.isFeatured : false,
     featuredActive: isApproved ? store.featuredActive : false,
+    ...(nextStatus === 'SUSPENDED' && cleanReason ? { suspensionReason: cleanReason } : {}),
+    ...(isApproved ? { suspensionReason: '', activeSuspensionUntilMs: null } : {}),
     ...(cleanReason ? { rejectionReason: cleanReason } : {}),
     updatedAt: serverTimestamp(),
   });

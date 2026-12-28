@@ -104,6 +104,10 @@ import {
   subscribeToAvailableDispatches,
 } from '../lib/dispatchService';
 import {
+  PACKAGING_REPORT_REASON_LABELS,
+  submitPackagingReport,
+} from '../lib/sellerGovernance';
+import {
   checkNativeNotificationPermission,
   markAlertSeen,
   registerDeviceForPush,
@@ -117,6 +121,7 @@ import {
   type DeliveryIssueReason,
   type MarketplaceStore,
   type Order,
+  type PackagingReportReason,
   type RiderCodCollection,
   type RiderDeliveryFeeTransaction,
   type RiderDeliveryStage,
@@ -252,6 +257,10 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
   const [releaseModalOrder, setReleaseModalOrder] = useState<Order | null>(null);
   const [releaseReason, setReleaseReason] = useState('');
   const [submittingRelease, setSubmittingRelease] = useState(false);
+  const [packagingModalOrder, setPackagingModalOrder] = useState<Order | null>(null);
+  const [packagingReason, setPackagingReason] = useState<PackagingReportReason>('unsealed_food');
+  const [packagingNotes, setPackagingNotes] = useState('');
+  const [submittingPackagingReport, setSubmittingPackagingReport] = useState(false);
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
 
   const notify = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
@@ -1022,6 +1031,49 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
     }
   };
 
+  const handleSubmitPackagingReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!packagingModalOrder || !riderProfile || !user) return;
+    if (isPreLaunchMode) {
+      notify('Packaging issue reporting is paused during Pre-Launch Mode.', 'error');
+      return;
+    }
+    setSubmittingPackagingReport(true);
+    try {
+      const storeMatch = packagingModalOrder.storeId
+        ? storesById[packagingModalOrder.storeId] || null
+        : null;
+      await submitPackagingReport({
+        order: packagingModalOrder,
+        riderId: riderProfile.id,
+        riderName: riderProfile.fullName,
+        storeId:
+          packagingModalOrder.storeId ||
+          packagingModalOrder.items[0]?.storeId ||
+          storeMatch?.storeId,
+        storeName:
+          packagingModalOrder.storeName ||
+          packagingModalOrder.items[0]?.storeName ||
+          storeMatch?.name,
+        sellerUid:
+          packagingModalOrder.sellerUid ||
+          packagingModalOrder.storeOwnerUid ||
+          storeMatch?.ownerUid,
+        reason: packagingReason,
+        notes: packagingNotes,
+      });
+      notify(
+        `Packaging issue reported for Order #${packagingModalOrder.orderNumber}. Bailen Food Hub Admin has been notified for fair investigation.`
+      );
+      setPackagingModalOrder(null);
+      setPackagingNotes('');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : formatUserFriendlyError(err), 'error');
+    } finally {
+      setSubmittingPackagingReport(false);
+    }
+  };
+
   // === Strict Access Gate: Unauthenticated, Inactive Rider, Non-Rider, or Login Route ===
   if (riderProfileLoading || !user || !isRider || isInactiveRider || !riderProfile || route === 'login') {
     return <RiderLoginPage onNavigate={onNavigate} />;
@@ -1531,6 +1583,11 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
                   onRequestRelease={() => {
                     setReleaseModalOrder(selectedOrder);
                     setReleaseReason('');
+                  }}
+                  onReportPackaging={() => {
+                    setPackagingModalOrder(selectedOrder);
+                    setPackagingReason('unsealed_food');
+                    setPackagingNotes('');
                   }}
                 />
               </div>
@@ -2329,6 +2386,94 @@ export function RiderPortal({ route, orderIdParam, onNavigate }: RiderPortalProp
           </form>
         </div>
       )}
+
+      {/* ================= RIDER REPORT IMPROPER PACKAGING MODAL ================= */}
+      {packagingModalOrder && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-end sm:items-center justify-center rider-modal-safe">
+          <form
+            onSubmit={handleSubmitPackagingReport}
+            className="w-full max-w-md max-h-[calc(100dvh-2rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] overflow-y-auto rounded-2xl bg-[#1C1C20] border border-red-500/40 p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-red-400">
+                  Report Improper Packaging
+                </p>
+                <h3 className="text-base font-extrabold text-white">
+                  Order #{packagingModalOrder.orderNumber}
+                </h3>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  {packagingModalOrder.storeName || 'Partner Store'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPackagingModalOrder(null)}
+                className="p-1.5 text-zinc-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-zinc-900/80 border border-zinc-800 p-3 text-[11px] text-zinc-300 leading-relaxed">
+              Reporting alerts Bailen Food Hub Admin for manual review. No automatic penalty is
+              applied to the seller until Admin verifies the issue.
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-zinc-300 mb-1.5">
+                Packaging / Handover Issue *
+              </label>
+              <select
+                value={packagingReason}
+                onChange={(e) => setPackagingReason(e.target.value as PackagingReportReason)}
+                className="w-full min-h-[44px] px-3 rounded-xl bg-[#141416] border border-zinc-700 text-xs text-white focus:outline-none focus:border-red-400"
+              >
+                {(Object.entries(PACKAGING_REPORT_REASON_LABELS) as [PackagingReportReason, string][]).map(
+                  ([key, label]) => (
+                    <option key={key} value={key}>
+                      {label}
+                    </option>
+                  )
+                )}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-zinc-300 mb-1.5">
+                Exact Observations at Pickup (Required) *
+              </label>
+              <textarea
+                rows={3}
+                required
+                minLength={5}
+                maxLength={400}
+                value={packagingNotes}
+                onChange={(e) => setPackagingNotes(e.target.value)}
+                placeholder="e.g., Soup container lid was loose and leaked into the paper bag during handover..."
+                className="w-full p-3 rounded-xl bg-[#141416] border border-zinc-700 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-red-400"
+              />
+            </div>
+
+            <div className="flex gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setPackagingModalOrder(null)}
+                className="flex-1 min-h-[46px] rounded-xl border border-zinc-700 text-xs font-bold text-zinc-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submittingPackagingReport || packagingNotes.trim().length < 5}
+                className="flex-1 min-h-[46px] rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-50 text-white text-xs font-extrabold"
+              >
+                {submittingPackagingReport ? 'Sending...' : 'Submit Packaging Report'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
@@ -2822,6 +2967,7 @@ function RiderOrderDetailView({
   onOpenIssue,
   onOpenCod,
   onRequestRelease,
+  onReportPackaging,
 }: {
   order: Order;
   liveStore: MarketplaceStore | null;
@@ -2833,6 +2979,7 @@ function RiderOrderDetailView({
   onOpenIssue: () => void;
   onOpenCod: () => void;
   onRequestRelease: () => void;
+  onReportPackaging: () => void;
 }) {
   const stageInfo = resolveUnifiedOrderStage(order);
   const actions = getAvailableRiderActions(order);
@@ -3278,6 +3425,20 @@ function RiderOrderDetailView({
                   </>
                 )}
               </button>
+
+              {(order.status === 'ready_for_delivery' ||
+                order.status === 'rider_assigned' ||
+                order.status === 'out_for_delivery') && (
+                <button
+                  type="button"
+                  disabled={isBusy || isPreLaunchMode}
+                  onClick={onReportPackaging}
+                  className="col-span-2 min-h-[40px] px-3 rounded-xl bg-red-950/50 hover:bg-red-900/50 disabled:opacity-45 border border-red-500/40 text-red-200 text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
+                  <span>Report Improper Packaging</span>
+                </button>
+              )}
             </div>
           )}
         </section>

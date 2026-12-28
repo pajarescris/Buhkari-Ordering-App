@@ -192,6 +192,7 @@ const TX_TYPE_LABEL: Record<WalletTransaction['type'], string> = {
   withdrawal_refund: 'Withdrawal Refund',
   admin_adjustment: 'Admin Adjustment',
   featured_menu_fee: 'Featured Menu Fee',
+  store_featured_fee: 'Featured Store Ad Fee',
   cash_in_credit: 'Manual Cash-In Credit',
   earning_to_topup_out: 'Transfer to Top-Up',
   earning_to_topup_in: 'Top-Up from Earnings',
@@ -199,6 +200,7 @@ const TX_TYPE_LABEL: Record<WalletTransaction['type'], string> = {
   promo_shipping_reserve: 'Free Shipping Reserved',
   promo_shipping_refund: 'Free Shipping Refunded',
   promo_shipping_settled: 'Free Shipping Settled',
+  refund_dispute_deduction: 'Refund Dispute Deduction',
 };
 
 const CASHIN_STATUS_STYLE: Record<

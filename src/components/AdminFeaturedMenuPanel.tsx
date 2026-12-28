@@ -39,6 +39,14 @@ import {
   subscribeToFeaturedMenuSettings,
 } from '../lib/featuredMenu';
 import { subscribeToAllStoresAdmin } from '../lib/marketplace';
+import {
+  adminSaveFeaturedStoreSettings,
+  DEFAULT_FEATURED_STORE_SETTINGS,
+  FEATURED_STORE_PLAN_KEYS,
+  subscribeToAllFeaturedStorePaymentsAdmin,
+  subscribeToAllFeaturedStoreSubscriptionsAdmin,
+  subscribeToFeaturedStoreSettings,
+} from '../lib/featuredStore';
 import { getWalletTimestampMs } from '../lib/sellerWallet';
 import type {
   FeaturedDishListing,
@@ -49,6 +57,11 @@ import type {
   FeaturedMenuPayment,
   FeaturedMenuSettings,
   FeaturedPlanKey,
+  FeaturedStorePayment,
+  FeaturedStorePlanConfig,
+  FeaturedStorePlanKey,
+  FeaturedStoreSettings,
+  FeaturedStoreSubscription,
   MarketplaceStore,
 } from '../types';
 import { AdminCategoryManager } from './AdminCategoryManager';
@@ -57,6 +70,7 @@ import { FoodImage } from './FoodImage';
 export type AdminFeaturedSubTab =
   | 'subscriptions'
   | 'listings'
+  | 'featured_stores'
   | 'sellers'
   | 'payments'
   | 'categories'
@@ -141,6 +155,27 @@ export function AdminFeaturedMenuPanel({
   const [paymentSearch, setPaymentSearch] = useState('');
   const [paymentSellerFilter, setPaymentSellerFilter] = useState<string>('all');
 
+  // Featured Store Ads state
+  const [storeAdSettings, setStoreAdSettings] = useState<FeaturedStoreSettings>(
+    DEFAULT_FEATURED_STORE_SETTINGS
+  );
+  const [storeAdSubs, setStoreAdSubs] = useState<FeaturedStoreSubscription[]>([]);
+  const [storeAdPayments, setStoreAdPayments] = useState<FeaturedStorePayment[]>([]);
+  const [storeAdEnabledInput, setStoreAdEnabledInput] = useState(
+    DEFAULT_FEATURED_STORE_SETTINGS.enabled
+  );
+  const [storeAdPriorityInput, setStoreAdPriorityInput] = useState(
+    String(DEFAULT_FEATURED_STORE_SETTINGS.defaultPriority)
+  );
+  const [storeAdPlanDrafts, setStoreAdPlanDrafts] = useState<
+    Record<FeaturedStorePlanKey, { price: string; enabled: boolean }>
+  >(() => ({
+    '1d': { price: '50', enabled: true },
+    '7d': { price: '250', enabled: true },
+    '30d': { price: '800', enabled: true },
+  }));
+  const [savingStoreAdSettings, setSavingStoreAdSettings] = useState(false);
+
   // Moderation modals
   const [suspendTarget, setSuspendTarget] = useState<FeaturedDishListing | null>(null);
   const [suspendReason, setSuspendReason] = useState('');
@@ -188,6 +223,22 @@ export function AdminFeaturedMenuPanel({
     const unsubStores = subscribeToAllStoresAdmin((list) => {
       setStores(list);
     });
+    const unsubStoreAdSettings = subscribeToFeaturedStoreSettings((s) => {
+      setStoreAdSettings(s);
+      setStoreAdEnabledInput(s.enabled);
+      setStoreAdPriorityInput(String(s.defaultPriority));
+      setStoreAdPlanDrafts({
+        '1d': { price: String(s.plans['1d'].price), enabled: s.plans['1d'].enabled },
+        '7d': { price: String(s.plans['7d'].price), enabled: s.plans['7d'].enabled },
+        '30d': { price: String(s.plans['30d'].price), enabled: s.plans['30d'].enabled },
+      });
+    });
+    const unsubStoreAdSubs = subscribeToAllFeaturedStoreSubscriptionsAdmin((list) => {
+      setStoreAdSubs(list);
+    });
+    const unsubStoreAdPays = subscribeToAllFeaturedStorePaymentsAdmin((list) => {
+      setStoreAdPayments(list);
+    });
 
     const fallbackTimer = setTimeout(() => setLoading(false), 1500);
     return () => {
@@ -197,6 +248,9 @@ export function AdminFeaturedMenuPanel({
       unsubSubs();
       unsubPayments();
       unsubStores();
+      unsubStoreAdSettings();
+      unsubStoreAdSubs();
+      unsubStoreAdPays();
     };
   }, []);
 
@@ -420,6 +474,39 @@ export function AdminFeaturedMenuPanel({
     }
   };
 
+  const handleSaveStoreAdSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingStoreAdSettings(true);
+    try {
+      const plans = {} as Record<FeaturedStorePlanKey, FeaturedStorePlanConfig>;
+      for (const k of FEATURED_STORE_PLAN_KEYS) {
+        const def = DEFAULT_FEATURED_STORE_SETTINGS.plans[k];
+        const draft = storeAdPlanDrafts[k];
+        plans[k] = {
+          planKey: k,
+          durationDays: def.durationDays,
+          label: def.label,
+          price: roundMoney(Number(draft.price)),
+          enabled: Boolean(draft.enabled),
+        };
+      }
+      await adminSaveFeaturedStoreSettings({
+        adminUid,
+        enabled: storeAdEnabledInput,
+        defaultPriority: Number(storeAdPriorityInput) || 10,
+        plans,
+      });
+      onNotify('Featured Store Ad pricing & campaign settings updated live.');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Unable to save Featured Store Ad settings.',
+        'error'
+      );
+    } finally {
+      setSavingStoreAdSettings(false);
+    }
+  };
+
   const handleApproveListing = async (listing: FeaturedDishListing) => {
     setBusyId(listing.featuredId);
     try {
@@ -594,6 +681,7 @@ export function AdminFeaturedMenuPanel({
           [
             ['subscriptions', `Subscriptions (${subscriptions.length})`, CalendarClock],
             ['listings', `Featured Dishes (${metrics.totalFree + metrics.totalPaidDishes})`, Sparkles],
+            ['featured_stores', `Featured Store Ads (${storeAdSubs.length})`, Store],
             ['categories', 'Featured Categories', Tag],
             ['sellers', `Per-Seller Revenue (${sellerSummaries.length})`, Store],
             ['payments', `Payment History (${payments.length})`, Receipt],
@@ -1148,6 +1236,166 @@ export function AdminFeaturedMenuPanel({
 
       {/* ==================== TAB 4B: FEATURED MENU CATEGORY MANAGEMENT ==================== */}
       {subTab === 'categories' && <AdminCategoryManager onNotify={onNotify} />}
+
+      {/* ==================== TAB 4C: FEATURED STORE ADS (HOMEPAGE SPOTLIGHT) ==================== */}
+      {subTab === 'featured_stores' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={(e) => void handleSaveStoreAdSettings(e)}
+            className="max-w-3xl rounded-2xl border border-zinc-800 bg-zinc-950/70 p-5 space-y-5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <Store className="w-4 h-4 text-amber-400" />
+                  <span>Paid Featured Store Ads (Homepage Spotlight)</span>
+                </h3>
+                <p className="text-xs text-zinc-400 mt-1">
+                  Approved active stores can purchase homepage spotlight placement using strictly
+                  their Top-Up Balance.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={storeAdEnabledInput}
+                onClick={() => setStoreAdEnabledInput((p) => !p)}
+                className={`px-3 py-1.5 rounded-xl border text-xs font-bold ${
+                  storeAdEnabledInput
+                    ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
+                    : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                }`}
+              >
+                {storeAdEnabledInput ? 'Store Ads Enabled' : 'Store Ads Disabled'}
+              </button>
+            </div>
+
+            <div className="grid sm:grid-cols-3 gap-3">
+              {FEATURED_STORE_PLAN_KEYS.map((key) => {
+                const def = storeAdSettings.plans[key];
+                const draft = storeAdPlanDrafts[key];
+                return (
+                  <div
+                    key={key}
+                    className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-white">{def.label}</span>
+                      <input
+                        type="checkbox"
+                        checked={draft.enabled}
+                        onChange={(e) =>
+                          setStoreAdPlanDrafts((prev) => ({
+                            ...prev,
+                            [key]: { ...prev[key], enabled: e.target.checked },
+                          }))
+                        }
+                        className="accent-emerald-500"
+                      />
+                    </div>
+                    <div className="relative">
+                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-amber-400">
+                        ₱
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        step="0.01"
+                        required
+                        value={draft.price}
+                        onChange={(e) =>
+                          setStoreAdPlanDrafts((prev) => ({
+                            ...prev,
+                            [key]: { ...prev[key], price: e.target.value },
+                          }))
+                        }
+                        className="w-full pl-7 pr-3 py-2 rounded-lg bg-zinc-950 border border-zinc-700 text-sm font-bold text-white"
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-end justify-between gap-3 pt-2 border-t border-zinc-800">
+              <div className="w-48">
+                <label className="block text-xs font-semibold text-zinc-300 mb-1">
+                  Default Spotlight Priority
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={999}
+                  value={storeAdPriorityInput}
+                  onChange={(e) => setStoreAdPriorityInput(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-zinc-900 border border-zinc-700 text-xs text-white"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingStoreAdSettings}
+                className="px-5 py-2.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs font-bold flex items-center gap-1.5"
+              >
+                {savingStoreAdSettings ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Save className="w-4 h-4" />
+                )}
+                <span>Save Featured Store Pricing</span>
+              </button>
+            </div>
+          </form>
+
+          <div className="rounded-2xl border border-zinc-800 bg-zinc-950/60 overflow-x-auto">
+            <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between text-xs font-bold text-white">
+              <span>Featured Store Campaigns ({storeAdSubs.length})</span>
+              <span className="text-emerald-300">
+                Revenue:{' '}
+                {formatPhp(
+                  storeAdPayments.reduce((s, p) => s + Number(p.amount || 0), 0)
+                )}
+              </span>
+            </div>
+            {storeAdSubs.length === 0 ? (
+              <div className="p-8 text-center text-xs text-zinc-400">
+                No Featured Store ad subscriptions purchased yet.
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-zinc-800 text-[10px] uppercase text-zinc-400">
+                    <th className="py-3 px-4">Store</th>
+                    <th className="py-3 px-4">Plan &amp; Fee</th>
+                    <th className="py-3 px-4">Expires</th>
+                    <th className="py-3 px-4">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-800/70">
+                  {storeAdSubs.map((sub) => (
+                    <tr key={sub.subscriptionId} className="hover:bg-zinc-900/40">
+                      <td className="py-3 px-4 font-bold text-white">
+                        {sub.storeName}
+                        <span className="block text-[11px] font-normal text-zinc-400">
+                          {sub.sellerName}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-amber-300 font-semibold">
+                        {sub.planLabel} · {formatPhp(sub.amountPaid)}
+                      </td>
+                      <td className="py-3 px-4 text-zinc-300">
+                        {formatFeaturedDateTime(sub.expiresAtMs)}
+                      </td>
+                      <td className="py-3 px-4 uppercase font-bold text-[10px] text-emerald-300">
+                        {sub.status}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* ==================== TAB 5: PRICING & DURATION PLAN SETTINGS ==================== */}
       {subTab === 'settings' && (

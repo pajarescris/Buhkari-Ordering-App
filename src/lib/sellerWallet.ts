@@ -1116,9 +1116,23 @@ export async function syncWalletOnStoreStatusChange(params: {
     return;
   }
 
+  // Suspended Seller Protection: a store suspension (e.g. 3-strike policy) restricts new orders
+  // and marketplace visibility, but NEVER locks legitimate verified Earning Balance withdrawals
+  // unless Admin explicitly suspends the wallet for fraud/security via adminToggleSellerWalletSuspension.
+  if (nextStatus === 'SUSPENDED') {
+    await emitWalletSellerNotification({
+      sellerUid: store.ownerUid,
+      storeId: store.storeId,
+      storeName: store.name,
+      type: 'wallet_suspended',
+      title: 'Store Restricted — Existing Earnings Protected',
+      message: `Your store "${store.name}" is temporarily suspended from receiving new orders, but your legitimate Earning Balance and transaction history remain protected and withdrawable (subject to KYC verification).`,
+    });
+    return;
+  }
+
   const walletRef = doc(db, 'sellerWallets', store.ownerUid);
-  const nextWalletStatus: SellerWalletStatus =
-    nextStatus === 'SUSPENDED' ? 'suspended' : 'inactive';
+  const nextWalletStatus: SellerWalletStatus = 'inactive';
   const cleanReason =
     sanitizeStr(params.reason, 240) || `Store status changed to ${nextStatus}.`;
   const logId = generateWalletRecordId('log_wsusp');
@@ -1161,7 +1175,7 @@ export async function syncWalletOnStoreStatusChange(params: {
       storeId: store.storeId,
       storeName: store.name,
       type: 'wallet_suspended',
-      title: 'Seller Wallet Temporarily Suspended',
+      title: 'Seller Wallet Marked Inactive',
       message: `Withdrawals for "${store.name}" are paused because your store status is ${nextStatus}. ${cleanReason}`,
     });
   }

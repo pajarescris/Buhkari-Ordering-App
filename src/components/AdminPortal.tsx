@@ -160,6 +160,7 @@ import {
   type RiderCodCollection,
   type SellerAdminConversation,
   type StoreApplication,
+  type SupportTicket,
   type WithdrawalRequest,
   type WithdrawalStatus,
 } from '../types';
@@ -205,11 +206,21 @@ import { adminUpdateLaunchMode } from '../lib/launchMode';
 import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
 import { AdminDispatchMonitorPanel } from './AdminDispatchMonitorPanel';
 import { AdminPreLaunchCleanupPanel } from './AdminPreLaunchCleanupPanel';
+import { AdminSellerTermsPanel } from './AdminSellerTermsPanel';
+import { AdminViolationsDisputesPanel } from './AdminViolationsDisputesPanel';
+import {
+  subscribeToAllPackagingReportsAdmin,
+  subscribeToAllRefundDisputesAdmin,
+  subscribeToAllSellerAppealsAdmin,
+} from '../lib/sellerGovernance';
+import { subscribeToAllSupportTicketsAdmin } from '../lib/bailenAssistant';
 
 type AdminTab =
   | 'orders'
   | 'dispatch'
   | 'stores'
+  | 'seller_terms'
+  | 'seller_governance'
   | 'withdrawals'
   | 'cashin'
   | 'gcash_settings'
@@ -292,6 +303,7 @@ export function AdminPortal({
   >(null);
   const [updatingLaunchMode, setUpdatingLaunchMode] = useState(false);
   const [pendingStoreAppsCount, setPendingStoreAppsCount] = useState(0);
+  const [pendingGovernanceCount, setPendingGovernanceCount] = useState(0);
   const [pendingWithdrawalsCount, setPendingWithdrawalsCount] = useState(0);
   const [pendingCashInCount, setPendingCashInCount] = useState(0);
   const [reconciliationAlertsCount, setReconciliationAlertsCount] = useState(0);
@@ -380,6 +392,7 @@ export function AdminPortal({
   // Real-time Customer Conversations, Seller Support Chats, Promotions & Admin Push Notifications (Firestore)
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [sellerConversations, setSellerConversations] = useState<SellerAdminConversation[]>([]);
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
   const [promotions, setPromotions] = useState<Promotion[]>([]);
   const [adminNotifications, setAdminNotifications] = useState<AdminNotification[]>([]);
   const [adminFcmTokens, setAdminFcmTokens] = useState<AdminFcmToken[]>([]);
@@ -392,9 +405,10 @@ export function AdminPortal({
   } | null>(null);
   const [externalSelectedCustomerId, setExternalSelectedCustomerId] = useState<string | null>(null);
   const [externalMessagesSubTab, setExternalMessagesSubTab] = useState<
-    'support' | 'seller_messages' | 'store_moderation' | null
+    'support' | 'seller_messages' | 'store_moderation' | 'tickets' | null
   >(null);
   const [externalSelectedSellerStoreId, setExternalSelectedSellerStoreId] = useState<string | null>(null);
+  const [externalSelectedTicketId, setExternalSelectedTicketId] = useState<string | null>(null);
   const [storeDeepLink, setStoreDeepLink] = useState<{
     filter?: 'all' | 'pending';
     storeId?: string | null;
@@ -680,6 +694,8 @@ export function AdminPortal({
       }
     );
 
+    const unsubSupportTickets = subscribeToAllSupportTicketsAdmin(setSupportTickets);
+
     return () => {
       unsubStoreApps();
       unsubWithdrawalsBadge();
@@ -688,6 +704,7 @@ export function AdminPortal({
       unsubSellerConvs();
       unsubConvs();
       unsubPromos();
+      unsubSupportTickets();
     };
   }, [notify]);
 
@@ -701,8 +718,13 @@ export function AdminPortal({
     [sellerConversations]
   );
 
+  const totalUnreadSupportTickets = useMemo(
+    () => supportTickets.filter((t) => t.unreadByAdmin).length,
+    [supportTickets]
+  );
+
   const totalUnreadAdminInboxMessages =
-    totalUnreadCustomerMessages + totalUnreadSellerMessages;
+    totalUnreadCustomerMessages + totalUnreadSellerMessages + totalUnreadSupportTickets;
 
   const unreadAdminNotificationsCount = useMemo(
     () => adminNotifications.filter((n) => !n.isRead).length,
@@ -772,6 +794,14 @@ export function AdminPortal({
     }
   }, []);
 
+  const handleOpenSupportTicketFromNotification = useCallback((ticketId?: string) => {
+    setActiveTab('messages');
+    setExternalMessagesSubTab('tickets');
+    if (ticketId) {
+      setExternalSelectedTicketId(ticketId);
+    }
+  }, []);
+
   const navigateFromAdminNotification = useCallback(
     (target: {
       tab?: string;
@@ -793,6 +823,14 @@ export function AdminPortal({
         setActiveTab('dispatch');
         return;
       }
+      if (routeKey === 'seller_governance') {
+        setActiveTab('seller_governance');
+        return;
+      }
+      if (routeKey === 'seller_terms') {
+        setActiveTab('seller_terms');
+        return;
+      }
       if (routeKey === 'store_registration' || routeKey === 'stores') {
         handleOpenStoreApplicationFromNotification({
           storeId: target.storeId,
@@ -806,6 +844,14 @@ export function AdminPortal({
       }
       if (routeKey === 'cash_in_verification' || routeKey === 'cashin') {
         handleOpenCashInFromNotification(target.requestId);
+        return;
+      }
+      if (
+        routeKey === 'support_ticket' ||
+        target.subTab === 'tickets' ||
+        target.category === 'support_ticket'
+      ) {
+        handleOpenSupportTicketFromNotification(target.requestId);
         return;
       }
       if (
@@ -830,6 +876,8 @@ export function AdminPortal({
             setExternalMessagesSubTab('store_moderation');
           } else if (target.subTab === 'seller_messages') {
             setExternalMessagesSubTab('seller_messages');
+          } else if (target.subTab === 'tickets') {
+            setExternalMessagesSubTab('tickets');
           } else {
             setExternalMessagesSubTab('support');
           }
@@ -850,6 +898,7 @@ export function AdminPortal({
       handleOpenStoreApplicationFromNotification,
       handleOpenWithdrawalFromNotification,
       handleOpenCashInFromNotification,
+      handleOpenSupportTicketFromNotification,
       handleOpenSellerConversationFromNotification,
       handleOpenConversationFromNotification,
       handleOpenOrderFromNotification,
@@ -917,6 +966,22 @@ export function AdminPortal({
     const unsubDispatchSettings = subscribeToDispatchSettings((settings) => {
       setDispatchSettings(settings);
     });
+    let pkgPending = 0;
+    let appPending = 0;
+    let dispPending = 0;
+    const syncGovBadge = () => setPendingGovernanceCount(pkgPending + appPending + dispPending);
+    const unsubPkgReports = subscribeToAllPackagingReportsAdmin((list) => {
+      pkgPending = list.filter((r) => r.status === 'pending_review').length;
+      syncGovBadge();
+    });
+    const unsubAppeals = subscribeToAllSellerAppealsAdmin((list) => {
+      appPending = list.filter((a) => a.status === 'pending').length;
+      syncGovBadge();
+    });
+    const unsubDisputes = subscribeToAllRefundDisputesAdmin((list) => {
+      dispPending = list.filter((d) => d.status === 'pending').length;
+      syncGovBadge();
+    });
     return () => {
       unsubNotifs();
       unsubTokens();
@@ -924,6 +989,9 @@ export function AdminPortal({
       unsubDispatches();
       unsubDispatchEvents();
       unsubDispatchSettings();
+      unsubPkgReports();
+      unsubAppeals();
+      unsubDisputes();
     };
   }, [user?.uid]);
 
@@ -2448,6 +2516,8 @@ export function AdminPortal({
                 ['orders', 'Orders'],
                 ['dispatch', 'Dispatch Monitor'],
                 ['stores', 'Stores'],
+                ['seller_governance', 'Strikes & Disputes'],
+                ['seller_terms', 'Seller Terms'],
                 ['withdrawals', 'Withdrawals'],
                 ['cashin', 'Cash-In'],
                 ['gcash_settings', 'GCash'],
@@ -2474,7 +2544,11 @@ export function AdminPortal({
                 title={
                   key === 'dispatch'
                     ? 'Real-Time Open Rider Dispatch Monitor'
-                    : key === 'withdrawals'
+                    : key === 'seller_governance'
+                      ? 'Seller Strikes, Packaging Reports, Appeals & Refund Disputes'
+                      : key === 'seller_terms'
+                        ? 'Manage Published Seller Terms & Legal Acceptance'
+                        : key === 'withdrawals'
                     ? 'Seller Withdrawal Requests & Wallets'
                     : key === 'cashin'
                       ? 'Seller Cash-In Verification'
@@ -2504,6 +2578,11 @@ export function AdminPortal({
                 {key === 'stores' && pendingStoreAppsCount > 0 && (
                   <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
                     {pendingStoreAppsCount > 99 ? '99+' : pendingStoreAppsCount}
+                  </span>
+                )}
+                {key === 'seller_governance' && pendingGovernanceCount > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                    {pendingGovernanceCount > 99 ? '99+' : pendingGovernanceCount}
                   </span>
                 )}
                 {key === 'withdrawals' && pendingWithdrawalsCount > 0 && (
@@ -2632,6 +2711,8 @@ export function AdminPortal({
               ['orders', 'Orders'],
               ['dispatch', 'Dispatch Monitor'],
               ['stores', 'Stores'],
+              ['seller_governance', 'Strikes & Disputes'],
+              ['seller_terms', 'Seller Terms'],
               ['withdrawals', 'Seller Withdrawals'],
               ['cashin', 'Cash-In Verification'],
               ['gcash_settings', 'GCash Settings'],
@@ -2671,6 +2752,11 @@ export function AdminPortal({
               {key === 'stores' && pendingStoreAppsCount > 0 && (
                 <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
                   {pendingStoreAppsCount > 99 ? '99+' : pendingStoreAppsCount}
+                </span>
+              )}
+              {key === 'seller_governance' && pendingGovernanceCount > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white font-mono-num text-[10px] font-bold flex items-center justify-center">
+                  {pendingGovernanceCount > 99 ? '99+' : pendingGovernanceCount}
                 </span>
               )}
               {key === 'withdrawals' && pendingWithdrawalsCount > 0 && (
@@ -3402,6 +3488,25 @@ export function AdminPortal({
               initialApplicationId={storeDeepLink?.applicationId}
               onConsumeDeepLink={() => setStoreDeepLink(null)}
               onPendingCountChange={setPendingStoreAppsCount}
+            />
+          </div>
+        )}
+
+        {/* ================= SELLER TERMS & LEGAL COMPLIANCE ================= */}
+        {activeTab === 'seller_terms' && user && (
+          <div className="rounded-2xl bg-[#141416] border border-zinc-800 p-5 sm:p-6 text-zinc-100">
+            <AdminSellerTermsPanel adminUid={user.uid} onNotify={notify} />
+          </div>
+        )}
+
+        {/* ================= STRIKES, PACKAGING REPORTS, APPEALS & REFUND DISPUTES ================= */}
+        {activeTab === 'seller_governance' && user && (
+          <div className="rounded-2xl bg-[#141416] border border-zinc-800 p-5 sm:p-6 text-zinc-100">
+            <AdminViolationsDisputesPanel
+              adminUid={user.uid}
+              orders={orders}
+              onNotify={notify}
+              onPendingGovernanceCountChange={setPendingGovernanceCount}
             />
           </div>
         )}
@@ -4724,16 +4829,19 @@ cd android && ./gradlew assembleDebug`}
               adminUid={user.uid}
               conversations={conversations}
               sellerConversations={sellerConversations}
+              supportTickets={supportTickets}
               promotions={promotions}
               adminNotifications={adminNotifications}
               adminDeviceCount={adminFcmTokens.length}
               externalSelectedCustomerId={externalSelectedCustomerId}
               externalMessagesSubTab={externalMessagesSubTab}
               externalSelectedSellerStoreId={externalSelectedSellerStoreId}
+              externalSelectedTicketId={externalSelectedTicketId}
               onClearExternalSelectedCustomer={() => setExternalSelectedCustomerId(null)}
               onClearExternalSellerDeepLink={() => {
                 setExternalMessagesSubTab(null);
                 setExternalSelectedSellerStoreId(null);
+                setExternalSelectedTicketId(null);
               }}
               onOpenOrder={handleOpenOrderFromNotification}
               onOpenConversation={handleOpenConversationFromNotification}
@@ -4741,6 +4849,8 @@ cd android && ./gradlew assembleDebug`}
               onOpenWithdrawalRequest={handleOpenWithdrawalFromNotification}
               onOpenCashInRequest={handleOpenCashInFromNotification}
               onOpenSellerConversation={handleOpenSellerConversationFromNotification}
+              onOpenSupportTicket={handleOpenSupportTicketFromNotification}
+              onOpenGovernance={() => setActiveTab('seller_governance')}
               onNotify={notify}
             />
           )}

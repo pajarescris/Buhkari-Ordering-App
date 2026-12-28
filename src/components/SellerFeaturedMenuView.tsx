@@ -56,6 +56,7 @@ import type {
 } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { FoodImage } from './FoodImage';
+import { SellerFeaturedStoreAdSection } from './SellerFeaturedStoreAdSection';
 
 interface SellerFeaturedMenuViewProps {
   sellerUid: string;
@@ -756,6 +757,18 @@ export function SellerFeaturedMenuView({
           </div>
         </div>
       )}
+
+      {/* SECTION 0: PAID FEATURED STORE SPOTLIGHT (TOP-UP BALANCE ONLY) */}
+      <SellerFeaturedStoreAdSection
+        sellerUid={sellerUid}
+        sellerName={sellerName}
+        store={store}
+        topUpBalance={topUpBalance}
+        isPreLaunchMode={isPreLaunchMode}
+        onNotify={onNotify}
+        onOpenWallet={onOpenWallet}
+        onOpenCashIn={onOpenCashIn}
+      />
 
       {/* SECTION A: 1 PERMANENT FREE FEATURED DISH SLOT */}
       <section className="rounded-2xl border border-zinc-800 bg-[#141416] p-5 space-y-4">

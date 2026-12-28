@@ -365,21 +365,24 @@ export async function processVerifiedSellerWithdrawalRequest(
       throw new ApiBusinessError(403, 'Payout account store binding mismatch.');
     }
 
-    // 4. Verify approved & active store ownership
+    // 4. Verify approved or suspended store ownership (suspended sellers retain legitimate withdrawal access unless walletStatus != active)
     const storeDoc = await fetchAuthedFirestoreDoc(
       config,
       `stores/${encodeURIComponent(storeId)}`,
       idToken
     );
+    const storeStatus = clampString(storeDoc?.approvalStatus, 30);
+    const isEligibleStore =
+      (storeStatus === 'APPROVED' && storeDoc?.isActive === true) ||
+      storeStatus === 'SUSPENDED';
     if (
       !storeDoc ||
       clampString(storeDoc.ownerUid, 128) !== sellerUid ||
-      clampString(storeDoc.approvalStatus, 30) !== 'APPROVED' ||
-      storeDoc.isActive !== true
+      !isEligibleStore
     ) {
       throw new ApiBusinessError(
         403,
-        'Only approved and active partner stores can submit withdrawal requests.'
+        'Only approved or temporarily suspended partner stores with an active verified wallet can submit withdrawal requests.'
       );
     }
 

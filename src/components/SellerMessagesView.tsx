@@ -19,17 +19,29 @@ import {
   subscribeToConversationMessages,
 } from '../lib/storeMessaging';
 import {
+  BAILEN_AI_DISPLAY_NAME,
+  getAiConversationId,
+  subscribeToAiConversation,
+  subscribeToUserSupportTickets,
+} from '../lib/bailenAssistant';
+import {
   FIELD_LIMITS,
+  type AiConversation,
   type MarketplaceStore,
   type Order,
   type StoreConversation,
   type StoreMessage,
   type StoreMessageTopic,
+  type SupportTicket,
 } from '../types';
+import { BailenAiAvatar, BailenAiChatThread } from './BailenAiChatThread';
 
 interface SellerMessagesViewProps {
   store: MarketplaceStore;
   sellerUid: string;
+  sellerName?: string;
+  sellerEmail?: string;
+  sellerContextSummary?: string;
   conversations: StoreConversation[];
   orders: Order[];
   initialConversationId?: string | null;
@@ -120,6 +132,9 @@ function CustomerAvatar({
 export function SellerMessagesView({
   store,
   sellerUid,
+  sellerName,
+  sellerEmail,
+  sellerContextSummary,
   conversations,
   orders,
   initialConversationId = null,
@@ -128,11 +143,15 @@ export function SellerMessagesView({
 }: SellerMessagesViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'unread'>('all');
+  const [selectedKind, setSelectedKind] = useState<'ai' | 'customer' | null>(null);
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
   const [mobileShowThread, setMobileShowThread] = useState(false);
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
+
+  const [aiConversation, setAiConversation] = useState<AiConversation | null>(null);
+  const [sellerTickets, setSellerTickets] = useState<SupportTicket[]>([]);
 
   const [messages, setMessages] = useState<StoreMessage[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -144,6 +163,24 @@ export function SellerMessagesView({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const capturedUnreadConvRef = useRef<string | null>(null);
+
+  const aiConversationId = useMemo(
+    () => getAiConversationId('seller', sellerUid, store.storeId),
+    [sellerUid, store.storeId]
+  );
+
+  useEffect(() => {
+    const unsubAiConv = subscribeToAiConversation(aiConversationId, setAiConversation);
+    const unsubTickets = subscribeToUserSupportTickets(
+      sellerUid,
+      'seller',
+      setSellerTickets
+    );
+    return () => {
+      unsubAiConv();
+      unsubTickets();
+    };
+  }, [aiConversationId, sellerUid]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -163,26 +200,46 @@ export function SellerMessagesView({
   // Honor deep-links from push notification tap or Store Alerts click
   useEffect(() => {
     if (!initialConversationId) return;
+    setSelectedKind('customer');
     setSelectedConvId(initialConversationId);
     setMobileShowThread(true);
     onClearInitialConversation?.();
   }, [initialConversationId, onClearInitialConversation]);
 
-  // Auto-select first conversation on desktop if none selected yet
+  // Auto-select first conversation (or Bailen AI Assistant when inbox has no customer chats yet)
   useEffect(() => {
-    if (!selectedConvId && conversations.length > 0) {
+    if (selectedKind !== null) return;
+    if (conversations.length > 0) {
+      setSelectedKind('customer');
       setSelectedConvId(conversations[0].conversationId);
+    } else {
+      setSelectedKind('ai');
     }
-  }, [conversations, selectedConvId]);
+  }, [conversations, selectedKind]);
+
+  const unreadAiTicketsCount = useMemo(
+    () => sellerTickets.filter((t) => t.unreadByUser).length,
+    [sellerTickets]
+  );
+
+  const computedSellerContext = useMemo(() => {
+    if (sellerContextSummary) return sellerContextSummary;
+    const pendingCount = orders.filter((o) =>
+      ['placed', 'pending', 'confirmed', 'preparing'].includes(String(o.status || '').toLowerCase())
+    ).length;
+    return `Store: ${store.name} (${store.category}). Status: ${store.approvalStatus}, currently ${
+      store.isOpen ? 'OPEN' : 'CLOSED'
+    }. Active/pending orders: ${pendingCount}. Total strikes: ${store.strikeCount || 0}.`;
+  }, [sellerContextSummary, store, orders]);
 
   const unreadConversationsCount = useMemo(
-    () => conversations.filter((c) => c.unreadSellerCount > 0).length,
-    [conversations]
+    () => conversations.filter((c) => c.unreadSellerCount > 0).length + (unreadAiTicketsCount > 0 ? 1 : 0),
+    [conversations, unreadAiTicketsCount]
   );
 
   const totalUnreadMessages = useMemo(
-    () => computeTotalSellerUnreadCount(conversations),
-    [conversations]
+    () => computeTotalSellerUnreadCount(conversations) + unreadAiTicketsCount,
+    [conversations, unreadAiTicketsCount]
   );
 
   const filteredConversations = useMemo(() => {
@@ -197,17 +254,25 @@ export function SellerMessagesView({
     });
   }, [conversations, searchQuery, filterMode]);
 
-  const activeConversation = useMemo(
-    () =>
+  const showAiConversationItem = useMemo(() => {
+    if (filterMode === 'unread' && unreadAiTicketsCount === 0) return false;
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return 'bailen ai assistant help wallet store support'.includes(q);
+  }, [filterMode, unreadAiTicketsCount, searchQuery]);
+
+  const activeConversation = useMemo(() => {
+    if (selectedKind === 'ai') return null;
+    return (
       conversations.find((c) => c.conversationId === selectedConvId) ||
       filteredConversations[0] ||
-      null,
-    [conversations, filteredConversations, selectedConvId]
-  );
+      null
+    );
+  }, [selectedKind, conversations, filteredConversations, selectedConvId]);
 
   // Real-time messages subscription strictly scoped to this seller + selected conversation
   useEffect(() => {
-    if (!activeConversation || !sellerUid) {
+    if (selectedKind === 'ai' || !activeConversation || !sellerUid) {
       setMessages([]);
       setLoadingMessages(false);
       return;
@@ -269,7 +334,13 @@ export function SellerMessagesView({
     });
   }, [activeConversation, messages, sellerUid, isThreadPaneVisible, loadingMessages]);
 
+  const handleSelectAi = () => {
+    setSelectedKind('ai');
+    setMobileShowThread(true);
+  };
+
   const handleSelectConversation = (conv: StoreConversation) => {
+    setSelectedKind('customer');
     setSelectedConvId(conv.conversationId);
     setMobileShowThread(true);
   };
@@ -364,12 +435,55 @@ export function SellerMessagesView({
 
           {/* Conversations List */}
           <div className="flex-1 overflow-y-auto divide-y divide-zinc-800/70">
+            {/* Pinned Seller Bailen AI Assistant */}
+            {showAiConversationItem && (
+              <button
+                type="button"
+                onClick={handleSelectAi}
+                className={`w-full text-left px-3.5 py-3 flex items-center gap-3 transition-colors ${
+                  selectedKind === 'ai'
+                    ? 'bg-zinc-800/90 border-l-4 border-l-amber-400'
+                    : 'hover:bg-zinc-900/80 border-l-4 border-l-transparent'
+                }`}
+              >
+                <BailenAiAvatar sizeClass="w-10 h-10" variant="dark" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-sm font-bold text-white truncate">
+                        {BAILEN_AI_DISPLAY_NAME}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold shrink-0">
+                        AI
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-zinc-500 shrink-0">
+                      {aiConversation?.updatedAtMs
+                        ? formatCompactTime(aiConversation.updatedAtMs)
+                        : '24/7'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 mt-0.5">
+                    <p className="text-xs text-zinc-400 truncate">
+                      {aiConversation?.lastMessagePreview ||
+                        'Ask about orders, Dual Wallet, promos & policies'}
+                    </p>
+                    {unreadAiTicketsCount > 0 && (
+                      <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-red-600 text-white font-mono-num text-[10px] font-bold leading-none flex items-center justify-center shrink-0">
+                        {formatUnreadBadgeCount(unreadAiTicketsCount)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </button>
+            )}
+
             {filteredConversations.length === 0 ? (
               <div className="p-8 text-center space-y-2">
                 <MessageSquare className="w-8 h-8 text-zinc-600 mx-auto" />
                 <p className="text-xs font-semibold text-zinc-300">
                   {searchQuery.trim()
-                    ? 'No matching conversations'
+                    ? 'No matching customer conversations'
                     : filterMode === 'unread'
                     ? 'No unread customer messages'
                     : 'No customer messages yet'}
@@ -381,7 +495,9 @@ export function SellerMessagesView({
               </div>
             ) : (
               filteredConversations.map((conv) => {
-                const isSelected = activeConversation?.conversationId === conv.conversationId;
+                const isSelected =
+                  selectedKind !== 'ai' &&
+                  activeConversation?.conversationId === conv.conversationId;
                 return (
                   <button
                     key={conv.conversationId}
@@ -438,23 +554,36 @@ export function SellerMessagesView({
           </div>
         </aside>
 
-        {/* RIGHT PANE: Active Customer Thread */}
+        {/* RIGHT PANE: Active AI or Customer Thread */}
         <section
           className={`lg:col-span-8 flex-col overflow-hidden bg-[#101013] ${
             mobileShowThread ? 'flex' : 'hidden lg:flex'
           }`}
         >
-          {!activeConversation ? (
+          {selectedKind === 'ai' ? (
+            <BailenAiChatThread
+              role="seller"
+              variant="dark"
+              userId={sellerUid}
+              userName={sellerName || store.ownerName || store.name}
+              userEmail={sellerEmail || store.ownerEmail || ''}
+              storeId={store.storeId}
+              storeName={store.name}
+              contextSummary={computedSellerContext}
+              isVisible={isThreadPaneVisible}
+              onBack={() => setMobileShowThread(false)}
+              onError={(_title, body) => onNotify(body, 'err')}
+            />
+          ) : !activeConversation ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2.5">
               <div className="w-14 h-14 rounded-2xl bg-zinc-900 border border-zinc-800 flex items-center justify-center text-amber-400">
                 <MessageSquare className="w-7 h-7" />
               </div>
               <h3 className="font-serif text-lg font-bold text-white">
-                Select a customer conversation
+                Select a conversation
               </h3>
               <p className="text-xs text-zinc-400 max-w-sm">
-                Reply to food inquiries, confirm dish availability, and answer customer order
-                questions in real time.
+                Chat with Bailen AI Assistant for instant store help, or reply to customer food and order inquiries in real time.
               </p>
             </div>
           ) : (

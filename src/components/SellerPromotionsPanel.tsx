@@ -288,16 +288,27 @@ export const SellerPromotionsPanel: React.FC<SellerPromotionsPanelProps> = ({
         </div>
         <button
           type="button"
+          disabled={store.approvalStatus !== 'APPROVED' || !store.isActive}
           onClick={() => {
             resetForm();
             setShowForm(true);
           }}
-          className="inline-flex items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-rose-700"
+          className="inline-flex items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-45 disabled:cursor-not-allowed"
         >
           <Plus className="h-4 w-4" />
-          New Store Promo
+          {store.approvalStatus === 'SUSPENDED' ? 'Suspended (Blocked)' : 'New Store Promo'}
         </button>
       </div>
+
+      {(store.approvalStatus !== 'APPROVED' || !store.isActive) && (
+        <div className="flex items-start gap-2.5 rounded-2xl border border-red-200 bg-red-50 p-4 text-xs text-red-800">
+          <AlertCircle className="h-4 w-4 shrink-0 text-red-600 mt-0.5" />
+          <span>
+            Promotions and new marketing campaigns are paused while your store status is{' '}
+            <strong>{store.approvalStatus}</strong>. Your existing promo history remains preserved.
+          </span>
+        </div>
+      )}
 
       {/* Earning Balance Free Shipping Banner */}
       <div className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 sm:flex-row sm:items-center sm:justify-between">

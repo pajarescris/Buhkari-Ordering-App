@@ -10,6 +10,8 @@ import {
   ChevronRight,
   Clock,
   Edit3,
+  ExternalLink,
+  FileText,
   Home,
   Loader2,
   Lock,
@@ -132,6 +134,7 @@ import {
   type AppPortal,
   type CartItem,
   type Conversation,
+  type CustomerLegalAcceptance,
   type CustomerNotificationSettings,
   type DeliveryAddressFields,
   type DeliveryArea,
@@ -206,6 +209,18 @@ import {
 } from './CustomerAuthModal';
 import { CustomerStaySignedInModal } from './CustomerStaySignedInModal';
 import { CustomerWelcomeModal } from './CustomerWelcomeModal';
+import { CustomerPrivacyPolicyModal } from './CustomerPrivacyPolicyModal';
+import { CustomerTermsAcceptanceModal } from './CustomerTermsAcceptanceModal';
+import {
+  CURRENT_CUSTOMER_PRIVACY_POLICY_VERSION,
+  CURRENT_CUSTOMER_TERMS_EFFECTIVE_DATE,
+  CURRENT_CUSTOMER_TERMS_VERSION,
+  detectLegalAcceptancePlatform,
+  hasAcceptedCurrentCustomerLegal,
+  saveCustomerLegalAcceptance,
+  shouldRequireCustomerLegalGate,
+  subscribeToCustomerLegalAcceptance,
+} from '../lib/customerLegal';
 import { shouldShowStaySignedInPrompt } from '../lib/customerPersistence';
 import { PWAInstallButton } from './PWAInstallButton';
 import { MarketplaceHome } from './MarketplaceHome';
@@ -625,6 +640,54 @@ export function CustomerPortal({
   const [authModalMode, setAuthModalMode] = useState<CustomerAuthMode>('login');
   const [authModalContext, setAuthModalContext] = useState<string | undefined>(undefined);
   const [showStaySignedInModal, setShowStaySignedInModal] = useState(false);
+
+  // Customer Terms & Conditions + Privacy Policy live acceptance state (customer-only scope)
+  const [customerLegalRecord, setCustomerLegalRecord] = useState<CustomerLegalAcceptance | null>(
+    null
+  );
+  const [legalLoading, setLegalLoading] = useState(false);
+  const [optimisticLegalKey, setOptimisticLegalKey] = useState<string | null>(null);
+  const [savingLegalAcceptance, setSavingLegalAcceptance] = useState(false);
+  const [legalGateError, setLegalGateError] = useState<string | null>(null);
+  const [showReadOnlyTermsModal, setShowReadOnlyTermsModal] = useState(false);
+  const [showReadOnlyPrivacyModal, setShowReadOnlyPrivacyModal] = useState(false);
+
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || isAdmin || isRider) {
+      setCustomerLegalRecord(null);
+      setLegalLoading(false);
+      setOptimisticLegalKey(null);
+      setLegalGateError(null);
+      return;
+    }
+
+    setLegalLoading(true);
+    setLegalGateError(null);
+    const unsub = subscribeToCustomerLegalAcceptance(
+      uid,
+      CURRENT_CUSTOMER_TERMS_VERSION,
+      CURRENT_CUSTOMER_PRIVACY_POLICY_VERSION,
+      (record) => {
+        setCustomerLegalRecord(record);
+        setLegalLoading(false);
+      },
+      () => {
+        setLegalLoading(false);
+      }
+    );
+    return () => unsub();
+  }, [user?.uid, isAdmin, isRider]);
+
+  const showCustomerLegalGate = shouldRequireCustomerLegalGate({
+    uid: user?.uid,
+    isAdmin,
+    isRider,
+    authModalOpen: showAuthModal,
+    acceptanceLoading: legalLoading,
+    currentAcceptance: customerLegalRecord,
+    optimisticAcceptedKey: optimisticLegalKey,
+  });
 
   const openCustomerSignIn = useCallback(
     (context?: string, mode: CustomerAuthMode = 'login') => {
@@ -6159,7 +6222,7 @@ export function CustomerPortal({
                     Continue with Google
                   </button>
                 </div>
-                <div className="pt-4 border-t border-zinc-100 flex items-center justify-center">
+                <div className="pt-4 border-t border-zinc-100 flex flex-wrap items-center justify-center gap-3">
                   <button
                     type="button"
                     onClick={() => openStoreRegistrationModal('form')}
@@ -6167,6 +6230,22 @@ export function CustomerPortal({
                   >
                     <Store className="w-3.5 h-3.5" />
                     <span>Register Your Store</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowReadOnlyTermsModal(true)}
+                    className="min-h-[40px] px-3 py-2 rounded-xl text-xs font-semibold text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors inline-flex items-center justify-center gap-1.5"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Terms &amp; Conditions</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowReadOnlyPrivacyModal(true)}
+                    className="min-h-[40px] px-3 py-2 rounded-xl text-xs font-semibold text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition-colors inline-flex items-center justify-center gap-1.5"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Privacy Policy</span>
                   </button>
                 </div>
               </div>
@@ -6685,6 +6764,54 @@ export function CustomerPortal({
                         </div>
                       );
                     })}
+                  </div>
+                </section>
+
+                {/* Legal & Privacy Policy Review */}
+                <section className="bg-white border border-zinc-200 rounded-2xl p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-base font-bold text-zinc-900 flex items-center gap-2">
+                        <FileText className="w-4 h-4 text-[#991B1B]" />
+                        <span>Legal &amp; Privacy Policies</span>
+                      </h2>
+                      <p className="text-xs text-zinc-500 mt-0.5">
+                        Bailen Food Hub Customer Terms &amp; Conditions (v
+                        {CURRENT_CUSTOMER_TERMS_VERSION}) and RA 10173 Privacy Policy · Effective{' '}
+                        {CURRENT_CUSTOMER_TERMS_EFFECTIVE_DATE}
+                      </p>
+                    </div>
+                    {hasAcceptedCurrentCustomerLegal(customerLegalRecord) && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Accepted v{CURRENT_CUSTOMER_TERMS_VERSION}</span>
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowReadOnlyTermsModal(true)}
+                      className="min-h-[44px] px-4 py-2.5 rounded-xl border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-xs sm:text-sm font-semibold text-zinc-800 flex items-center justify-between gap-2"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <FileText className="w-4 h-4 text-[#991B1B]" />
+                        <span>Customer Terms &amp; Conditions</span>
+                      </span>
+                      <ExternalLink className="w-3.5 h-3.5 text-zinc-400" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowReadOnlyPrivacyModal(true)}
+                      className="min-h-[44px] px-4 py-2.5 rounded-xl border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-xs sm:text-sm font-semibold text-zinc-800 flex items-center justify-between gap-2"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <ShieldCheck className="w-4 h-4 text-[#991B1B]" />
+                        <span>Privacy Policy (RA 10173)</span>
+                      </span>
+                      <ExternalLink className="w-3.5 h-3.5 text-zinc-400" />
+                    </button>
                   </div>
                 </section>
               </>
@@ -7243,7 +7370,15 @@ export function CustomerPortal({
         open={showAuthModal}
         initialMode={authModalMode}
         onClose={() => setShowAuthModal(false)}
-        onAuthenticated={({ isNewRegistration }) => {
+        onLegalAccepted={(acceptance) => {
+          setCustomerLegalRecord(acceptance);
+          setOptimisticLegalKey(acceptance.acceptanceId);
+        }}
+        onAuthenticated={({ isNewRegistration, legalAccepted }) => {
+          if (legalAccepted) {
+            setCustomerLegalRecord(legalAccepted);
+            setOptimisticLegalKey(legalAccepted.acceptanceId);
+          }
           if (
             shouldShowStaySignedInPrompt({
               isNewRegistration,
@@ -7257,9 +7392,81 @@ export function CustomerPortal({
         contextMessage={authModalContext}
       />
 
+      {/* Blocking Legal Acceptance Gate for Existing Customers & New Google Sign-Ups Without Current Version Acceptance */}
+      <CustomerTermsAcceptanceModal
+        open={showCustomerLegalGate}
+        mode="accept"
+        title="Customer Terms and Conditions"
+        subtitle="Please review and accept our Customer Terms and Conditions and Privacy Policy to continue using your Bailen Food Hub customer account."
+        busy={savingLegalAcceptance}
+        errorMessage={legalGateError}
+        onOpenPrivacyPolicy={() => setShowReadOnlyPrivacyModal(true)}
+        onAgreeAndContinue={async () => {
+          if (!user?.uid || savingLegalAcceptance) return;
+          setSavingLegalAcceptance(true);
+          setLegalGateError(null);
+          try {
+            const saved = await saveCustomerLegalAcceptance({
+              uid: user.uid,
+              termsVersion: CURRENT_CUSTOMER_TERMS_VERSION,
+              privacyPolicyVersion: CURRENT_CUSTOMER_PRIVACY_POLICY_VERSION,
+              platform: detectLegalAcceptancePlatform(),
+            });
+            setCustomerLegalRecord(saved);
+            setOptimisticLegalKey(saved.acceptanceId);
+            showToast(
+              'Agreement Recorded',
+              'Thank you for accepting the Bailen Food Hub Customer Terms and Conditions and Privacy Policy.',
+              'success'
+            );
+          } catch (err) {
+            setLegalGateError(
+              `Could not save your acceptance (${formatUserFriendlyError(err)}). Please try again.`
+            );
+          } finally {
+            setSavingLegalAcceptance(false);
+          }
+        }}
+        onDecline={async () => {
+          await handleCustomerSignOut();
+          setActiveTab('menu');
+        }}
+        secondaryEscapeLabel={isApprovedSeller ? 'Open Seller Dashboard Instead' : undefined}
+        onSecondaryEscape={
+          isApprovedSeller ? () => onSwitchPortal('seller') : undefined
+        }
+      />
+
+      {/* Read-Only Terms & Conditions Modal (Account / Guest Review) */}
+      <CustomerTermsAcceptanceModal
+        open={showReadOnlyTermsModal && !showCustomerLegalGate}
+        mode="readonly"
+        title="Customer Terms and Conditions"
+        onCloseReadOnly={() => setShowReadOnlyTermsModal(false)}
+        onOpenPrivacyPolicy={() => setShowReadOnlyPrivacyModal(true)}
+      />
+
+      {/* Dedicated Privacy Policy Modal */}
+      <CustomerPrivacyPolicyModal
+        open={showReadOnlyPrivacyModal}
+        closeLabel={
+          showReadOnlyTermsModal || showCustomerLegalGate
+            ? 'Back to Terms & Conditions'
+            : 'Close'
+        }
+        onClose={() => setShowReadOnlyPrivacyModal(false)}
+      />
+
       {/* Post-Registration "Save Login for Next Time?" Confirmation Modal */}
       <CustomerStaySignedInModal
-        open={Boolean(user && !isAdmin && !isRider && !showAuthModal && showStaySignedInModal)}
+        open={Boolean(
+          user &&
+            !isAdmin &&
+            !isRider &&
+            !showAuthModal &&
+            !showCustomerLegalGate &&
+            showStaySignedInModal
+        )}
         onStaySignedIn={async () => {
           await setCustomerAuthPersistence('local');
           setShowStaySignedInModal(false);
@@ -7294,6 +7501,7 @@ export function CustomerPortal({
             !isAdmin &&
             !isRider &&
             !showAuthModal &&
+            !showCustomerLegalGate &&
             !showStaySignedInModal
         )}
         customerName={profile?.displayName || user?.displayName}

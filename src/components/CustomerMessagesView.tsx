@@ -40,6 +40,14 @@ import {
   computeTotalCustomerUnreadCount,
   formatUnreadBadgeCount,
 } from '../lib/storeMessaging';
+import {
+  BAILEN_AI_DISPLAY_NAME,
+  getAiConversationId,
+  subscribeToAiConversation,
+  subscribeToUserSupportTickets,
+} from '../lib/bailenAssistant';
+import type { AiConversation, SupportTicket } from '../types';
+import { BailenAiAvatar, BailenAiChatThread } from './BailenAiChatThread';
 import { StoreChatThread, type StoreChatTargetStore } from './StoreChatThread';
 
 export interface CustomerMessageTarget {
@@ -479,6 +487,7 @@ function BuhkariSupportThread({
 }
 
 type SelectedThread =
+  | { kind: 'ai' }
   | { kind: 'support' }
   | { kind: 'store'; storeId: string; conversationId?: string };
 
@@ -505,6 +514,26 @@ export function CustomerMessagesView({
   const [searchQuery, setSearchQuery] = useState('');
   const [newChatModalOpen, setNewChatModalOpen] = useState(false);
   const [storePickerSearch, setStorePickerSearch] = useState('');
+  const [aiConversation, setAiConversation] = useState<AiConversation | null>(null);
+  const [customerTickets, setCustomerTickets] = useState<SupportTicket[]>([]);
+
+  const aiConversationId = useMemo(
+    () => getAiConversationId('customer', customerId),
+    [customerId]
+  );
+
+  useEffect(() => {
+    const unsubAiConv = subscribeToAiConversation(aiConversationId, setAiConversation);
+    const unsubTickets = subscribeToUserSupportTickets(
+      customerId,
+      'customer',
+      setCustomerTickets
+    );
+    return () => {
+      unsubAiConv();
+      unsubTickets();
+    };
+  }, [aiConversationId, customerId]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -592,8 +621,26 @@ export function CustomerMessagesView({
     [storeConversations]
   );
 
+  const aiUnreadCount = useMemo(
+    () => customerTickets.filter((t) => t.unreadByUser).length,
+    [customerTickets]
+  );
+
+  const customerContextSummary = useMemo(() => {
+    const latestOrders = orders
+      .slice(0, 3)
+      .map(
+        (o) =>
+          `Order ${o.orderNumber}: status=${o.status}, total=₱${Number(o.totalAmount || 0).toFixed(2)}`
+      )
+      .join('; ');
+    return `Active approved stores: ${approvedStores.length}. ${
+      latestOrders ? `Customer recent orders: ${latestOrders}.` : 'Customer has no recent orders yet.'
+    }`;
+  }, [orders, approvedStores.length]);
+
   const supportUnread = Math.max(0, Math.floor(Number(conversation?.unreadCustomerCount) || 0));
-  const totalUnread = supportUnread + totalStoreUnread;
+  const totalUnread = supportUnread + totalStoreUnread + aiUnreadCount;
 
   // Resolve active store chat target details
   const activeStoreChat = useMemo((): {
@@ -645,6 +692,11 @@ export function CustomerMessagesView({
 
     return null;
   }, [selectedThread, storeById, storeConversations]);
+
+  const handleOpenAi = () => {
+    setSelectedThread({ kind: 'ai' });
+    setMobileShowThread(true);
+  };
 
   const handleOpenSupport = () => {
     setSelectedThread({ kind: 'support' });
@@ -710,6 +762,50 @@ export function CustomerMessagesView({
 
           {/* Conversations Scroll Area */}
           <div className="flex-1 overflow-y-auto divide-y divide-zinc-100">
+            {/* Pinned Bailen AI Assistant */}
+            {(!searchQuery.trim() ||
+              'bailen ai assistant help bot'.includes(searchQuery.trim().toLowerCase())) && (
+              <button
+                type="button"
+                onClick={handleOpenAi}
+                className={`w-full text-left px-3.5 py-3 flex items-center gap-3 transition-colors ${
+                  selectedThread.kind === 'ai'
+                    ? 'bg-red-50/70 border-l-4 border-l-[#991B1B]'
+                    : 'hover:bg-zinc-50 border-l-4 border-l-transparent'
+                }`}
+              >
+                <BailenAiAvatar sizeClass="w-11 h-11" variant="light" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-sm font-bold text-zinc-900 truncate">
+                        {BAILEN_AI_DISPLAY_NAME}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold shrink-0">
+                        AI
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-zinc-400 shrink-0">
+                      {aiConversation?.updatedAtMs
+                        ? formatCompactTime(aiConversation.updatedAtMs)
+                        : '24/7'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 mt-0.5">
+                    <p className="text-xs text-zinc-500 truncate">
+                      {aiConversation?.lastMessagePreview ||
+                        'Instant answers for orders, delivery & app help'}
+                    </p>
+                    {aiUnreadCount > 0 && (
+                      <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-red-600 text-white text-[10px] font-bold font-mono-num leading-none flex items-center justify-center shrink-0">
+                        {formatUnreadBadgeCount(aiUnreadCount)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </button>
+            )}
+
             {/* Pinned Bailen Food Hub Support */}
             {(!searchQuery.trim() ||
               'bailen food hub support'.includes(searchQuery.trim().toLowerCase())) && (
@@ -862,7 +958,19 @@ export function CustomerMessagesView({
             mobileShowThread ? 'flex' : 'hidden md:flex'
           }`}
         >
-          {selectedThread.kind === 'support' ? (
+          {selectedThread.kind === 'ai' ? (
+            <BailenAiChatThread
+              role="customer"
+              variant="light"
+              userId={customerId}
+              userName={customerName}
+              userEmail={customerEmail}
+              contextSummary={customerContextSummary}
+              isVisible={isThreadPaneVisible}
+              onBack={() => setMobileShowThread(false)}
+              onError={onError}
+            />
+          ) : selectedThread.kind === 'support' ? (
             <BuhkariSupportThread
               customerId={customerId}
               customerName={customerName}

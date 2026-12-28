@@ -97,6 +97,7 @@ const TX_TYPE_LABELS: Record<WalletTransactionType, string> = {
   withdrawal_payment: 'Withdrawal Paid',
   admin_adjustment: 'Admin Adjustment',
   featured_menu_fee: 'Featured Menu Promotion',
+  store_featured_fee: 'Featured Store Ad Promotion',
   cash_in_credit: 'Manual GCash Cash-In',
   earning_to_topup_out: 'Transfer to Top-Up Balance',
   earning_to_topup_in: 'Received from Earning Balance',
@@ -104,6 +105,7 @@ const TX_TYPE_LABELS: Record<WalletTransactionType, string> = {
   promo_shipping_reserve: 'Free Shipping Reserved',
   promo_shipping_refund: 'Free Shipping Refunded',
   promo_shipping_settled: 'Free Shipping Settled',
+  refund_dispute_deduction: 'Refund Dispute Deduction',
 };
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -115,11 +117,13 @@ const SOURCE_LABELS: Record<string, string> = {
   admin_manual_adjustment: 'Admin Adjustment',
   admin_commission_reversal: 'Commission Reversal Refund',
   featured_menu_payment: 'Featured Menu Promotion Payment',
+  featured_store_payment: 'Paid Featured Store Ad Payment',
   admin_cashin_approval: 'Admin Verified GCash Cash-In',
   seller_earning_transfer: 'Earning → Top-Up Transfer',
   promo_shipping_reserve: 'Seller-Funded Free Shipping Reserve',
   promo_shipping_refund: 'Cancelled Order Free Shipping Refund',
   promo_shipping_settlement: 'Delivered Free Shipping Settlement',
+  refund_dispute_resolution: 'Admin Refund Dispute Settlement',
   cloud_function: 'Platform Settlement',
 };
 

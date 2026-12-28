@@ -21,6 +21,7 @@ import {
   ShieldCheck,
   Sparkles,
   Store,
+  Ticket,
   Trash2,
   Truck,
   Upload,
@@ -72,10 +73,18 @@ import {
   subscribeToSellerAdminMessages,
 } from '../lib/sellerAdminMessaging';
 import {
+  markSupportTicketReadByAdmin,
+  sendAdminTicketReply,
+  subscribeToEscalatedAiMessagesAdmin,
+  subscribeToSupportTicketMessages,
+  updateSupportTicketStatusAdmin,
+} from '../lib/bailenAssistant';
+import {
   FIELD_LIMITS,
   type AdminCustomerRecord,
   type AdminNotification,
   type AdminNotificationCategory,
+  type AiChatMessage,
   type Conversation,
   type CustomerMessage,
   type MessageCategory,
@@ -87,6 +96,9 @@ import {
   type StoreAnnouncement,
   type StoreConversation,
   type StoreMessage,
+  type SupportTicket,
+  type SupportTicketMessage,
+  type SupportTicketStatus,
 } from '../types';
 
 export type AdminCommsMode = 'messages' | 'promotions' | 'notifications';
@@ -96,12 +108,14 @@ interface AdminCommunicationsHubProps {
   adminUid: string;
   conversations: Conversation[];
   sellerConversations?: SellerAdminConversation[];
+  supportTickets?: SupportTicket[];
   promotions: Promotion[];
   adminNotifications?: AdminNotification[];
   adminDeviceCount?: number;
   externalSelectedCustomerId?: string | null;
-  externalMessagesSubTab?: 'support' | 'seller_messages' | 'store_moderation' | null;
+  externalMessagesSubTab?: 'support' | 'seller_messages' | 'store_moderation' | 'tickets' | null;
   externalSelectedSellerStoreId?: string | null;
+  externalSelectedTicketId?: string | null;
   onClearExternalSelectedCustomer?: () => void;
   onClearExternalSellerDeepLink?: () => void;
   onOpenOrder?: (orderId: string) => void;
@@ -110,6 +124,8 @@ interface AdminCommunicationsHubProps {
   onOpenWithdrawalRequest?: (requestId: string) => void;
   onOpenCashInRequest?: (requestId: string) => void;
   onOpenSellerConversation?: (storeId: string) => void;
+  onOpenSupportTicket?: (ticketId?: string) => void;
+  onOpenGovernance?: () => void;
   onNotify: (text: string, tone?: 'success' | 'error') => void;
 }
 
@@ -149,12 +165,14 @@ export function AdminCommunicationsHub({
   adminUid,
   conversations,
   sellerConversations = [],
+  supportTickets = [],
   promotions,
   adminNotifications = [],
   adminDeviceCount = 0,
   externalSelectedCustomerId = null,
   externalMessagesSubTab = null,
   externalSelectedSellerStoreId = null,
+  externalSelectedTicketId = null,
   onClearExternalSelectedCustomer,
   onClearExternalSellerDeepLink,
   onOpenOrder,
@@ -163,6 +181,8 @@ export function AdminCommunicationsHub({
   onOpenWithdrawalRequest,
   onOpenCashInRequest,
   onOpenSellerConversation,
+  onOpenSupportTicket,
+  onOpenGovernance,
   onNotify,
 }: AdminCommunicationsHubProps) {
   const [customers, setCustomers] = useState<AdminCustomerRecord[]>([]);
@@ -176,7 +196,9 @@ export function AdminCommunicationsHub({
   const [markingSingleNotifId, setMarkingSingleNotifId] = useState<string | null>(null);
 
   // Messaging state
-  const [messagesSubTab, setMessagesSubTab] = useState<'support' | 'seller_messages' | 'store_moderation'>('support');
+  const [messagesSubTab, setMessagesSubTab] = useState<
+    'support' | 'seller_messages' | 'store_moderation' | 'tickets'
+  >('support');
   const [convFilter, setConvFilter] = useState<'all' | 'unread' | 'open' | 'resolved'>('all');
   const [convSearch, setConvSearch] = useState('');
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
@@ -198,6 +220,17 @@ export function AdminCommunicationsHub({
   const [sellerReplyDraft, setSellerReplyDraft] = useState('');
   const [sendingSellerReply, setSendingSellerReply] = useState(false);
   const sellerThreadBottomRef = useRef<HTMLDivElement | null>(null);
+
+  // Escalated Support Tickets (from Bailen AI Assistant)
+  const [ticketFilter, setTicketFilter] = useState<'all' | 'unread' | 'customer' | 'seller' | 'resolved'>('all');
+  const [ticketSearch, setTicketSearch] = useState('');
+  const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
+  const [ticketMsgs, setTicketMsgs] = useState<SupportTicketMessage[]>([]);
+  const [loadingTicketMsgs, setLoadingTicketMsgs] = useState(false);
+  const [ticketAiTranscript, setTicketAiTranscript] = useState<AiChatMessage[]>([]);
+  const [ticketReplyDraft, setTicketReplyDraft] = useState('');
+  const [sendingTicketReply, setSendingTicketReply] = useState(false);
+  const [updatingTicketStatus, setUpdatingTicketStatus] = useState(false);
 
   // Admin Moderation: Customer <-> Partner Store conversations
   const [storeConvs, setStoreConvs] = useState<StoreConversation[]>([]);
@@ -320,10 +353,12 @@ export function AdminCommunicationsHub({
     }
   }, [mode, externalSelectedCustomerId, onClearExternalSelectedCustomer]);
 
-  // Honor deep-link navigation to Seller <-> Admin direct conversation or specific sub-tab
+  // Honor deep-link navigation to Seller <-> Admin direct conversation, Support Ticket, or sub-tab
   useEffect(() => {
     if (mode !== 'messages') return;
-    if (!externalMessagesSubTab && !externalSelectedSellerStoreId) return;
+    if (!externalMessagesSubTab && !externalSelectedSellerStoreId && !externalSelectedTicketId) {
+      return;
+    }
     if (externalMessagesSubTab) {
       setMessagesSubTab(externalMessagesSubTab);
     }
@@ -332,11 +367,17 @@ export function AdminCommunicationsHub({
       setSellerConvFilter('all');
       setSelectedSellerConvId(getSellerAdminConversationId(externalSelectedSellerStoreId));
     }
+    if (externalSelectedTicketId) {
+      setMessagesSubTab('tickets');
+      setTicketFilter('all');
+      setSelectedTicketId(externalSelectedTicketId);
+    }
     onClearExternalSellerDeepLink?.();
   }, [
     mode,
     externalMessagesSubTab,
     externalSelectedSellerStoreId,
+    externalSelectedTicketId,
     onClearExternalSellerDeepLink,
   ]);
 
@@ -418,6 +459,126 @@ export function AdminCommunicationsHub({
       onNotify(formatUserFriendlyError(err), 'error');
     } finally {
       setSendingSellerReply(false);
+    }
+  };
+
+  // Support Tickets filtered + active selection
+  const totalUnreadTickets = useMemo(
+    () => supportTickets.filter((t) => t.unreadByAdmin).length,
+    [supportTickets]
+  );
+
+  const filteredSupportTickets = useMemo(() => {
+    const q = ticketSearch.trim().toLowerCase();
+    return supportTickets.filter((t) => {
+      if (ticketFilter === 'unread' && !t.unreadByAdmin) return false;
+      if (ticketFilter === 'customer' && t.userType !== 'customer') return false;
+      if (ticketFilter === 'seller' && t.userType !== 'seller') return false;
+      if (ticketFilter === 'resolved' && t.status !== 'Resolved' && t.status !== 'Closed') {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        t.ticketNumber.toLowerCase().includes(q) ||
+        t.subject.toLowerCase().includes(q) ||
+        t.userName.toLowerCase().includes(q) ||
+        (t.storeName || '').toLowerCase().includes(q) ||
+        t.category.toLowerCase().includes(q)
+      );
+    });
+  }, [supportTickets, ticketFilter, ticketSearch]);
+
+  const activeTicket = useMemo(
+    () =>
+      supportTickets.find((t) => t.ticketId === selectedTicketId) ||
+      filteredSupportTickets[0] ||
+      null,
+    [supportTickets, filteredSupportTickets, selectedTicketId]
+  );
+
+  useEffect(() => {
+    if (mode === 'messages' && messagesSubTab === 'tickets' && !selectedTicketId && supportTickets[0]) {
+      setSelectedTicketId(supportTickets[0].ticketId);
+    }
+  }, [mode, messagesSubTab, selectedTicketId, supportTickets]);
+
+  useEffect(() => {
+    if (mode !== 'messages' || messagesSubTab !== 'tickets' || !activeTicket) {
+      setTicketMsgs([]);
+      setTicketAiTranscript([]);
+      return;
+    }
+    setLoadingTicketMsgs(true);
+    const unsubMsgs = subscribeToSupportTicketMessages(
+      activeTicket.ticketId,
+      null,
+      (list) => {
+        setTicketMsgs(list);
+        setLoadingTicketMsgs(false);
+      },
+      (err) => {
+        setLoadingTicketMsgs(false);
+        onNotify(formatUserFriendlyError(err), 'error');
+      }
+    );
+    const unsubAiTranscript = activeTicket.conversationId
+      ? subscribeToEscalatedAiMessagesAdmin(
+          activeTicket.conversationId,
+          true,
+          setTicketAiTranscript
+        )
+      : () => {};
+
+    if (activeTicket.unreadByAdmin) {
+      void markSupportTicketReadByAdmin(activeTicket);
+    }
+
+    return () => {
+      unsubMsgs();
+      unsubAiTranscript();
+    };
+  }, [mode, messagesSubTab, activeTicket?.ticketId, activeTicket?.conversationId, activeTicket?.unreadByAdmin, onNotify]);
+
+  const handleSendTicketAdminReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeTicket || !ticketReplyDraft.trim() || sendingTicketReply) return;
+    setSendingTicketReply(true);
+    try {
+      const res = await sendAdminTicketReply({
+        ticket: activeTicket,
+        adminUid,
+        adminName: 'Bailen Food Hub Admin',
+        replyText: ticketReplyDraft.trim(),
+        nextStatus: 'Replied',
+      });
+      setTicketReplyDraft('');
+      onNotify(
+        res.deliveredToInbox
+          ? `Replied to ${activeTicket.ticketNumber} and delivered to the user's Messages inbox.`
+          : `Replied to ${activeTicket.ticketNumber}.`
+      );
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setSendingTicketReply(false);
+    }
+  };
+
+  const handleChangeTicketStatus = async (status: SupportTicketStatus) => {
+    if (!activeTicket || updatingTicketStatus) return;
+    setUpdatingTicketStatus(true);
+    try {
+      await updateSupportTicketStatusAdmin({
+        ticket: activeTicket,
+        status,
+        adminUid,
+        adminName: 'Bailen Food Hub Admin',
+      });
+      onNotify(`Ticket ${activeTicket.ticketNumber} updated to ${status}.`);
+    } catch (err) {
+      onNotify(formatUserFriendlyError(err), 'error');
+    } finally {
+      setUpdatingTicketStatus(false);
     }
   };
 
@@ -935,6 +1096,23 @@ export function AdminCommunicationsHub({
                 <ShieldCheck className="w-3.5 h-3.5" />
                 <span>Partner Store Chats</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setMessagesSubTab('tickets')}
+                className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                  messagesSubTab === 'tickets'
+                    ? 'bg-[#991B1B] text-white'
+                    : 'text-zinc-600 hover:text-zinc-900'
+                }`}
+              >
+                <Ticket className="w-3.5 h-3.5" />
+                <span>Support Tickets</span>
+                {totalUnreadTickets > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-amber-400 text-zinc-950 font-mono-num text-[10px] font-bold flex items-center justify-center">
+                    {totalUnreadTickets > 99 ? '99+' : totalUnreadTickets}
+                  </span>
+                )}
+              </button>
             </div>
 
             {messagesSubTab === 'support' && (
@@ -1277,6 +1455,262 @@ export function AdminCommunicationsHub({
                       })
                     )}
                   </div>
+                </>
+              )}
+            </div>
+          </div>
+        ) : messagesSubTab === 'tickets' ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[620px]">
+            {/* Left Pane: Escalated AI Support Tickets List */}
+            <div className="lg:col-span-4 bg-white border border-zinc-200 rounded-2xl flex flex-col overflow-hidden h-[520px] lg:h-[680px]">
+              <div className="p-3 border-b border-zinc-200 bg-zinc-50 space-y-2.5">
+                <div className="relative">
+                  <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="search"
+                    value={ticketSearch}
+                    onChange={(e) => setTicketSearch(e.target.value)}
+                    placeholder="Search ticket #, subject, user..."
+                    className="w-full min-h-[38px] pl-9 pr-3 py-1.5 rounded-xl border border-zinc-200 bg-white text-xs text-zinc-900 focus:outline-none focus:border-[#991B1B]"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {(['all', 'unread', 'customer', 'seller', 'resolved'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setTicketFilter(f)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold capitalize whitespace-nowrap ${
+                        ticketFilter === f
+                          ? 'bg-[#991B1B] text-white'
+                          : 'bg-white border border-zinc-200 text-zinc-600 hover:bg-zinc-100'
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto divide-y divide-zinc-100">
+                {filteredSupportTickets.length === 0 ? (
+                  <div className="p-8 text-center space-y-2 text-xs text-zinc-500">
+                    <Ticket className="w-8 h-8 text-zinc-300 mx-auto" />
+                    <p className="font-semibold text-zinc-700">No support tickets found</p>
+                    <p>
+                      Tickets escalated from Customer or Seller Bailen AI Assistant chats appear here in real time.
+                    </p>
+                  </div>
+                ) : (
+                  filteredSupportTickets.map((tkt) => {
+                    const isSelected = activeTicket?.ticketId === tkt.ticketId;
+                    return (
+                      <button
+                        key={tkt.ticketId}
+                        type="button"
+                        onClick={() => setSelectedTicketId(tkt.ticketId)}
+                        className={`w-full text-left p-3.5 transition-colors border-l-4 ${
+                          isSelected
+                            ? 'bg-red-50/70 border-l-[#991B1B]'
+                            : tkt.unreadByAdmin
+                            ? 'bg-amber-50/40 hover:bg-amber-50/70 border-l-amber-500'
+                            : 'hover:bg-zinc-50 border-l-transparent'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold font-mono-num text-[#991B1B]">
+                            {tkt.ticketNumber}
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                tkt.status === 'Resolved' || tkt.status === 'Closed'
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : tkt.status === 'Replied'
+                                  ? 'bg-sky-50 text-sky-700'
+                                  : 'bg-amber-50 text-amber-800'
+                              }`}
+                            >
+                              {tkt.status}
+                            </span>
+                            {tkt.unreadByAdmin && (
+                              <span className="w-2 h-2 rounded-full bg-[#991B1B]" />
+                            )}
+                          </div>
+                        </div>
+                        <p className="text-xs font-bold text-zinc-900 truncate mt-1">
+                          {tkt.subject}
+                        </p>
+                        <p className="text-[11px] text-zinc-600 truncate mt-0.5">
+                          {tkt.userType === 'seller'
+                            ? `Seller · ${tkt.storeName || tkt.userName}`
+                            : `Customer · ${tkt.userName}`}
+                        </p>
+                        <p className="text-xs text-zinc-500 truncate mt-0.5">
+                          {tkt.lastMessagePreview}
+                        </p>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            {/* Right Pane: Support Ticket Thread, Escalated AI Context & Reply */}
+            <div className="lg:col-span-8 bg-white border border-zinc-200 rounded-2xl flex flex-col overflow-hidden h-[620px] lg:h-[680px]">
+              {!activeTicket ? (
+                <div className="flex-1 flex flex-col items-center justify-center p-8 text-center space-y-2.5 text-zinc-500">
+                  <Ticket className="w-10 h-10 text-zinc-300" />
+                  <p className="font-display text-lg font-bold text-zinc-900">
+                    Select a Support Ticket
+                  </p>
+                  <p className="text-xs max-w-sm">
+                    Review customer or seller issues escalated from Bailen AI Assistant and reply directly into their Messages inbox.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* Ticket Header */}
+                  <div className="px-4 py-3.5 border-b border-zinc-200 bg-zinc-50 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-bold font-mono-num text-[#991B1B]">
+                          {activeTicket.ticketNumber}
+                        </span>
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-zinc-200 text-zinc-800 capitalize">
+                          {activeTicket.userType}
+                        </span>
+                        <span className="text-[11px] text-zinc-500">
+                          {activeTicket.category}
+                        </span>
+                      </div>
+                      <h2 className="text-sm sm:text-base font-bold text-zinc-900 mt-0.5">
+                        {activeTicket.subject}
+                      </h2>
+                      <p className="text-xs text-zinc-500 truncate">
+                        {activeTicket.userName}
+                        {activeTicket.storeName ? ` · Store: ${activeTicket.storeName}` : ''}
+                        {activeTicket.userEmail ? ` · ${activeTicket.userEmail}` : ''}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={activeTicket.status}
+                        disabled={updatingTicketStatus}
+                        onChange={(e) =>
+                          void handleChangeTicketStatus(e.target.value as SupportTicketStatus)
+                        }
+                        aria-label="Update ticket status"
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-900 focus:outline-none focus:border-[#991B1B]"
+                      >
+                        {(['New', 'Pending', 'In Progress', 'Replied', 'Resolved', 'Closed'] as SupportTicketStatus[]).map(
+                          (s) => (
+                            <option key={s} value={s}>
+                              {s}
+                            </option>
+                          )
+                        )}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Escalated Issue Summary & AI Conversation Context */}
+                  <div className="px-4 py-3 border-b border-zinc-200 bg-amber-50/50 space-y-2 max-h-48 overflow-y-auto shrink-0">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-600">
+                      Escalated Issue &amp; Bailen AI Context
+                    </p>
+                    {ticketAiTranscript.length > 0 ? (
+                      <div className="space-y-1.5">
+                        <p className="text-xs text-zinc-800 whitespace-pre-wrap bg-white border border-zinc-200 rounded-xl p-2.5">
+                          {activeTicket.description.split('\n\n--- AI Conversation Transcript ---')[0]}
+                        </p>
+                        <div className="space-y-1 pl-2 border-l-2 border-amber-300">
+                          {ticketAiTranscript
+                            .filter((m) => m.sender !== 'system')
+                            .slice(-8)
+                            .map((m) => (
+                              <p key={m.messageId} className="text-[11px] text-zinc-700 leading-snug">
+                                <strong className="text-zinc-900">
+                                  {m.sender === 'user' ? activeTicket.userName : 'Bailen AI'}:
+                                </strong>{' '}
+                                {m.text}
+                              </p>
+                            ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-zinc-800 whitespace-pre-wrap bg-white border border-zinc-200 rounded-xl p-2.5 leading-relaxed">
+                        {activeTicket.description}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Ticket Messages Thread */}
+                  <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#FAFAFA]">
+                    {loadingTicketMsgs ? (
+                      <p className="text-xs text-zinc-500 text-center py-8">
+                        Loading ticket messages...
+                      </p>
+                    ) : ticketMsgs.length === 0 ? (
+                      <p className="text-xs text-zinc-500 text-center py-8">
+                        No follow-up messages yet. Reply below to send directly to this user&apos;s Messages inbox.
+                      </p>
+                    ) : (
+                      ticketMsgs.map((tm) => {
+                        const isAdminMsg = tm.senderRole === 'admin';
+                        return (
+                          <div
+                            key={tm.messageId}
+                            className={`flex ${isAdminMsg ? 'justify-end' : 'justify-start'}`}
+                          >
+                            <div
+                              className={`max-w-[82%] rounded-2xl px-4 py-2.5 space-y-1 border ${
+                                isAdminMsg
+                                  ? 'bg-[#141416] text-white border-[#141416] rounded-br-sm'
+                                  : 'bg-white text-zinc-900 border-zinc-200 rounded-bl-sm'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-3 text-[10px] opacity-75">
+                                <span className="font-bold">
+                                  {isAdminMsg
+                                    ? tm.senderName || 'Bailen Admin'
+                                    : `${tm.senderName} (${tm.senderRole})`}
+                                </span>
+                                <span>{formatDateTime(tm.createdAt || tm.createdAtMs)}</span>
+                              </div>
+                              <p className="text-sm whitespace-pre-wrap break-words leading-relaxed">
+                                {tm.text}
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {/* Admin Ticket Reply Composer (Also delivers directly to User Messages Inbox) */}
+                  <form
+                    onSubmit={handleSendTicketAdminReply}
+                    className="p-3.5 bg-white border-t border-zinc-200 flex items-center gap-2 shrink-0"
+                  >
+                    <input
+                      type="text"
+                      maxLength={FIELD_LIMITS.messageText}
+                      value={ticketReplyDraft}
+                      onChange={(e) => setTicketReplyDraft(e.target.value)}
+                      placeholder={`Reply to ${activeTicket.userName} (also sends to their Messages inbox)...`}
+                      className="flex-1 min-h-[44px] px-4 py-2 rounded-xl bg-zinc-50 border border-zinc-200 text-sm focus:outline-none focus:bg-white focus:border-[#991B1B]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={sendingTicketReply || !ticketReplyDraft.trim()}
+                      className="min-h-[44px] px-4 sm:px-5 rounded-xl bg-[#991B1B] text-white text-sm font-semibold hover:bg-[#7F1D1D] disabled:bg-zinc-200 disabled:text-zinc-500 flex items-center gap-1.5 shrink-0"
+                    >
+                      <Send className="w-4 h-4" />
+                      <span>{sendingTicketReply ? 'Sending...' : 'Reply & Deliver'}</span>
+                    </button>
+                  </form>
                 </>
               )}
             </div>
@@ -2242,6 +2676,24 @@ export function AdminCommunicationsHub({
           badgeClass: 'bg-orange-50 text-orange-800 border border-orange-200',
           icon: <Truck className="w-3.5 h-3.5 text-orange-700" />,
         };
+      case 'packaging_report':
+        return {
+          label: 'Packaging Report',
+          badgeClass: 'bg-red-50 text-[#991B1B] border border-red-200',
+          icon: <Package className="w-3.5 h-3.5 text-[#991B1B]" />,
+        };
+      case 'seller_appeal':
+        return {
+          label: 'Seller Appeal',
+          badgeClass: 'bg-amber-50 text-amber-800 border border-amber-200',
+          icon: <ShieldCheck className="w-3.5 h-3.5 text-amber-700" />,
+        };
+      case 'support_ticket':
+        return {
+          label: 'Support Ticket',
+          badgeClass: 'bg-red-50 text-[#991B1B] border border-red-200',
+          icon: <Ticket className="w-3.5 h-3.5 text-[#991B1B]" />,
+        };
       default:
         return {
           label: 'Admin Alert',
@@ -2365,6 +2817,10 @@ export function AdminCommunicationsHub({
               [
                 'seller_message',
                 `Seller Messages (${adminNotifications.filter((n) => n.category === 'seller_message').length})`,
+              ],
+              [
+                'support_ticket',
+                `Support Tickets (${adminNotifications.filter((n) => n.category === 'support_ticket').length})`,
               ],
               [
                 'new_order',
@@ -2633,6 +3089,43 @@ export function AdminCommunicationsHub({
                           >
                             <MessageSquare className="w-3.5 h-3.5" />
                             <span>Open Customer Chat</span>
+                          </button>
+                        )}
+
+                      {(item.actionTarget === 'support_ticket' ||
+                        item.category === 'support_ticket') &&
+                        onOpenSupportTicket && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!item.isRead) {
+                                void handleMarkSingleAdminNotificationRead(item.notificationId);
+                              }
+                              onOpenSupportTicket(item.requestId || undefined);
+                            }}
+                            className="min-h-[34px] px-3 py-1 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] flex items-center gap-1.5"
+                          >
+                            <Ticket className="w-3.5 h-3.5" />
+                            <span>Open Support Ticket</span>
+                          </button>
+                        )}
+
+                      {(item.actionTarget === 'seller_governance' ||
+                        item.category === 'packaging_report' ||
+                        item.category === 'seller_appeal') &&
+                        onOpenGovernance && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!item.isRead) {
+                                void handleMarkSingleAdminNotificationRead(item.notificationId);
+                              }
+                              onOpenGovernance();
+                            }}
+                            className="min-h-[34px] px-3 py-1 rounded-lg bg-[#991B1B] text-white text-xs font-semibold hover:bg-[#7F1D1D] flex items-center gap-1.5"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                            <span>Open Strikes &amp; Disputes</span>
                           </button>
                         )}
 

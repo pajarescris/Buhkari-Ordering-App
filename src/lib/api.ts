@@ -55,9 +55,10 @@ export async function apiRequest<T>(
     method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
     body?: unknown;
     requireAuth?: boolean;
+    timeoutMs?: number;
   } = {}
 ): Promise<T> {
-  const { method = 'GET', body, requireAuth = false } = options;
+  const { method = 'GET', body, requireAuth = false, timeoutMs: customTimeoutMs } = options;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -76,7 +77,12 @@ export async function apiRequest<T>(
   const maxAttempts = method === 'GET' ? 3 : 1;
   let lastError: unknown = null;
 
-  const timeoutMs = method === 'GET' ? 12_000 : 15_000;
+  const timeoutMs =
+    typeof customTimeoutMs === 'number' && customTimeoutMs > 0
+      ? customTimeoutMs
+      : method === 'GET'
+      ? 12_000
+      : 15_000;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const controller = new AbortController();

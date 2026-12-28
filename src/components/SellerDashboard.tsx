@@ -10,6 +10,7 @@ import {
   ChefHat,
   Clock,
   Edit3,
+  Gavel,
   HelpCircle,
   Image as ImageIcon,
   Loader2,
@@ -81,6 +82,7 @@ import {
   subscribeToSellerAdminConversation,
   subscribeToSellerAdminMessages,
 } from '../lib/sellerAdminMessaging';
+import { subscribeToUserSupportTickets } from '../lib/bailenAssistant';
 import { resolveUnifiedOrderStage } from '../lib/riderWorkflow';
 import { subscribeToStoreDispatches } from '../lib/dispatchService';
 import {
@@ -93,7 +95,10 @@ import {
   type SellerAdminConversation,
   type SellerAdminMessage,
   type SellerNotification,
+  type SellerPackagingChecklistPayload,
+  type SellerTermsVersion,
   type StoreConversation,
+  type SupportTicket,
   type VendorProduct,
 } from '../types';
 import { DeliveryLocationPickerModal, type ConfirmedPinPayload } from './DeliveryMapPicker';
@@ -101,10 +106,18 @@ import { FoodImage } from './FoodImage';
 import { PreLaunchAnnouncementBanner } from './PreLaunchAnnouncementBanner';
 import { ProductCustomizationEditor } from './ProductCustomizationEditor';
 import { SellerFeaturedMenuView } from './SellerFeaturedMenuView';
+import { SellerGovernancePanel } from './SellerGovernancePanel';
 import { SellerMessagesView } from './SellerMessagesView';
+import { SellerPackagingChecklistModal } from './SellerPackagingChecklistModal';
 import { SellerPromotionsPanel } from './SellerPromotionsPanel';
+import { SellerTermsReacceptanceModal } from './SellerTermsReacceptanceModal';
 import { SellerWalletView } from './SellerWalletView';
 import { SellerOnboardingTutorial } from './SellerOnboardingTutorial';
+import {
+  DEFAULT_SELLER_TERMS_DOC,
+  hasSellerAcceptedLatestTerms,
+  subscribeToPublishedSellerTerms,
+} from '../lib/sellerLegal';
 import {
   SELLER_TUTORIAL_STEPS,
   completeSellerTutorial,
@@ -132,6 +145,7 @@ type SellerTab =
   | 'messages'
   | 'sales'
   | 'store'
+  | 'governance'
   | 'inbox';
 type OrderTabFilter = 'new' | 'active' | 'completed' | 'cancelled' | 'all';
 
@@ -191,6 +205,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   const [officialCategories, setOfficialCategories] = useState<MenuCategoryItem[]>([]);
   const [notifications, setNotifications] = useState<SellerNotification[]>([]);
   const [storeConversations, setStoreConversations] = useState<StoreConversation[]>([]);
+  const [sellerTickets, setSellerTickets] = useState<SupportTicket[]>([]);
   const [adminConversation, setAdminConversation] = useState<SellerAdminConversation | null>(null);
   const [adminChatMessages, setAdminChatMessages] = useState<SellerAdminMessage[]>([]);
   const [messagesChannelTab, setMessagesChannelTab] = useState<'customers' | 'admin'>('customers');
@@ -216,8 +231,21 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
   const [rejectOrderTarget, setRejectOrderTarget] = useState<Order | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [checklistOrderTarget, setChecklistOrderTarget] = useState<Order | null>(null);
+  const [checklistSubmitting, setChecklistSubmitting] = useState(false);
+  const [publishedSellerTerms, setPublishedSellerTerms] = useState<SellerTermsVersion>(
+    DEFAULT_SELLER_TERMS_DOC
+  );
+  const [termsReacceptedSession, setTermsReacceptedSession] = useState(false);
   const [storeDispatches, setStoreDispatches] = useState<DeliveryDispatch[]>([]);
   const [dispatchNowTickMs, setDispatchNowTickMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const unsubTerms = subscribeToPublishedSellerTerms((doc) => {
+      setPublishedSellerTerms(doc);
+    });
+    return () => unsubTerms();
+  }, []);
 
   // Menu & Categories state
   const [togglingOpenStatus, setTogglingOpenStatus] = useState(false);
@@ -446,6 +474,11 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
       sellerStore.storeId,
       setStoreConversations
     );
+    const unsubSellerTickets = subscribeToUserSupportTickets(
+      user.uid,
+      'seller',
+      setSellerTickets
+    );
     const adminConvId = getSellerAdminConversationId(sellerStore.storeId);
     const unsubAdminConv = subscribeToSellerAdminConversation(
       sellerStore.storeId,
@@ -540,6 +573,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
       unsubProducts();
       unsubCategories();
       unsubConvs();
+      unsubSellerTickets();
       unsubAdminConv();
       unsubAdminChatMsgs();
       unsubNotifs();
@@ -679,9 +713,14 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     };
   }, [orders]);
 
+  const unreadSellerTicketCount = useMemo(
+    () => sellerTickets.filter((t) => t.unreadByUser).length,
+    [sellerTickets]
+  );
+
   const unreadCustomerMessagesCount = useMemo(
-    () => computeTotalSellerUnreadCount(storeConversations),
-    [storeConversations]
+    () => computeTotalSellerUnreadCount(storeConversations) + unreadSellerTicketCount,
+    [storeConversations, unreadSellerTicketCount]
   );
 
   const unreadAdminChatCount = adminConversation?.unreadSellerCount || 0;
@@ -711,7 +750,9 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     );
   }
 
-  if (!user || !sellerStore || !isApprovedSeller) {
+  const isSuspendedStore = sellerStore?.approvalStatus === 'SUSPENDED';
+
+  if (!user || !sellerStore || (!isApprovedSeller && !isSuspendedStore)) {
     const latestApp = sellerApplications[0] || null;
     const statusLabel = sellerStore?.approvalStatus || latestApp?.status || 'NOT REGISTERED';
 
@@ -731,8 +772,8 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                 ? 'Please sign in with your approved store owner account to access your private Seller Dashboard.'
                 : statusLabel === 'PENDING' || statusLabel === 'DOCS_REQUESTED'
                 ? 'Your store application is still under review by Bailen Food Hub Admin. You will be able to open your Seller Dashboard immediately after approval.'
-                : statusLabel === 'SUSPENDED' || statusLabel === 'INACTIVE'
-                ? 'Your store is currently suspended or inactive. Contact Bailen Food Hub Admin for assistance.'
+                : statusLabel === 'INACTIVE' || statusLabel === 'REJECTED'
+                ? 'Your store is currently inactive or not approved. Contact Bailen Food Hub Admin for assistance.'
                 : 'Register your local Bailen food business from the Customer Portal and wait for Admin approval to unlock your Seller Dashboard.'}
             </p>
           </div>
@@ -751,16 +792,39 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     );
   }
 
+  const requiresTermsReacceptance =
+    !termsReacceptedSession &&
+    !hasSellerAcceptedLatestTerms({
+      store: sellerStore,
+      acceptances: [],
+      publishedTerms: publishedSellerTerms,
+    });
+
   // === Handlers ===
 
   const handleOrderAction = async (
     order: Order,
     action: 'accept' | 'preparing' | 'ready' | 'reject',
-    reason?: string
+    reason?: string,
+    packagingChecklist?: SellerPackagingChecklistPayload
   ) => {
     if (isPreLaunchMode) {
       notify(
         'Order management is disabled during Pre-Launch Mode. Official Launch begins in January 2027.',
+        'err'
+      );
+      return;
+    }
+    if (action === 'accept' && isSuspendedStore) {
+      notify(
+        'Suspended stores cannot accept new incoming orders. Your existing active orders, earnings, and Appeal tools remain accessible.',
+        'err'
+      );
+      return;
+    }
+    if (action === 'accept' && requiresTermsReacceptance) {
+      notify(
+        'Please review and accept the updated Seller Terms and Conditions before accepting new orders.',
         'err'
       );
       return;
@@ -788,6 +852,9 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
         storeName: sellerStore.name,
         action,
         cancelReason: reason,
+        packagingChecklist,
+        storeApprovalStatus: sellerStore.approvalStatus,
+        requiresTermsReacceptance,
         storeMeta: {
           storeCategory: sellerStore.category || 'Marketplace Store',
           pickupBarangay: sellerStore.barangay || 'Bailen, Cavite',
@@ -823,7 +890,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
           : action === 'preparing'
           ? `Order ${order.orderNumber} moved to Preparing.`
           : action === 'ready'
-          ? `Order ${order.orderNumber} marked Ready for Pickup and published to Available Online Riders!`
+          ? `Order ${order.orderNumber} checklist confirmed, marked Ready for Pickup, and published to Online Riders!`
           : `Order ${order.orderNumber} rejected.`
       );
     } catch (err) {
@@ -840,7 +907,27 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     }
   };
 
+  const handleConfirmPackagingChecklist = async (
+    order: Order,
+    checklist: SellerPackagingChecklistPayload
+  ) => {
+    setChecklistSubmitting(true);
+    try {
+      await handleOrderAction(order, 'ready', undefined, checklist);
+      setChecklistOrderTarget(null);
+    } finally {
+      setChecklistSubmitting(false);
+    }
+  };
+
   const handleToggleOpenQuick = async () => {
+    if (isSuspendedStore) {
+      notify(
+        'Suspended stores cannot reopen for new orders until reinstated by Admin. Submit an appeal in Policy & Appeals.',
+        'err'
+      );
+      return;
+    }
     if (togglingOpenStatus) return;
     setTogglingOpenStatus(true);
     try {
@@ -1154,6 +1241,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                 ['messages', 'Messages', MessageSquare, unreadStoreMessagesCount],
                 ['sales', 'Sales', BarChart3, 0],
                 ['store', 'Store Profile', Store, 0],
+                ['governance', 'Policy & Appeals', Gavel, Number(sellerStore.strikeCount || 0)],
                 ['inbox', 'Alerts', Bell, unreadNotifsCount],
               ] as const
             ).map(([key, label, Icon, badge]) => (
@@ -1218,11 +1306,15 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
             <button
               type="button"
-              disabled={togglingOpenStatus}
+              disabled={togglingOpenStatus || isSuspendedStore}
               onClick={() => void handleToggleOpenQuick()}
-              title="Toggle Store Open / Closed"
-              className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-colors disabled:opacity-60 ${
-                sellerStore.isOpen
+              title={
+                isSuspendedStore
+                  ? 'Store suspended — opening blocked'
+                  : 'Toggle Store Open / Closed'
+              }
+              className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-colors disabled:opacity-50 ${
+                sellerStore.isOpen && !isSuspendedStore
                   ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300 hover:bg-emerald-950'
                   : 'bg-zinc-900 border-zinc-700 text-zinc-300 hover:bg-zinc-800'
               }`}
@@ -1329,6 +1421,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
               ['wallet', 'Wallet', Wallet, 0],
               ['sales', 'Sales', BarChart3, 0],
               ['store', 'Store Profile', Store, 0],
+              ['governance', 'Policy & Appeals', Gavel, Number(sellerStore.strikeCount || 0)],
               ['inbox', 'Alerts', Bell, unreadNotifsCount],
             ] as const
           ).map(([key, label, Icon, badge]) => (
@@ -1369,6 +1462,41 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
         <PreLaunchAnnouncementBanner variant="seller" />
+        {isSuspendedStore && (
+          <div className="rounded-2xl border border-amber-500/45 bg-gradient-to-r from-amber-950/45 via-[#1B1410] to-[#141416] p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs">
+                <p className="text-sm font-bold text-amber-200">
+                  Store Temporarily Suspended — Restricted Protection Mode
+                </p>
+                <p className="text-amber-100/90 leading-relaxed">
+                  {sellerStore.suspensionReason ||
+                    'Your store is temporarily restricted from appearing in the Customer Marketplace, accepting new orders, or purchasing promotions.'}{' '}
+                  Your legitimate <strong>Earning Balance</strong>,{' '}
+                  <strong>Top-Up records</strong>, <strong>order history</strong>, and{' '}
+                  <strong>KYC-verified withdrawals</strong> remain protected.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('governance')}
+                className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold"
+              >
+                View Strikes &amp; Submit Appeal
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('wallet')}
+                className="px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-semibold border border-zinc-700"
+              >
+                Wallet &amp; Withdraw
+              </button>
+            </div>
+          </div>
+        )}
         {feedback && (
           <div
             className={`rounded-xl border px-4 py-3 text-xs sm:text-sm flex items-center justify-between gap-3 ${
@@ -1583,7 +1711,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                           <>
                             <button
                               type="button"
-                              disabled={isBusy || isPreLaunchMode}
+                              disabled={isBusy || isPreLaunchMode || isSuspendedStore || requiresTermsReacceptance}
                               onClick={() => void handleOrderAction(order, 'accept')}
                               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
                             >
@@ -1592,7 +1720,11 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                               ) : (
                                 <CheckCircle2 className="w-3.5 h-3.5" />
                               )}
-                              {isPreLaunchMode ? 'Pre-Launch Locked' : 'Accept Order'}
+                              {isPreLaunchMode
+                                ? 'Pre-Launch Locked'
+                                : isSuspendedStore
+                                ? 'Suspended (Blocked)'
+                                : 'Accept Order'}
                             </button>
                             <button
                               type="button"
@@ -1623,7 +1755,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                             <button
                               type="button"
                               disabled={isBusy || isPreLaunchMode}
-                              onClick={() => void handleOrderAction(order, 'ready')}
+                              onClick={() => setChecklistOrderTarget(order)}
                               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               <Package className="w-3.5 h-3.5" />
@@ -1647,7 +1779,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                           <button
                             type="button"
                             disabled={isBusy || isPreLaunchMode}
-                            onClick={() => void handleOrderAction(order, 'ready')}
+                            onClick={() => setChecklistOrderTarget(order)}
                             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             {isBusy ? (
@@ -2462,6 +2594,8 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
               <SellerMessagesView
                 store={sellerStore}
                 sellerUid={user.uid}
+                sellerName={sellerStore.ownerName || user.displayName || 'Partner Seller'}
+                sellerEmail={sellerStore.ownerEmail || user.email || ''}
                 conversations={storeConversations}
                 orders={orders}
                 initialConversationId={deepLinkConversationId}
@@ -2747,6 +2881,22 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                           View Orders
                         </button>
                       )}
+                      {(n.actionTarget === 'governance' ||
+                        n.type === 'seller_violation' ||
+                        n.type === 'seller_appeal_update' ||
+                        n.type === 'refund_dispute_update') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!n.isRead) void markSellerNotificationRead(n.notificationId);
+                            setActiveTab('governance');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#991B1B] hover:bg-[#7F1D1D] text-[11px] font-bold text-white"
+                        >
+                          <Gavel className="w-3 h-3" />
+                          Review Case
+                        </button>
+                      )}
                       {!n.isRead && (
                         <button
                           type="button"
@@ -2768,6 +2918,15 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
               )}
             </div>
           </div>
+        )}
+
+        {/* ==================== 7. POLICY, STRIKES & APPEALS TAB ==================== */}
+        {activeTab === 'governance' && (
+          <SellerGovernancePanel
+            store={sellerStore}
+            onNotify={notify}
+            onOpenWallet={() => setActiveTab('wallet')}
+          />
         )}
       </main>
 
@@ -3081,6 +3240,30 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
         onFinishSteps={handleFinishTutorialSteps}
         onSkip={handleSkipTutorial}
         onComplete={handleCompleteTutorial}
+      />
+
+      {/* Mandatory 5-Item Ready-for-Pickup Packaging Checklist Modal */}
+      <SellerPackagingChecklistModal
+        order={checklistOrderTarget}
+        submitting={checklistSubmitting}
+        onClose={() => {
+          if (!checklistSubmitting) setChecklistOrderTarget(null);
+        }}
+        onConfirm={handleConfirmPackagingChecklist}
+      />
+
+      {/* Seller Terms Re-acceptance Gate (when Admin publishes a newer version) */}
+      <SellerTermsReacceptanceModal
+        open={requiresTermsReacceptance && !tutorialOpen}
+        store={sellerStore}
+        latestTerms={publishedSellerTerms}
+        onAccepted={() => {
+          setTermsReacceptedSession(true);
+          notify(
+            `Updated Seller Terms (${publishedSellerTerms.version}) accepted and recorded.`,
+            'ok'
+          );
+        }}
       />
     </div>
   );

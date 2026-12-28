@@ -265,7 +265,7 @@ test('Firestore rules and blueprint strictly guard seller tutorial progress upda
 
   assert.ok(rulesSrc.includes("'tutorialCompleted', 'tutorialCompletedAt', 'tutorialVersion', 'tutorialLastStep'"));
   assert.ok(rulesSrc.includes("existing().ownerUid == request.auth.uid"));
-  assert.ok(rulesSrc.includes("!existing().get('tutorialCompleted', false)"));
+  assert.ok(rulesSrc.includes("!e.get('tutorialCompleted', false)"));
   assert.ok(blueprintSrc.includes('"tutorialCompleted"'));
   assert.ok(blueprintSrc.includes('"tutorialCompletedAt"'));
   assert.ok(blueprintSrc.includes('"tutorialVersion"'));

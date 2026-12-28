@@ -1385,6 +1385,15 @@
         "tutorialCompletedAt": { "type": "string", "format": "date-time" },
         "tutorialVersion": { "type": "string", "maxLength": 32 },
         "tutorialLastStep": { "type": "number" },
+        "termsAccepted": { "type": "boolean" },
+        "acceptedTermsVersion": { "type": "string", "maxLength": 40 },
+        "acceptedTermsVersionId": { "type": "string", "maxLength": 80 },
+        "acceptedTermsAt": { "type": "string", "format": "date-time" },
+        "strikeCount": { "type": "number" },
+        "activeSuspensionUntilMs": { "type": "number" },
+        "suspensionReason": { "type": "string", "maxLength": 300 },
+        "featuredStoreAdExpiresAtMs": { "type": "number" },
+        "featuredStoreAdPlanKey": { "type": "string", "maxLength": 16 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -1429,6 +1438,10 @@
         "additionalDocsRequest": { "type": "string", "maxLength": 300 },
         "additionalDocsResponseNote": { "type": "string", "maxLength": 300 },
         "reviewedByAdminUid": { "type": "string", "maxLength": 128 },
+        "termsAccepted": { "type": "boolean" },
+        "acceptedTermsVersion": { "type": "string", "maxLength": 40 },
+        "acceptedTermsVersionId": { "type": "string", "maxLength": 80 },
+        "acceptedTermsAt": { "type": "string", "format": "date-time" },
         "reviewedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -1517,7 +1530,7 @@
         "recipientUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "storeId": { "type": "string", "maxLength": 128 },
         "storeName": { "type": "string", "maxLength": 100 },
-        "type": { "type": "string", "enum": ["new_order", "order_cancelled", "order_status", "customer_message", "seller_message", "store_status", "admin_announcement", "wallet_earnings", "withdrawal_submitted", "withdrawal_approved", "withdrawal_rejected", "withdrawal_paid", "wallet_suspended", "featured_activated", "featured_expiring_24h", "featured_expiring_1h", "featured_expired", "featured_renewed", "cashin_submitted", "cashin_approved", "cashin_rejected", "wallet_transfer_completed", "insufficient_topup"] },
+        "type": { "type": "string", "enum": ["new_order", "order_cancelled", "order_status", "customer_message", "seller_message", "store_status", "admin_announcement", "wallet_earnings", "withdrawal_submitted", "withdrawal_approved", "withdrawal_rejected", "withdrawal_paid", "wallet_suspended", "featured_activated", "featured_expiring_24h", "featured_expiring_1h", "featured_expired", "featured_renewed", "store_featured_activated", "store_featured_expired", "seller_violation", "seller_appeal_update", "refund_dispute_update", "cashin_submitted", "cashin_approved", "cashin_rejected", "wallet_transfer_completed", "insufficient_topup", "support_ticket"] },
         "title": { "type": "string", "minLength": 1, "maxLength": 140 },
         "message": { "type": "string", "minLength": 1, "maxLength": 600 },
         "relatedOrderId": { "type": "string", "maxLength": 128 },
@@ -1525,8 +1538,8 @@
         "conversationId": { "type": "string", "maxLength": 128 },
         "senderUid": { "type": "string", "maxLength": 128 },
         "senderName": { "type": "string", "maxLength": 100 },
-        "senderRole": { "type": "string", "enum": ["", "customer", "seller", "admin"] },
-        "actionTarget": { "type": "string", "enum": ["", "seller", "seller_messages", "customer_messages", "orders", "wallet", "featured_menu"] },
+        "senderRole": { "type": "string", "enum": ["", "customer", "seller", "admin", "rider"] },
+        "actionTarget": { "type": "string", "enum": ["", "seller", "seller_messages", "customer_messages", "orders", "wallet", "featured_menu", "support", "governance"] },
         "isRead": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -1720,14 +1733,14 @@
         "orderId": { "type": "string", "maxLength": 128 },
         "orderNumber": { "type": "string", "maxLength": 40 },
         "withdrawalRequestId": { "type": "string", "maxLength": 128 },
-        "type": { "type": "string", "enum": ["order_earnings", "commission_deduction", "commission_refund", "withdrawal_reservation", "withdrawal_refund", "withdrawal_payment", "admin_adjustment", "featured_menu_fee", "cash_in_credit", "earning_to_topup_out", "earning_to_topup_in", "topup_adjustment"] },
+        "type": { "type": "string", "enum": ["order_earnings", "commission_deduction", "commission_refund", "withdrawal_reservation", "withdrawal_refund", "withdrawal_payment", "admin_adjustment", "featured_menu_fee", "store_featured_fee", "cash_in_credit", "earning_to_topup_out", "earning_to_topup_in", "topup_adjustment", "promo_shipping_reserve", "promo_shipping_refund", "promo_shipping_settled", "refund_dispute_deduction"] },
         "amount": { "type": "number" },
         "grossAmount": { "type": "number" },
         "commissionDeduction": { "type": "number" },
         "previousBalance": { "type": "number" },
         "newBalance": { "type": "number" },
         "status": { "type": "string", "enum": ["completed", "reserved", "refunded", "reversed"] },
-        "authorizedSource": { "type": "string", "enum": ["rider_cod_collection", "rider_remittance_reconciliation", "admin_withdrawal_approval", "admin_withdrawal_payment", "admin_withdrawal_rejection", "admin_manual_adjustment", "admin_commission_reversal", "featured_menu_payment", "admin_cashin_approval", "seller_earning_transfer", "cloud_function"] },
+        "authorizedSource": { "type": "string", "enum": ["rider_cod_collection", "rider_remittance_reconciliation", "admin_withdrawal_approval", "admin_withdrawal_payment", "admin_withdrawal_rejection", "admin_manual_adjustment", "admin_commission_reversal", "featured_menu_payment", "featured_store_payment", "admin_cashin_approval", "seller_earning_transfer", "promo_shipping_reserve", "promo_shipping_refund", "promo_shipping_settlement", "refund_dispute_resolution", "cloud_function"] },
         "authorizedByUid": { "type": "string", "maxLength": 128 },
         "description": { "type": "string", "minLength": 1, "maxLength": 300 },
         "payoutReference": { "type": "string", "maxLength": 120 },
@@ -2307,6 +2320,440 @@
         "connectionState": { "type": "string", "enum": ["online", "reconnecting"] }
       },
       "required": ["activeOrderId", "customerId", "riderId", "riderAuthUid", "latitude", "longitude", "timestamp", "updatedAtMs", "status", "connectionState"]
+    },
+    "AiKnowledgeEntry": {
+      "title": "AiKnowledgeEntry",
+      "description": "Admin-managed verified knowledge base entry used by Bailen AI Assistant.",
+      "type": "object",
+      "properties": {
+        "entryId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Customer FAQs",
+            "Seller FAQs",
+            "App Tutorials",
+            "Delivery Policies",
+            "Seller Policies",
+            "Customer Policies",
+            "Payment Information",
+            "Store & Marketplace Information"
+          ]
+        },
+        "audience": { "type": "string", "enum": ["customer", "seller", "both"] },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "content": { "type": "string", "maxLength": 6000 },
+        "isPublished": { "type": "boolean" },
+        "priority": { "type": "number" },
+        "updatedByAdminUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["entryId", "title", "category", "audience", "content", "isPublished", "createdAt", "updatedAt"]
+    },
+    "AiConversation": {
+      "title": "AiConversation",
+      "description": "Private persisted AI assistant conversation isolated per authenticated user and role context.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userRole": { "type": "string", "enum": ["customer", "seller"] },
+        "userName": { "type": "string", "maxLength": 120 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "storeName": { "type": "string", "maxLength": 140 },
+        "title": { "type": "string", "maxLength": 160 },
+        "lastMessagePreview": { "type": "string", "maxLength": 400 },
+        "messageCount": { "type": "number" },
+        "sharedWithSupport": { "type": "boolean" },
+        "linkedTicketId": { "type": "string", "maxLength": 128 },
+        "linkedTicketNumber": { "type": "string", "maxLength": 60 },
+        "createdAtMs": { "type": "number" },
+        "updatedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["conversationId", "userId", "userRole", "title", "sharedWithSupport", "createdAt", "updatedAt"]
+    },
+    "AiChatMessage": {
+      "title": "AiChatMessage",
+      "description": "Message inside an AI assistant conversation.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "maxLength": 128 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userRole": { "type": "string", "enum": ["customer", "seller"] },
+        "sender": { "type": "string", "enum": ["user", "assistant", "system"] },
+        "text": { "type": "string", "maxLength": 6000 },
+        "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+        "needsHumanSupport": { "type": "boolean" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "conversationId", "userId", "userRole", "sender", "text", "createdAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Customer or Seller human support escalation ticket managed by Admin.",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string", "maxLength": 128 },
+        "ticketNumber": { "type": "string", "maxLength": 60 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userType": { "type": "string", "enum": ["customer", "seller"] },
+        "userName": { "type": "string", "maxLength": 120 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "storeName": { "type": "string", "maxLength": 140 },
+        "category": { "type": "string", "maxLength": 100 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "status": { "type": "string", "enum": ["New", "Pending", "In Progress", "Replied", "Resolved", "Closed"] },
+        "priority": { "type": "string", "enum": ["Low", "Normal", "High", "Urgent"] },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "assignedAdminUid": { "type": "string", "maxLength": 128 },
+        "assignedAdminName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ticketId", "ticketNumber", "userId", "userType", "subject", "description", "status", "createdAt", "updatedAt"]
+    },
+    "SupportTicketMessage": {
+      "title": "SupportTicketMessage",
+      "description": "Reply thread message inside a support ticket.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "maxLength": 128 },
+        "ticketId": { "type": "string", "maxLength": 128 },
+        "ticketOwnerUid": { "type": "string", "maxLength": 128 },
+        "senderUid": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 120 },
+        "senderRole": { "type": "string", "enum": ["customer", "seller", "admin"] },
+        "text": { "type": "string", "maxLength": 4000 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "ticketId", "ticketOwnerUid", "senderUid", "senderRole", "text", "createdAt"]
+    },
+    "AiUsageSettings": {
+      "title": "AiUsageSettings",
+      "description": "Admin-configurable Bailen AI Assistant rate limits and runtime settings.",
+      "type": "object",
+      "properties": {
+        "settingId": { "type": "string", "enum": ["default"] },
+        "isEnabled": { "type": "boolean" },
+        "perUserPerMinuteLimit": { "type": "number" },
+        "perUserDailyLimit": { "type": "number" },
+        "globalDailyLimit": { "type": "number" },
+        "maxHistoryMessages": { "type": "number" },
+        "maxResponseSentences": { "type": "number" },
+        "updatedByAdminUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["settingId", "isEnabled", "perUserPerMinuteLimit", "perUserDailyLimit", "globalDailyLimit"]
+    },
+    "AiUsageLog": {
+      "title": "AiUsageLog",
+      "description": "Per-query AI assistant usage and latency telemetry for cost/rate monitoring.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userRole": { "type": "string", "enum": ["customer", "seller"] },
+        "model": { "type": "string", "maxLength": 80 },
+        "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+        "escalated": { "type": "boolean" },
+        "fallbackUsed": { "type": "boolean" },
+        "dateKey": { "type": "string", "maxLength": 20 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["logId", "userId", "userRole", "model", "createdAt"]
+    },
+    "CustomerLegalAcceptance": {
+      "title": "CustomerLegalAcceptance",
+      "description": "Immutable versioned acceptance audit record tracking customer consent to Bailen Food Hub Terms & Conditions and Privacy Policy.",
+      "type": "object",
+      "properties": {
+        "acceptanceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "termsAccepted": { "type": "boolean" },
+        "termsVersion": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "termsAcceptedAt": { "type": "string", "format": "date-time" },
+        "privacyPolicyAccepted": { "type": "boolean" },
+        "privacyPolicyVersion": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "privacyPolicyAcceptedAt": { "type": "string", "format": "date-time" },
+        "platform": { "type": "string", "enum": ["Android", "Web"] },
+        "acceptanceStatus": { "type": "string", "enum": ["accepted"] }
+      },
+      "required": [
+        "acceptanceId", "customerUid", "termsAccepted", "termsVersion", "termsAcceptedAt",
+        "privacyPolicyAccepted", "privacyPolicyVersion", "privacyPolicyAcceptedAt",
+        "platform", "acceptanceStatus"
+      ]
+    },
+    "SellerTermsVersion": {
+      "title": "SellerTermsVersion",
+      "description": "Versioned Seller Terms and Conditions document managed by Admin under /sellerTermsVersions/{versionId}.",
+      "type": "object",
+      "properties": {
+        "versionId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "effectiveDate": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "summaryOfChanges": { "type": "string", "maxLength": 400 },
+        "introParagraphs": { "type": "array" },
+        "sections": { "type": "array" },
+        "status": { "type": "string", "enum": ["draft", "published", "archived"] },
+        "createdByAdminUid": { "type": "string", "maxLength": 128 },
+        "publishedByAdminUid": { "type": "string", "maxLength": 128 },
+        "publishedAt": { "type": "string", "format": "date-time" },
+        "publishedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["versionId", "version", "effectiveDate", "title", "sections", "status"]
+    },
+    "SellerTermsAcceptance": {
+      "title": "SellerTermsAcceptance",
+      "description": "Immutable seller terms acceptance record stored under /sellerTermsAcceptances/{acceptanceId}.",
+      "type": "object",
+      "properties": {
+        "acceptanceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "applicationId": { "type": "string", "maxLength": 128 },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "sellerName": { "type": "string", "maxLength": 100 },
+        "sellerEmail": { "type": "string", "maxLength": 160 },
+        "termsVersion": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "termsVersionId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "termsDocRef": { "type": "string", "maxLength": 160 },
+        "acceptanceStatus": { "type": "string", "enum": ["accepted"] },
+        "acceptedTermsCheckboxText": { "type": "string", "minLength": 10, "maxLength": 400 },
+        "platform": { "type": "string", "enum": ["Android", "Web"] },
+        "source": { "type": "string", "enum": ["registration", "reacceptance"] },
+        "registrationDate": { "type": "string", "maxLength": 60 },
+        "acceptedAt": { "type": "string", "format": "date-time" },
+        "acceptedAtMs": { "type": "number" }
+      },
+      "required": [
+        "acceptanceId", "sellerUid", "storeId", "termsVersion", "termsVersionId",
+        "acceptanceStatus", "acceptedTermsCheckboxText", "platform", "source", "acceptedAt", "acceptedAtMs"
+      ]
+    },
+    "SellerPackagingConfirmation": {
+      "title": "SellerPackagingConfirmation",
+      "description": "Mandatory 5-item packaging verification checklist recorded atomically before marking an order ready_for_delivery.",
+      "type": "object",
+      "properties": {
+        "confirmationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "maxLength": 60 },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "sellerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "cleanAppropriateContainers": { "type": "boolean" },
+        "lidsAndSealsSecured": { "type": "boolean" },
+        "liquidsLeakResistant": { "type": "boolean" },
+        "securedAgainstTippingSpilling": { "type": "boolean" },
+        "properlyPackedReadyForPickup": { "type": "boolean" },
+        "allConfirmed": { "type": "boolean" },
+        "confirmedAllFive": { "type": "boolean" },
+        "checklistTexts": { "type": "array" },
+        "confirmedAt": { "type": "string", "format": "date-time" },
+        "confirmedAtMs": { "type": "number" }
+      },
+      "required": [
+        "confirmationId", "orderId", "storeId", "sellerUid",
+        "cleanAppropriateContainers", "lidsAndSealsSecured", "liquidsLeakResistant",
+        "securedAgainstTippingSpilling", "properlyPackedReadyForPickup",
+        "allConfirmed", "confirmedAllFive", "checklistTexts", "confirmedAt", "confirmedAtMs"
+      ]
+    },
+    "PackagingReport": {
+      "title": "PackagingReport",
+      "description": "Rider packaging issue report submitted for manual Admin investigation without automatic seller penalties.",
+      "type": "object",
+      "properties": {
+        "reportId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "maxLength": 60 },
+        "storeId": { "type": "string", "maxLength": 128 },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "sellerUid": { "type": "string", "maxLength": 128 },
+        "riderId": { "type": "string", "maxLength": 160 },
+        "riderName": { "type": "string", "maxLength": 100 },
+        "reason": { "type": "string", "enum": ["unsealed_food", "leaking_liquid", "unsafe_container", "missing_items_at_pickup", "incorrect_order_handover", "other"] },
+        "notes": { "type": "string", "minLength": 5, "maxLength": 400 },
+        "evidenceUrl": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending_review", "reviewed_valid", "dismissed", "strike_issued"] },
+        "linkedViolationId": { "type": "string", "maxLength": 128 },
+        "reviewedByAdminUid": { "type": "string", "maxLength": 128 },
+        "adminNotes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reportId", "orderId", "riderId", "reason", "notes", "status", "createdAt", "createdAtMs", "updatedAt"]
+    },
+    "SellerViolation": {
+      "title": "SellerViolation",
+      "description": "Admin-reviewed three-strike policy violation or valid-reason exemption record.",
+      "type": "object",
+      "properties": {
+        "violationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 60 },
+        "reportId": { "type": "string", "maxLength": 128 },
+        "violationType": { "type": "string", "enum": ["confirmed_order_cancellation", "missed_order_fulfillment", "packaging_non_compliance", "unauthorized_price_markup", "repeat_operational_breach", "other_policy_breach"] },
+        "strikeNumber": { "type": "number" },
+        "actionTaken": { "type": "string", "enum": ["warning", "final_warning", "temporary_suspension", "exempted"] },
+        "reason": { "type": "string", "minLength": 5, "maxLength": 400 },
+        "validReasonExemption": { "type": "boolean" },
+        "exemptionNotes": { "type": "string", "maxLength": 300 },
+        "suspensionDays": { "type": "number" },
+        "suspensionUntilMs": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "dismissed", "exempted", "resolved"] },
+        "issuedByAdminUid": { "type": "string", "maxLength": 128 },
+        "resolvedByAdminUid": { "type": "string", "maxLength": 128 },
+        "resolutionNote": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["violationId", "sellerUid", "storeId", "violationType", "strikeNumber", "actionTaken", "reason", "validReasonExemption", "status", "createdAt", "createdAtMs", "updatedAt"]
+    },
+    "SellerAppeal": {
+      "title": "SellerAppeal",
+      "description": "Seller appeal or reinstatement request reviewed by Admin under /sellerAppeals/{appealId}.",
+      "type": "object",
+      "properties": {
+        "appealId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "violationId": { "type": "string", "maxLength": 128 },
+        "sellerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerName": { "type": "string", "maxLength": 100 },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "subject": { "type": "string", "minLength": 4, "maxLength": 140 },
+        "explanation": { "type": "string", "minLength": 10, "maxLength": 800 },
+        "evidenceUrl": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "approved_reinstated", "rejected"] },
+        "reviewedByAdminUid": { "type": "string", "maxLength": 128 },
+        "adminDecisionNote": { "type": "string", "maxLength": 400 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["appealId", "sellerUid", "storeId", "subject", "explanation", "status", "createdAt", "createdAtMs", "updatedAt"]
+    },
+    "RefundDispute": {
+      "title": "RefundDispute",
+      "description": "Fair Admin-reviewed refund or payment dispute record with seller defense response.",
+      "type": "object",
+      "properties": {
+        "disputeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "maxLength": 60 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "sellerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "refundAmount": { "type": "number" },
+        "commissionAmount": { "type": "number" },
+        "reason": { "type": "string", "minLength": 5, "maxLength": 400 },
+        "sellerEvidenceNote": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "completed"] },
+        "deductedFromSellerWallet": { "type": "boolean" },
+        "walletTransactionId": { "type": "string", "maxLength": 128 },
+        "commissionReversed": { "type": "boolean" },
+        "adminResolutionNote": { "type": "string", "maxLength": 400 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "resolvedByAdminUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["disputeId", "orderId", "sellerUid", "storeId", "refundAmount", "commissionAmount", "reason", "status", "deductedFromSellerWallet", "commissionReversed", "createdAt", "createdAtMs", "updatedAt"]
+    },
+    "FeaturedStoreSettings": {
+      "title": "FeaturedStoreSettings",
+      "description": "Admin-configurable Paid Featured Store Ad pricing and campaign enablement ('default').",
+      "type": "object",
+      "properties": {
+        "settingId": { "type": "string", "maxLength": 32 },
+        "enabled": { "type": "boolean" },
+        "defaultPriority": { "type": "number" },
+        "plans": { "type": "object" },
+        "updatedByAdminUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["settingId", "enabled", "defaultPriority", "plans"]
+    },
+    "FeaturedStoreSubscription": {
+      "title": "FeaturedStoreSubscription",
+      "description": "Time-bound Paid Featured Store homepage spotlight subscription funded exclusively by Seller Top-Up Balance.",
+      "type": "object",
+      "properties": {
+        "subscriptionId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerName": { "type": "string", "maxLength": 100 },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "planKey": { "type": "string", "enum": ["1d", "7d", "30d"] },
+        "durationDays": { "type": "number" },
+        "planLabel": { "type": "string", "maxLength": 80 },
+        "amountPaid": { "type": "number" },
+        "paymentId": { "type": "string", "maxLength": 128 },
+        "walletTransactionId": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "isRenewal": { "type": "boolean" },
+        "purchasedAt": { "type": "string", "format": "date-time" },
+        "activatedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "purchasedAtMs": { "type": "number" },
+        "activatedAtMs": { "type": "number" },
+        "expiresAtMs": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "expired", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["subscriptionId", "sellerUid", "storeId", "planKey", "durationDays", "amountPaid", "paymentId", "walletTransactionId", "isRenewal", "expiresAt", "status"]
+    },
+    "FeaturedStorePayment": {
+      "title": "FeaturedStorePayment",
+      "description": "Immutable Top-Up Balance payment record for Paid Featured Store Ads.",
+      "type": "object",
+      "properties": {
+        "paymentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subscriptionId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerName": { "type": "string", "maxLength": 100 },
+        "storeId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "maxLength": 100 },
+        "planKey": { "type": "string", "enum": ["1d", "7d", "30d"] },
+        "durationDays": { "type": "number" },
+        "planLabel": { "type": "string", "maxLength": 80 },
+        "paymentType": { "type": "string", "enum": ["initial", "renewal"] },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "previousBalance": { "type": "number" },
+        "newBalance": { "type": "number" },
+        "walletTransactionId": { "type": "string", "maxLength": 128 },
+        "expiresAtMs": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed"] },
+        "authorizedSource": { "type": "string", "enum": ["featured_store_payment", "cloud_function"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" }
+      },
+      "required": ["paymentId", "subscriptionId", "sellerUid", "storeId", "planKey", "durationDays", "paymentType", "amount", "previousBalance", "newBalance", "walletTransactionId", "status", "authorizedSource", "createdAt", "createdAtMs"]
     }
   },
   "firestore": {
@@ -2541,6 +2988,78 @@
     "/liveTracking/{orderId}": {
       "schema": { "$ref": "#/entities/LiveRiderTrackingPoint" },
       "description": "Single latest live GPS coordinate record for active out_for_delivery orders when Realtime Database relay is unavailable."
+    },
+    "/aiKnowledgeBase/{entryId}": {
+      "schema": { "$ref": "#/entities/AiKnowledgeEntry" },
+      "description": "Admin-managed knowledge base articles powering Bailen AI Assistant."
+    },
+    "/aiConversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/AiConversation" },
+      "description": "Private customer and seller AI assistant conversation metadata."
+    },
+    "/aiConversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AiChatMessage" },
+      "description": "Individual messages inside an AI assistant conversation."
+    },
+    "/supportTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "Escalated customer and seller support tickets handled by Admin."
+    },
+    "/supportTickets/{ticketId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/SupportTicketMessage" },
+      "description": "Threaded replies inside a support ticket."
+    },
+    "/aiUsageSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/AiUsageSettings" },
+      "description": "AI Assistant rate limits and global toggle ('default')."
+    },
+    "/aiUsageLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AiUsageLog" },
+      "description": "AI Assistant usage and cost-monitoring logs."
+    },
+    "/customerLegalAcceptances/{acceptanceId}": {
+      "schema": { "$ref": "#/entities/CustomerLegalAcceptance" },
+      "description": "Immutable versioned legal acceptance records for Customer Terms & Conditions and Privacy Policy."
+    },
+    "/sellerTermsVersions/{versionId}": {
+      "schema": { "$ref": "#/entities/SellerTermsVersion" },
+      "description": "Versioned Seller Terms and Conditions documents managed by Admin."
+    },
+    "/sellerTermsAcceptances/{acceptanceId}": {
+      "schema": { "$ref": "#/entities/SellerTermsAcceptance" },
+      "description": "Immutable seller terms acceptance audit records from registration and re-acceptance."
+    },
+    "/sellerPackagingConfirmations/{orderId}": {
+      "schema": { "$ref": "#/entities/SellerPackagingConfirmation" },
+      "description": "Mandatory 5-item packaging verification checklists recorded prior to Ready for Pickup."
+    },
+    "/packagingReports/{reportId}": {
+      "schema": { "$ref": "#/entities/PackagingReport" },
+      "description": "Rider packaging issue reports queued for Admin review without automatic penalties."
+    },
+    "/sellerViolations/{violationId}": {
+      "schema": { "$ref": "#/entities/SellerViolation" },
+      "description": "Admin-reviewed three-strike policy violations and valid-reason exemptions."
+    },
+    "/sellerAppeals/{appealId}": {
+      "schema": { "$ref": "#/entities/SellerAppeal" },
+      "description": "Seller appeals and suspension reinstatement requests reviewed by Admin."
+    },
+    "/refundDisputes/{disputeId}": {
+      "schema": { "$ref": "#/entities/RefundDispute" },
+      "description": "Refund and payment dispute cases with seller response support and atomic wallet settlement."
+    },
+    "/featuredStoreSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/FeaturedStoreSettings" },
+      "description": "Admin-configured Paid Featured Store Ad campaign settings and pricing."
+    },
+    "/featuredStoreSubscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/FeaturedStoreSubscription" },
+      "description": "Paid Featured Store homepage spotlight subscriptions funded by Top-Up Balance."
+    },
+    "/featuredStorePayments/{paymentId}": {
+      "schema": { "$ref": "#/entities/FeaturedStorePayment" },
+      "description": "Immutable Top-Up Balance payment ledger entries for Paid Featured Store Ads."
     }
   }
 }

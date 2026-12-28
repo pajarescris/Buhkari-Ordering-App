@@ -64,6 +64,7 @@ import {
 import { assertOfficialLaunchModeBackend } from './src/db/launchModeBackend.ts';
 import { processVerifiedSellerWithdrawalRequest } from './src/db/sellerWithdrawalBackend.ts';
 import { calculateRiderDeliveryFeeCommission } from './src/lib/riderCommissionMath.ts';
+import { AiServiceError, generateBailenAiReply } from './src/db/aiAssistantBackend.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1443,6 +1444,45 @@ async function startServer() {
       return res.status(400).json({ error: 'Unsupported notification dispatch kind.' });
     } catch (error) {
       handleRouteError(res, error, 'Failed to send push notification.');
+    }
+  });
+
+  // === Bailen AI Assistant (Authenticated Customer & Seller Support) ===
+  app.post('/api/ai/assistant', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user!.uid;
+      const role = req.body?.role === 'seller' ? 'seller' : 'customer';
+      const userName =
+        typeof req.body?.userName === 'string' && req.body.userName.trim()
+          ? req.body.userName.trim()
+          : req.user?.name || req.user?.email || 'Bailen User';
+      const message = typeof req.body?.message === 'string' ? req.body.message : '';
+      const history = Array.isArray(req.body?.history) ? req.body.history : [];
+      const knowledgeArticles = Array.isArray(req.body?.knowledgeArticles)
+        ? req.body.knowledgeArticles
+        : [];
+      const contextSummary =
+        typeof req.body?.contextSummary === 'string' ? req.body.contextSummary : '';
+
+      const payload = await generateBailenAiReply({
+        uid,
+        role,
+        userName,
+        message,
+        history,
+        knowledgeArticles,
+        contextSummary,
+      });
+
+      return res.json(payload);
+    } catch (error) {
+      if (error instanceof AiServiceError) {
+        return res.status(error.statusCode).json({
+          error: error.message,
+          rateLimited: error.rateLimited || undefined,
+        });
+      }
+      handleRouteError(res, error, 'Bailen AI Assistant could not process your request.');
     }
   });
 

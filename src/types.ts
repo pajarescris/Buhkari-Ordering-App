@@ -523,6 +523,8 @@ export interface OrderLineItem {
   addOnTotal?: number;
   customizedUnitPrice?: number;
   specialInstructions?: string;
+  storeId?: string;
+  storeName?: string;
 }
 
 export interface StatusHistoryEntry {
@@ -544,6 +546,7 @@ export interface Order {
   storeId?: string;
   storeName?: string;
   storeOwnerUid?: string;
+  sellerUid?: string;
   customerId: string;
   customerName?: string;
   customerPhone?: string;
@@ -801,7 +804,10 @@ export type AdminNotificationCategory =
   | 'cash_in_verification'
   | 'seller_message'
   | 'dispatch_unassigned_alert'
-  | 'rider_release_request';
+  | 'rider_release_request'
+  | 'support_ticket'
+  | 'packaging_report'
+  | 'seller_appeal';
 
 export type AdminNotificationActionTarget =
   | 'order'
@@ -811,7 +817,9 @@ export type AdminNotificationActionTarget =
   | 'withdrawal_request'
   | 'cash_in_verification'
   | 'seller_conversation'
-  | 'dispatch';
+  | 'dispatch'
+  | 'support_ticket'
+  | 'seller_governance';
 
 export interface AdminFcmToken {
   tokenId: string;
@@ -1011,6 +1019,15 @@ export interface MarketplaceStore {
   tutorialCompletedAt?: TimestampLike;
   tutorialVersion?: string;
   tutorialLastStep?: number;
+  termsAccepted?: boolean;
+  acceptedTermsVersion?: string;
+  acceptedTermsVersionId?: string;
+  acceptedTermsAt?: TimestampLike;
+  strikeCount?: number;
+  activeSuspensionUntilMs?: number | null;
+  suspensionReason?: string;
+  featuredStoreAdExpiresAtMs?: number | null;
+  featuredStoreAdPlanKey?: string;
   createdAt: TimestampLike;
   updatedAt: TimestampLike;
 }
@@ -1043,6 +1060,10 @@ export interface StoreApplication {
   additionalDocsResponseNote: string;
   reviewedByAdminUid: string;
   reviewedAt?: TimestampLike;
+  termsAccepted?: boolean;
+  acceptedTermsVersion?: string;
+  acceptedTermsVersionId?: string;
+  acceptedTermsAt?: TimestampLike;
   createdAt: TimestampLike;
   updatedAt: TimestampLike;
 }
@@ -1104,7 +1125,13 @@ export type SellerNotificationType =
   | 'wallet_transfer_completed'
   | 'insufficient_topup'
   | 'promo_redeemed'
-  | 'promo_expiring';
+  | 'promo_expiring'
+  | 'support_ticket'
+  | 'seller_violation'
+  | 'seller_appeal_update'
+  | 'store_featured_activated'
+  | 'store_featured_expired'
+  | 'refund_dispute_update';
 
 export interface SellerNotification {
   notificationId: string;
@@ -1127,6 +1154,8 @@ export interface SellerNotification {
     | 'orders'
     | 'wallet'
     | 'featured_menu'
+    | 'support'
+    | 'governance'
     | '';
   isRead: boolean;
   createdAt: TimestampLike;
@@ -1234,7 +1263,9 @@ export type WalletTransactionType =
   | 'topup_adjustment'
   | 'promo_shipping_reserve'
   | 'promo_shipping_refund'
-  | 'promo_shipping_settled';
+  | 'promo_shipping_settled'
+  | 'store_featured_fee'
+  | 'refund_dispute_deduction';
 
 export type WalletTransactionStatus = 'completed' | 'reserved' | 'refunded' | 'reversed';
 
@@ -1247,6 +1278,8 @@ export type WalletAuthorizedSource =
   | 'admin_manual_adjustment'
   | 'admin_commission_reversal'
   | 'featured_menu_payment'
+  | 'featured_store_payment'
+  | 'refund_dispute_resolution'
   | 'admin_cashin_approval'
   | 'seller_earning_transfer'
   | 'promo_shipping_reserve'
@@ -1939,3 +1972,446 @@ export interface TrackingAccessRecord {
   status: string;
   updatedAtMs: number;
 }
+
+// === Bailen AI Assistant, Knowledge Base & Support Ticket System ===
+
+export type AiKnowledgeAudience = 'customer' | 'seller' | 'both';
+
+export type AiKnowledgeCategory =
+  | 'Customer FAQs'
+  | 'Seller FAQs'
+  | 'App Tutorials'
+  | 'Delivery Policies'
+  | 'Seller Policies'
+  | 'Customer Policies'
+  | 'Payment Information'
+  | 'Store & Marketplace Information';
+
+export interface AiKnowledgeEntry {
+  entryId: string;
+  title: string;
+  category: AiKnowledgeCategory;
+  audience: AiKnowledgeAudience;
+  tags: string[];
+  content: string;
+  isPublished: boolean;
+  priority: number;
+  updatedByAdminUid: string;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export type AiConversationRole = 'customer' | 'seller';
+export type AiConfidenceLevel = 'high' | 'medium' | 'low';
+
+export interface AiConversation {
+  conversationId: string;
+  userId: string;
+  userRole: AiConversationRole;
+  userName: string;
+  storeId?: string;
+  storeName?: string;
+  title: string;
+  lastMessagePreview: string;
+  messageCount: number;
+  sharedWithSupport: boolean;
+  linkedTicketId?: string;
+  linkedTicketNumber?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface AiChatMessage {
+  messageId: string;
+  conversationId: string;
+  userId: string;
+  userRole: AiConversationRole;
+  sender: 'user' | 'assistant' | 'system';
+  text: string;
+  confidence?: AiConfidenceLevel;
+  needsHumanSupport?: boolean;
+  escalationReason?: string;
+  suggestedTicketSubject?: string;
+  suggestedTicketCategory?: string;
+  quickFollowUps?: string[];
+  sourceTitles?: string[];
+  createdAtMs: number;
+  createdAt: TimestampLike;
+}
+
+export type SupportTicketUserType = 'customer' | 'seller';
+
+export type SupportTicketStatus =
+  | 'New'
+  | 'Pending'
+  | 'In Progress'
+  | 'Replied'
+  | 'Resolved'
+  | 'Closed';
+
+export type SupportTicketPriority = 'Low' | 'Normal' | 'High' | 'Urgent';
+
+export interface SupportTicket {
+  ticketId: string;
+  ticketNumber: string;
+  userId: string;
+  userType: SupportTicketUserType;
+  userName: string;
+  userEmail: string;
+  storeId?: string;
+  storeName?: string;
+  category: string;
+  subject: string;
+  description: string;
+  status: SupportTicketStatus;
+  priority: SupportTicketPriority;
+  conversationId?: string;
+  assignedAdminUid?: string;
+  assignedAdminName?: string;
+  lastMessagePreview: string;
+  lastMessageAtMs: number;
+  unreadByAdmin: boolean;
+  unreadByUser: boolean;
+  closedAtMs?: number | null;
+  resolvedAtMs?: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface SupportTicketMessage {
+  messageId: string;
+  ticketId: string;
+  ticketOwnerUid: string;
+  senderUid: string;
+  senderName: string;
+  senderRole: 'customer' | 'seller' | 'admin';
+  text: string;
+  createdAtMs: number;
+  createdAt: TimestampLike;
+}
+
+export interface AiUsageSettings {
+  settingId: 'default';
+  isEnabled: boolean;
+  perUserPerMinuteLimit: number;
+  perUserDailyLimit: number;
+  globalDailyLimit: number;
+  maxHistoryMessages: number;
+  maxResponseSentences: number;
+  updatedByAdminUid?: string;
+  updatedAt?: TimestampLike;
+  updatedAtMs?: number;
+}
+
+export interface AiUsageLog {
+  logId: string;
+  userId: string;
+  userRole: AiConversationRole;
+  userName: string;
+  conversationId: string;
+  model: string;
+  confidence: AiConfidenceLevel;
+  escalated: boolean;
+  fallbackUsed: boolean;
+  promptChars: number;
+  responseChars: number;
+  latencyMs: number;
+  dateKey: string;
+  createdAtMs: number;
+  createdAt: TimestampLike;
+}
+
+export interface AiAssistantReplyPayload {
+  reply: string;
+  confidence: AiConfidenceLevel;
+  needsHumanSupport: boolean;
+  escalationReason: string;
+  suggestedTicketSubject: string;
+  suggestedTicketCategory: string;
+  quickFollowUps: string[];
+  sourceTitles: string[];
+  fallbackUsed: boolean;
+  rateLimited?: boolean;
+  modelUsed: string;
+}
+
+export type LegalAcceptancePlatform = 'Android' | 'Web';
+
+export interface CustomerLegalAcceptance {
+  acceptanceId: string;
+  customerUid: string;
+  termsAccepted: boolean;
+  termsVersion: string;
+  termsAcceptedAt: TimestampLike;
+  privacyPolicyAccepted: boolean;
+  privacyPolicyVersion: string;
+  privacyPolicyAcceptedAt: TimestampLike;
+  platform: LegalAcceptancePlatform;
+  acceptanceStatus: 'accepted';
+}
+
+// === Seller Terms, Packaging Checklist, Violations/Appeals, Refund Disputes & Featured Store Ads ===
+
+export type SellerTermsVersionStatus = 'draft' | 'published' | 'archived';
+
+export interface SellerTermsSectionItem {
+  number: number;
+  title: string;
+  heading: string;
+  body?: string;
+  blocks: Array<{ type: 'paragraph'; text: string } | { type: 'bullets'; items: string[] }>;
+}
+
+export interface SellerTermsVersion {
+  versionId: string;
+  version: string;
+  effectiveDate: string;
+  title: string;
+  summaryOfChanges: string;
+  updateSummary?: string;
+  introParagraphs: string[];
+  sections: SellerTermsSectionItem[];
+  status: SellerTermsVersionStatus;
+  createdByAdminUid: string;
+  publishedByAdminUid?: string;
+  publishedAt?: TimestampLike | null;
+  publishedAtMs?: number;
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface SellerTermsAcceptance {
+  acceptanceId: string;
+  sellerUid: string;
+  storeId: string;
+  applicationId: string;
+  storeName: string;
+  sellerName: string;
+  sellerEmail: string;
+  termsVersion: string;
+  termsVersionId: string;
+  termsDocRef: string;
+  acceptanceStatus: 'accepted';
+  acceptedTermsCheckboxText: string;
+  platform: LegalAcceptancePlatform;
+  source: 'registration' | 'reacceptance';
+  registrationDate: string;
+  acceptedAt: TimestampLike;
+  acceptedAtMs: number;
+}
+
+export interface SellerPackagingChecklistPayload {
+  cleanAppropriateContainers: boolean;
+  lidsAndSealsSecured: boolean;
+  liquidsLeakResistant: boolean;
+  securedAgainstTippingSpilling: boolean;
+  properlyPackedReadyForPickup: boolean;
+}
+
+export interface SellerPackagingConfirmation extends SellerPackagingChecklistPayload {
+  confirmationId?: string;
+  orderId: string;
+  orderNumber: string;
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  allConfirmed?: boolean;
+  confirmedAllFive?: boolean;
+  checklistTexts?: string[];
+  confirmedAt: TimestampLike;
+  confirmedAtMs: number;
+}
+
+export type PackagingReportReason =
+  | 'unsealed_food'
+  | 'leaking_liquid'
+  | 'unsafe_container'
+  | 'missing_items_at_pickup'
+  | 'incorrect_order_handover'
+  | 'other';
+
+export type PackagingReportStatus =
+  | 'pending_review'
+  | 'reviewed_valid'
+  | 'dismissed'
+  | 'strike_issued';
+
+export interface PackagingReport {
+  reportId: string;
+  orderId: string;
+  orderNumber: string;
+  storeId: string;
+  storeName: string;
+  sellerUid: string;
+  riderId: string;
+  riderName: string;
+  reason: PackagingReportReason;
+  notes: string;
+  evidenceUrl?: string;
+  status: PackagingReportStatus;
+  adminNotes: string;
+  linkedViolationId: string;
+  reviewedByAdminUid: string;
+  reviewedAt?: TimestampLike | null;
+  createdAt: TimestampLike;
+  createdAtMs: number;
+  updatedAt: TimestampLike;
+}
+
+export type SellerViolationType =
+  | 'confirmed_order_cancellation'
+  | 'missed_order_fulfillment'
+  | 'packaging_non_compliance'
+  | 'unauthorized_price_markup'
+  | 'repeat_operational_breach'
+  | 'other_policy_breach';
+
+export type SellerViolationAction = 'warning' | 'final_warning' | 'temporary_suspension' | 'exempted';
+export type SellerViolationStatus = 'active' | 'appealed' | 'dismissed' | 'exempted';
+
+export interface SellerViolation {
+  violationId: string;
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  orderId: string;
+  orderNumber: string;
+  reportId: string;
+  violationType: SellerViolationType;
+  strikeNumber: number;
+  actionTaken: SellerViolationAction;
+  reason: string;
+  validReasonExemption: boolean;
+  exemptionNotes: string;
+  suspensionDays: number;
+  suspensionUntilMs: number | null;
+  status: SellerViolationStatus;
+  issuedByAdminUid: string;
+  resolvedByAdminUid?: string;
+  resolutionNote?: string;
+  createdAt: TimestampLike;
+  createdAtMs: number;
+  updatedAt: TimestampLike;
+}
+
+export type SellerAppealStatus = 'pending' | 'approved_reinstated' | 'rejected';
+
+export interface SellerAppeal {
+  appealId: string;
+  violationId: string;
+  sellerUid: string;
+  sellerName: string;
+  storeId: string;
+  storeName: string;
+  subject: string;
+  explanation: string;
+  evidenceUrl?: string;
+  status: SellerAppealStatus;
+  adminDecisionNote: string;
+  reviewedByAdminUid: string;
+  reviewedAt?: TimestampLike | null;
+  createdAt: TimestampLike;
+  createdAtMs: number;
+  updatedAt: TimestampLike;
+}
+
+export type RefundDisputeStatus = 'pending' | 'approved' | 'rejected' | 'completed';
+
+export interface RefundDispute {
+  disputeId: string;
+  orderId: string;
+  orderNumber: string;
+  customerId: string;
+  customerName: string;
+  sellerUid: string;
+  storeId: string;
+  storeName: string;
+  refundAmount: number;
+  commissionAmount: number;
+  reason: string;
+  sellerEvidenceNote: string;
+  status: RefundDisputeStatus;
+  deductedFromSellerWallet: boolean;
+  walletTransactionId: string;
+  commissionReversed: boolean;
+  adminResolutionNote: string;
+  createdByUid: string;
+  resolvedByAdminUid: string;
+  createdAt: TimestampLike;
+  createdAtMs: number;
+  updatedAt: TimestampLike;
+}
+
+export type FeaturedStorePlanKey = '1d' | '7d' | '30d';
+
+export interface FeaturedStorePlanConfig {
+  planKey: FeaturedStorePlanKey;
+  durationDays: number;
+  label: string;
+  price: number;
+  enabled: boolean;
+}
+
+export interface FeaturedStoreSettings {
+  settingId: 'default';
+  enabled: boolean;
+  defaultPriority: number;
+  plans: Record<FeaturedStorePlanKey, FeaturedStorePlanConfig>;
+  updatedByAdminUid: string;
+  updatedAt: TimestampLike;
+}
+
+export interface FeaturedStoreSubscription {
+  subscriptionId: string;
+  storeId: string;
+  storeName: string;
+  sellerUid: string;
+  sellerName: string;
+  planKey: FeaturedStorePlanKey;
+  durationDays: number;
+  planLabel: string;
+  amountPaid: number;
+  paymentId: string;
+  walletTransactionId: string;
+  idempotencyKey: string;
+  isRenewal: boolean;
+  previousSubscriptionId?: string;
+  purchasedAt: TimestampLike;
+  activatedAt: TimestampLike;
+  expiresAt: TimestampLike;
+  purchasedAtMs: number;
+  activatedAtMs: number;
+  expiresAtMs: number;
+  status: 'active' | 'expired' | 'renewed' | 'cancelled';
+  createdAt: TimestampLike;
+  updatedAt: TimestampLike;
+}
+
+export interface FeaturedStorePayment {
+  paymentId: string;
+  subscriptionId: string;
+  storeId: string;
+  storeName: string;
+  sellerUid: string;
+  sellerName: string;
+  planKey: FeaturedStorePlanKey;
+  durationDays: number;
+  planLabel: string;
+  paymentType: 'initial' | 'renewal';
+  idempotencyKey: string;
+  amount: number;
+  previousBalance: number;
+  newBalance: number;
+  walletTransactionId: string;
+  expiresAtMs?: number;
+  status: 'completed';
+  authorizedSource: 'featured_store_payment' | 'cloud_function';
+  createdAt: TimestampLike;
+  createdAtMs: number;
+}
+
+
