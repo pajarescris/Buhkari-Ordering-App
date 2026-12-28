@@ -273,11 +273,16 @@ export function BailenAiChatThread({
     setEscalationOpen(true);
   };
 
-  const handleSendPrompt = async (promptText: string) => {
+  const handleSendPrompt = async (
+    promptText: string,
+    retryWithoutSavingUserMessage = false
+  ) => {
     const trimmed = promptText.trim();
     if (!trimmed || sending) return;
 
-    setDraft('');
+    if (!retryWithoutSavingUserMessage) {
+      setDraft('');
+    }
     setInlineError(null);
     setLastFailedPrompt(null);
     setSending(true);
@@ -294,6 +299,7 @@ export function BailenAiChatThread({
         history: messages,
         knowledgeEntries,
         contextSummary,
+        skipSaveUserMessage: retryWithoutSavingUserMessage,
       });
       inputRef.current?.focus();
     } catch (err) {
@@ -795,7 +801,7 @@ export function BailenAiChatThread({
               {lastFailedPrompt && (
                 <button
                   type="button"
-                  onClick={() => void handleSendPrompt(lastFailedPrompt)}
+                  onClick={() => void handleSendPrompt(lastFailedPrompt, true)}
                   disabled={sending}
                   className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold border inline-flex items-center gap-1.5 ${
                     isDark

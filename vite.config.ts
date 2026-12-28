@@ -19,6 +19,16 @@ export default defineConfig(() => {
     (process.env.ANDROID_VERSION_NAME || '').trim() ||
     (process.env.GITHUB_RUN_NUMBER ? `1.0.${appVersionCode}` : pkg.version || '1.0.0');
   const appTarget = (process.env.VITE_DEFAULT_PORTAL || 'customer').trim().toLowerCase();
+  const rawApiBaseUrl = (
+    process.env.VITE_API_BASE_URL ||
+    process.env.CAPACITOR_SERVER_URL ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const isPreviewApiHost =
+    rawApiBaseUrl.includes('ais-pre-') || rawApiBaseUrl.includes('ais-dev-');
+  const apiBaseUrl = rawApiBaseUrl && !isPreviewApiHost ? rawApiBaseUrl : '';
 
   const isRiderBuild = appTarget === 'rider';
   const isAdminBuild = appTarget === 'admin';
@@ -28,6 +38,7 @@ export default defineConfig(() => {
       __BFH_APP_TARGET__: JSON.stringify(appTarget),
       __BFH_VERSION_CODE__: JSON.stringify(appVersionCode),
       __BFH_VERSION_NAME__: JSON.stringify(appVersionName),
+      __BFH_API_BASE_URL__: JSON.stringify(apiBaseUrl),
     },
     plugins: [
       react(),

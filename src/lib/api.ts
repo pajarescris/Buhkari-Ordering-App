@@ -45,6 +45,29 @@ export function isTransientNetworkError(err: unknown): boolean {
   return false;
 }
 
+export function getConfiguredApiBaseUrl(): string {
+  const fromVite =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? String(import.meta.env.VITE_API_BASE_URL || '').trim()
+      : '';
+  const fromDefine =
+    typeof __BFH_API_BASE_URL__ === 'string' ? __BFH_API_BASE_URL__.trim() : '';
+  const raw = (fromVite || fromDefine).replace(/\/+$/, '');
+  if (!raw || raw.includes('ais-pre-') || raw.includes('ais-dev-')) {
+    return '';
+  }
+  return raw;
+}
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const base = getConfiguredApiBaseUrl();
+  if (base && path.startsWith('/')) {
+    return `${base}${path}`;
+  }
+  return path;
+}
+
 function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
@@ -76,6 +99,7 @@ export async function apiRequest<T>(
 
   const maxAttempts = method === 'GET' ? 3 : 1;
   let lastError: unknown = null;
+  const targetUrl = resolveApiUrl(path);
 
   const timeoutMs =
     typeof customTimeoutMs === 'number' && customTimeoutMs > 0
@@ -91,7 +115,7 @@ export async function apiRequest<T>(
         ? window.setTimeout(() => controller.abort(), timeoutMs)
         : undefined;
     try {
-      const response = await fetch(path, {
+      const response = await fetch(targetUrl, {
         method,
         headers,
         cache: 'no-store',

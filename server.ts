@@ -180,7 +180,25 @@ async function startServer() {
   app.use('/uploads', express.static(uploadsDir, { maxAge: '1h', etag: true }));
 
   // Ensure dynamic API data is never served stale by browsers or PWA service workers
-  app.use('/api', (_req, res, next) => {
+  // and allow authenticated API requests from bundled Capacitor Android APKs when configured
+  app.use('/api', (req, res, next) => {
+    const origin = String(req.headers.origin || '').trim();
+    if (
+      origin &&
+      (origin === 'https://localhost' ||
+        origin === 'http://localhost' ||
+        origin === 'capacitor://localhost' ||
+        origin.startsWith('http://localhost:') ||
+        origin.startsWith('https://localhost:'))
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+      if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+      }
+    }
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');

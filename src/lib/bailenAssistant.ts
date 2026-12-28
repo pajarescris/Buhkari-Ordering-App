@@ -12,7 +12,11 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
-import { apiRequest, isNativeBundledApp } from './api';
+import {
+  apiRequest,
+  getConfiguredApiBaseUrl,
+  isNativeBundledApp,
+} from './api';
 import { generateSafeId, getTimestampMs, sanitizeStr } from './catalog';
 import { recordAdminNotificationIfMissing } from './adminNotifications';
 import { sendAdminReplyOrAnnouncement } from './messaging';
@@ -350,6 +354,7 @@ export async function sendMessageToBailenAi(params: {
   history: AiChatMessage[];
   knowledgeEntries?: AiKnowledgeEntry[];
   contextSummary?: string;
+  skipSaveUserMessage?: boolean;
 }): Promise<AiAssistantReplyPayload> {
   const trimmed = clampString(params.messageText, 2000);
   if (!trimmed) {
@@ -402,101 +407,107 @@ export async function sendMessageToBailenAi(params: {
     ? isFirestoreTimestampLike(existingDocData.createdAt)
     : false;
 
-  try {
-    const batch = writeBatch(db);
-    if (!existingDocData) {
-      batch.set(convRef, {
+  if (!params.skipSaveUserMessage) {
+    try {
+      const batch = writeBatch(db);
+      if (!existingDocData) {
+        batch.set(convRef, {
+          conversationId,
+          userId: params.userId,
+          userRole: params.role,
+          userName: safeUserName,
+          ...(safeStoreId ? { storeId: safeStoreId } : {}),
+          ...(safeStoreName ? { storeName: safeStoreName } : {}),
+          title: BAILEN_AI_DISPLAY_NAME,
+          lastMessagePreview: trimmed.slice(0, 180),
+          messageCount: 1,
+          sharedWithSupport: false,
+          createdAtMs: nowMs,
+          updatedAtMs: nowMs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.update(convRef, {
+          conversationId: resolvedConversationId,
+          userId: resolvedUserId,
+          userRole: resolvedUserRole,
+          userName: safeUserName,
+          ...(typeof existingDocData.title === 'string' && existingDocData.title
+            ? {}
+            : { title: BAILEN_AI_DISPLAY_NAME }),
+          ...(typeof existingDocData.sharedWithSupport === 'boolean'
+            ? {}
+            : { sharedWithSupport: false }),
+          ...(hasExistingCreatedAtTs
+            ? {}
+            : {
+                createdAt: serverTimestamp(),
+                createdAtMs:
+                  typeof existingDocData.createdAtMs === 'number'
+                    ? existingDocData.createdAtMs
+                    : nowMs,
+              }),
+          ...(safeStoreName ? { storeName: safeStoreName } : {}),
+          lastMessagePreview: trimmed.slice(0, 180),
+          messageCount: prevCount + 1,
+          updatedAtMs: nowMs,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      batch.set(userMsgRef, {
+        messageId: userMessageId,
         conversationId,
         userId: params.userId,
-        userRole: params.role,
-        userName: safeUserName,
-        ...(safeStoreId ? { storeId: safeStoreId } : {}),
-        ...(safeStoreName ? { storeName: safeStoreName } : {}),
-        title: BAILEN_AI_DISPLAY_NAME,
-        lastMessagePreview: trimmed.slice(0, 180),
-        messageCount: 1,
-        sharedWithSupport: false,
-        createdAtMs: nowMs,
-        updatedAtMs: nowMs,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      batch.update(convRef, {
-        conversationId: resolvedConversationId,
-        userId: resolvedUserId,
         userRole: resolvedUserRole,
-        userName: safeUserName,
-        ...(typeof existingDocData.title === 'string' && existingDocData.title
-          ? {}
-          : { title: BAILEN_AI_DISPLAY_NAME }),
-        ...(typeof existingDocData.sharedWithSupport === 'boolean'
-          ? {}
-          : { sharedWithSupport: false }),
-        ...(hasExistingCreatedAtTs
-          ? {}
-          : {
-              createdAt: serverTimestamp(),
-              createdAtMs:
-                typeof existingDocData.createdAtMs === 'number'
-                  ? existingDocData.createdAtMs
-                  : nowMs,
-            }),
-        ...(safeStoreName ? { storeName: safeStoreName } : {}),
-        lastMessagePreview: trimmed.slice(0, 180),
-        messageCount: prevCount + 1,
-        updatedAtMs: nowMs,
-        updatedAt: serverTimestamp(),
+        sender: 'user',
+        text: trimmed,
+        createdAtMs: nowMs,
+        createdAt: serverTimestamp(),
       });
+
+      await batch.commit();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `aiConversations/${conversationId}`);
+      throw err;
     }
-
-    batch.set(userMsgRef, {
-      messageId: userMessageId,
-      conversationId,
-      userId: params.userId,
-      userRole: resolvedUserRole,
-      sender: 'user',
-      text: trimmed,
-      createdAtMs: nowMs,
-      createdAt: serverTimestamp(),
-    });
-
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `aiConversations/${conversationId}`);
-    throw err;
-  }
-
-  if (isNativeBundledApp()) {
-    throw new Error(
-      'Bailen AI Assistant requires an active server connection. You can tap Request Admin Assistance below to send your concern directly to Admin.'
-    );
   }
 
   const startedAt = Date.now();
-  const payload = await apiRequest<AiAssistantReplyPayload>('/api/ai/assistant', {
-    method: 'POST',
-    requireAuth: true,
-    timeoutMs: 45_000,
-    body: {
-      role: params.role,
-      userName: safeUserName,
-      message: trimmed,
-      history: (params.history || [])
-        .filter((m) => m.sender !== 'system')
-        .slice(-14)
-        .map((m) => ({
-          sender: m.sender,
-          text: m.text,
+  let payload: AiAssistantReplyPayload;
+  try {
+    payload = await apiRequest<AiAssistantReplyPayload>('/api/ai/assistant', {
+      method: 'POST',
+      requireAuth: true,
+      timeoutMs: 45_000,
+      body: {
+        role: params.role,
+        userName: safeUserName,
+        message: trimmed,
+        history: (params.history || [])
+          .filter((m) => m.sender !== 'system')
+          .slice(-14)
+          .map((m) => ({
+            sender: m.sender,
+            text: m.text,
+          })),
+        knowledgeArticles: (params.knowledgeEntries || []).slice(0, 20).map((k) => ({
+          title: k.title,
+          category: k.category,
+          content: k.content,
         })),
-      knowledgeArticles: (params.knowledgeEntries || []).slice(0, 20).map((k) => ({
-        title: k.title,
-        category: k.category,
-        content: k.content,
-      })),
-      contextSummary: params.contextSummary || '',
-    },
-  });
+        contextSummary: params.contextSummary || '',
+      },
+    });
+  } catch (err) {
+    if (isNativeBundledApp() && !getConfiguredApiBaseUrl()) {
+      throw new Error(
+        'Bailen AI Assistant requires a connected AI server URL in the standalone Android APK. You can tap Request Admin below to send your concern directly to Admin.'
+      );
+    }
+    throw err;
+  }
 
   const replyMs = Date.now();
   const aiMsgId = makeValidDocId(
@@ -529,7 +540,7 @@ export async function sendMessageToBailenAi(params: {
       userId: resolvedUserId,
       userRole: resolvedUserRole,
       lastMessagePreview: clampString(payload.reply, 180),
-      messageCount: prevCount + 2,
+      messageCount: prevCount + (params.skipSaveUserMessage ? 1 : 2),
       updatedAtMs: replyMs,
       updatedAt: serverTimestamp(),
     });

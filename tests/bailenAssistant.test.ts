@@ -144,8 +144,15 @@ test('Firestore rules safely allow get when aiConversations doc does not exist y
 
 test('AI chat and ticket escalation check server document state before batching writes', () => {
   const serviceCode = readRel('src/lib/bailenAssistant.ts');
+  const threadCode = readRel('src/components/BailenAiChatThread.tsx');
+  const apiCode = readRel('src/lib/api.ts');
+  const serverCode = readRel('server.ts');
 
   assert.ok(serviceCode.includes('getDocFromServer(convRef)'));
   assert.ok(serviceCode.includes('resolveExistingAiConversation'));
   assert.ok(serviceCode.includes('hasExistingCreatedAtTs'));
+  assert.ok(serviceCode.includes('skipSaveUserMessage'));
+  assert.ok(threadCode.includes('handleSendPrompt(lastFailedPrompt, true)'));
+  assert.ok(apiCode.includes('resolveApiUrl'));
+  assert.ok(serverCode.includes('Access-Control-Allow-Origin'));
 });

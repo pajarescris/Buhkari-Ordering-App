@@ -127,6 +127,7 @@ jobs:
       - name: Build web assets (${{ matrix.target }})
         env:
           VITE_DEFAULT_PORTAL: ${{ matrix.target }}
+          VITE_API_BASE_URL: ${{ github.event.inputs.site_url || secrets.VITE_API_BASE_URL || '' }}
           VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
           VITE_FIREBASE_VAPID_KEY: ${{ secrets.VITE_FIREBASE_VAPID_KEY }}
           VITE_ANDROID_FCM_ENABLED: ${{ env.VITE_ANDROID_FCM_ENABLED }}
