@@ -70,7 +70,7 @@ export async function resolveRemoteBackendUrl(options?: {
   const now = Date.now();
   if (
     !options?.forceRefresh &&
-    inMemoryResolvedBackendUrl !== null &&
+    inMemoryResolvedBackendUrl &&
     now - inMemoryLastFetchMs < 60_000
   ) {
     return inMemoryResolvedBackendUrl;
@@ -79,8 +79,8 @@ export async function resolveRemoteBackendUrl(options?: {
   try {
     const cfg = await readPlatformBackendConfig();
     const resolved = cfg ? isValidPublicBackendUrl(cfg.publicApiBaseUrl) : '';
-    inMemoryResolvedBackendUrl = resolved;
-    inMemoryLastFetchMs = now;
+    inMemoryResolvedBackendUrl = resolved || null;
+    inMemoryLastFetchMs = resolved ? now : 0;
     setCachedDynamicApiBaseUrl(resolved);
     return resolved;
   } catch {

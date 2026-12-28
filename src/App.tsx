@@ -12,6 +12,7 @@ import { OfflineStatusBanner } from './components/PWAInstallButton';
 import { AppUpdatePrompt } from './components/AppUpdatePrompt';
 import { AppSplashScreen, type SplashStage } from './components/AppSplashScreen';
 import { apiRequest, isNativeBundledApp, isTransientNetworkError } from './lib/api';
+import { autoRegisterPublishedBackendUrlIfAdmin } from './lib/backendConnection';
 import { GOOGLE_MAPS_API_KEY } from './lib/maps';
 import { isAdminOnlyBuild, isRiderOnlyBuild, useAppRoute } from './lib/router';
 import {
@@ -56,6 +57,11 @@ function BuhkariHouseShell() {
   const [splashExiting, setSplashExiting] = useState(false);
   const [splashDismissed, setSplashDismissed] = useState(false);
   const [startupAttempt, setStartupAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!user?.uid || !isAdmin || isNativeBundledApp()) return;
+    void autoRegisterPublishedBackendUrlIfAdmin(user.uid);
+  }, [user?.uid, isAdmin]);
 
   const firestoreMenuLiveRef = useRef(false);
   const firestoreAdsLiveRef = useRef(false);
