@@ -214,6 +214,7 @@ import {
   subscribeToAllSellerAppealsAdmin,
 } from '../lib/sellerGovernance';
 import { subscribeToAllSupportTicketsAdmin } from '../lib/bailenAssistant';
+import { autoRegisterPublishedBackendUrlIfAdmin } from '../lib/backendConnection';
 
 type AdminTab =
   | 'orders'
@@ -442,6 +443,11 @@ export function AdminPortal({
     const t = window.setTimeout(() => setFeedback(null), 5000);
     return () => window.clearTimeout(t);
   }, [feedback]);
+
+  useEffect(() => {
+    if (!user?.uid) return;
+    void autoRegisterPublishedBackendUrlIfAdmin(user.uid);
+  }, [user?.uid]);
 
   // Real-time Firestore listeners for Store Applications, Withdrawals, Cash-In Proofs, Customer & Seller Conversations
   useEffect(() => {

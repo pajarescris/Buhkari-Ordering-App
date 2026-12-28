@@ -195,6 +195,7 @@ async function startServer() {
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+      res.setHeader('Access-Control-Max-Age', '86400');
       if (req.method === 'OPTIONS') {
         return res.status(204).end();
       }
@@ -203,6 +204,14 @@ async function startServer() {
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     next();
+  });
+
+  app.get('/api/ai/health', (_req, res) => {
+    res.json({
+      ok: true,
+      aiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+      model: 'gemini-3.5-flash-lite',
+    });
   });
 
   // === Public Catalog & Delivery Areas ===

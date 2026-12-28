@@ -2812,16 +2812,27 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 52. Platform Settings (launch gate + delivery_coverage; Public get, Admin-only write)
+    // 52. Platform Settings (launch gate + delivery_coverage + backend URL; Public get, Admin-only write)
     match /platformSettings/{settingId} {
-      allow get: if settingId in ['launch', 'delivery_coverage'];
+      allow get: if settingId in ['launch', 'delivery_coverage', 'backend'];
       allow list: if isBootstrappedAdmin();
       allow create, update: if isAdmin() && upNow() &&
         (resource == null ? (!('createdAt' in incoming()) || crNow()) : (!('createdAt' in existing()) || crSame())) && (
           (settingId == 'launch' && isValidPlatformLaunchSettings(incoming(), settingId) && incoming().updatedByAdminUid == request.auth.uid) ||
           (settingId == 'delivery_coverage' && incoming().feeMode == 'distance_based' &&
             isNonNegNumber(incoming().baseFee, 5000) && isNonNegNumber(incoming().perKmRate, 1000) &&
-            isNonNegNumber(incoming().maxDeliveryDistanceKm, 50) && inBailenGps(incoming().flagshipStoreLat, incoming().flagshipStoreLng))
+            isNonNegNumber(incoming().maxDeliveryDistanceKm, 50) && inBailenGps(incoming().flagshipStoreLat, incoming().flagshipStoreLng)) ||
+          (settingId == 'backend' &&
+            incoming().keys().hasAll(['settingId', 'publicApiBaseUrl', 'updatedByAdminUid', 'updatedAtMs', 'updatedAt']) &&
+            incoming().keys().hasOnly(['settingId', 'publicApiBaseUrl', 'updatedByAdminUid', 'updatedAtMs', 'createdAt', 'updatedAt']) &&
+            incoming().settingId == 'backend' &&
+            incoming().updatedByAdminUid == request.auth.uid &&
+            incoming().updatedAtMs is number && incoming().updatedAtMs > 0 &&
+            incoming().publicApiBaseUrl is string && incoming().publicApiBaseUrl.size() <= 240 &&
+            (incoming().publicApiBaseUrl == '' || (
+              incoming().publicApiBaseUrl.matches('^https://[^\\s]+$') &&
+              !incoming().publicApiBaseUrl.matches('.*(ais-pre-|ais-dev-|localhost|127\\.0\\.0\\.1).*')
+            )))
         );
       allow delete: if false;
     }

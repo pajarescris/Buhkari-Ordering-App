@@ -80,6 +80,12 @@ import {
   updateSupportTicketStatusAdmin,
 } from '../lib/bailenAssistant';
 import {
+  checkCloudFunctionAiAvailability,
+  checkRemoteServerAiHealth,
+  readPlatformBackendConfig,
+  savePublicBackendUrlAdmin,
+} from '../lib/backendConnection';
+import {
   FIELD_LIMITS,
   type AdminCustomerRecord,
   type AdminNotification,
@@ -231,6 +237,10 @@ export function AdminCommunicationsHub({
   const [ticketReplyDraft, setTicketReplyDraft] = useState('');
   const [sendingTicketReply, setSendingTicketReply] = useState(false);
   const [updatingTicketStatus, setUpdatingTicketStatus] = useState(false);
+  const [apkBackendUrlInput, setApkBackendUrlInput] = useState('');
+  const [savedApkBackendUrl, setSavedApkBackendUrl] = useState('');
+  const [cfAiStatus, setCfAiStatus] = useState<'checking' | 'deployed' | 'missing'>('checking');
+  const [savingApkBackendUrl, setSavingApkBackendUrl] = useState(false);
 
   // Admin Moderation: Customer <-> Partner Store conversations
   const [storeConvs, setStoreConvs] = useState<StoreConversation[]>([]);
@@ -538,6 +548,25 @@ export function AdminCommunicationsHub({
       unsubAiTranscript();
     };
   }, [mode, messagesSubTab, activeTicket?.ticketId, activeTicket?.conversationId, activeTicket?.unreadByAdmin, onNotify]);
+
+  useEffect(() => {
+    if (mode !== 'messages' || messagesSubTab !== 'tickets') return;
+    let active = true;
+    setCfAiStatus('checking');
+    void Promise.all([
+      checkCloudFunctionAiAvailability(),
+      readPlatformBackendConfig(),
+    ]).then(([cf, cfg]) => {
+      if (!active) return;
+      setCfAiStatus(cf.deployed ? 'deployed' : 'missing');
+      const savedUrl = cfg?.publicApiBaseUrl || '';
+      setSavedApkBackendUrl(savedUrl);
+      setApkBackendUrlInput(savedUrl);
+    });
+    return () => {
+      active = false;
+    };
+  }, [mode, messagesSubTab]);
 
   const handleSendTicketAdminReply = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1460,6 +1489,119 @@ export function AdminCommunicationsHub({
             </div>
           </div>
         ) : messagesSubTab === 'tickets' ? (
+          <div className="space-y-4">
+            {/* Android APK AI Connection Status & Published Server URL */}
+            <div className="bg-white border border-zinc-200 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[#991B1B]" />
+                  <div>
+                    <h3 className="text-xs sm:text-sm font-bold text-zinc-900">
+                      Bailen AI Assistant · Mobile APK Connection
+                    </h3>
+                    <p className="text-[11px] text-zinc-500">
+                      The website uses your live server automatically. Android APKs connect via either your published site URL or the Firebase Cloud Function.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+                  <span
+                    className={`px-2 py-0.5 rounded-md border ${
+                      cfAiStatus === 'deployed'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : cfAiStatus === 'missing'
+                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                        : 'bg-zinc-100 text-zinc-600 border-zinc-200'
+                    }`}
+                  >
+                    {cfAiStatus === 'deployed'
+                      ? 'Cloud Function: Live'
+                      : cfAiStatus === 'missing'
+                      ? 'Cloud Function: Not Deployed'
+                      : 'Checking Cloud Function...'}
+                  </span>
+                  {savedApkBackendUrl && (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      APK URL: Connected
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="url"
+                  value={apkBackendUrlInput}
+                  onChange={(e) => setApkBackendUrlInput(e.target.value)}
+                  placeholder="https://your-published-site.run.app (avoid ais-dev / ais-pre preview links)"
+                  className="flex-1 min-h-[40px] px-3 py-1.5 rounded-xl border border-zinc-300 bg-zinc-50 text-xs text-zinc-900 focus:outline-none focus:border-[#991B1B]"
+                />
+                <button
+                  type="button"
+                  disabled={savingApkBackendUrl}
+                  onClick={async () => {
+                    setSavingApkBackendUrl(true);
+                    try {
+                      const trimmed = apkBackendUrlInput.trim();
+                      if (!trimmed) {
+                        await savePublicBackendUrlAdmin(adminUid, '');
+                        setSavedApkBackendUrl('');
+                        onNotify('Cleared saved Android APK server URL.', 'success');
+                        return;
+                      }
+                      const health = await checkRemoteServerAiHealth(trimmed);
+                      if (!health.reachable || !health.aiConfigured) {
+                        onNotify(
+                          health.error || 'Could not verify /api/ai/health on that URL.',
+                          'error'
+                        );
+                        return;
+                      }
+                      const saved = await savePublicBackendUrlAdmin(adminUid, health.normalizedUrl);
+                      setSavedApkBackendUrl(saved);
+                      setApkBackendUrlInput(saved);
+                      onNotify(
+                        'Verified & saved! Android APKs will now connect to Bailen AI Assistant automatically.',
+                        'success'
+                      );
+                    } catch (err) {
+                      onNotify(formatUserFriendlyError(err), 'error');
+                    } finally {
+                      setSavingApkBackendUrl(false);
+                    }
+                  }}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0"
+                >
+                  {savingApkBackendUrl ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>Test &amp; Save for APKs</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={savingApkBackendUrl}
+                  onClick={async () => {
+                    setCfAiStatus('checking');
+                    const [cf, cfg] = await Promise.all([
+                      checkCloudFunctionAiAvailability(),
+                      readPlatformBackendConfig(),
+                    ]);
+                    setCfAiStatus(cf.deployed ? 'deployed' : 'missing');
+                    if (cfg?.publicApiBaseUrl) {
+                      setSavedApkBackendUrl(cfg.publicApiBaseUrl);
+                      setApkBackendUrlInput(cfg.publicApiBaseUrl);
+                    }
+                  }}
+                  className="min-h-[40px] px-3 rounded-xl border border-zinc-300 bg-white hover:bg-zinc-100 text-zinc-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Recheck</span>
+                </button>
+              </div>
+            </div>
+
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[620px]">
             {/* Left Pane: Escalated AI Support Tickets List */}
             <div className="lg:col-span-4 bg-white border border-zinc-200 rounded-2xl flex flex-col overflow-hidden h-[520px] lg:h-[680px]">
@@ -1714,6 +1856,7 @@ export function AdminCommunicationsHub({
                 </>
               )}
             </div>
+          </div>
           </div>
         ) : (
         <>

@@ -2267,6 +2267,20 @@
       },
       "required": ["settingId", "mode", "announcementTitle", "announcementSubtitle", "targetLaunchLabel", "updatedByAdminUid", "updatedByEmail", "updatedAtMs", "updatedAt"]
     },
+    "PlatformBackendSettings": {
+      "title": "PlatformBackendSettings",
+      "description": "Optional Admin-configured public HTTPS server origin so standalone Android APKs can call /api/ai/assistant automatically without rebuilding the APK.",
+      "type": "object",
+      "properties": {
+        "settingId": { "type": "string", "enum": ["backend"] },
+        "publicApiBaseUrl": { "type": "string", "maxLength": 240 },
+        "updatedByAdminUid": { "type": "string", "maxLength": 128 },
+        "updatedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["settingId", "publicApiBaseUrl", "updatedByAdminUid", "updatedAtMs", "updatedAt"]
+    },
     "RiderApplication": {
       "title": "RiderApplication",
       "description": "Rider self-registration onboarding application reviewed and approved or rejected by Admin.",
@@ -2963,7 +2977,7 @@
     },
     "/platformSettings/{settingId}": {
       "schema": { "$ref": "#/entities/PlatformLaunchSettings" },
-      "description": "Global Pre-Launch / Official Launch Mode setting ('launch') readable publicly and writable strictly by authorized Admins."
+      "description": "Global platform settings ('launch', 'delivery_coverage', 'backend') readable publicly via doc get and writable strictly by authorized Admins."
     },
     "/riderApplications/{applicationId}": {
       "schema": { "$ref": "#/entities/RiderApplication" },

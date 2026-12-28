@@ -15,9 +15,9 @@ import { getFunctions, httpsCallable } from 'firebase/functions';
 import { app, db, handleFirestoreError, OperationType } from './firebase';
 import {
   apiRequest,
-  getConfiguredApiBaseUrl,
   isNativeBundledApp,
 } from './api';
+import { resolveRemoteBackendUrl } from './backendConnection';
 import { generateSafeId, getTimestampMs, sanitizeStr } from './catalog';
 import { recordAdminNotificationIfMissing } from './adminNotifications';
 import { sendAdminReplyOrAnnouncement } from './messaging';
@@ -507,24 +507,31 @@ export async function sendMessageToBailenAi(params: {
 
   const startedAt = Date.now();
   let payload: AiAssistantReplyPayload;
-  const standaloneApkWithoutRemoteUrl = isNativeBundledApp() && !getConfiguredApiBaseUrl();
+  const isNativeApk = isNativeBundledApp();
+  const remoteBackendUrl = isNativeApk ? await resolveRemoteBackendUrl() : '';
 
-  if (standaloneApkWithoutRemoteUrl) {
+  if (isNativeApk && !remoteBackendUrl) {
     try {
       payload = await invokeCloudFunction();
-    } catch {
-      try {
-        payload = await apiRequest<AiAssistantReplyPayload>('/api/ai/assistant', {
-          method: 'POST',
-          requireAuth: true,
-          timeoutMs: 45_000,
-          body: requestBody,
-        });
-      } catch {
+    } catch (cfErr) {
+      const errCode =
+        cfErr && typeof cfErr === 'object' && 'code' in cfErr
+          ? String((cfErr as { code?: unknown }).code || '').toLowerCase()
+          : '';
+      const errMsg = cfErr instanceof Error ? cfErr.message : String(cfErr || '');
+      if (errCode.includes('failed-precondition') || errMsg.includes('GEMINI_API_KEY')) {
         throw new Error(
-          'Bailen AI Assistant requires either the bailenAiAssistant Firebase Cloud Function (with GEMINI_API_KEY) deployed or a hosted server URL (site_url) configured for the Android APK. You can tap Request Admin below to send your concern directly to Admin.'
+          'Bailen AI Assistant Cloud Function is missing GEMINI_API_KEY on Firebase. You can tap Request Admin below to send your concern directly to Admin.'
         );
       }
+      if (errCode.includes('unauthenticated')) {
+        throw new Error(
+          'Please sign out and sign in again to refresh your session for Bailen AI Assistant, or tap Request Admin below.'
+        );
+      }
+      throw new Error(
+        'Bailen AI Assistant is not yet connected on this Android app because no published server URL is saved in Admin Settings and the Firebase Cloud Function is not deployed yet. Tap Request Admin below to send your concern directly to Admin.'
+      );
     }
   } else {
     try {
@@ -533,6 +540,7 @@ export async function sendMessageToBailenAi(params: {
         requireAuth: true,
         timeoutMs: 45_000,
         body: requestBody,
+        ...(remoteBackendUrl ? { baseUrlOverride: remoteBackendUrl } : {}),
       });
     } catch (apiErr) {
       try {

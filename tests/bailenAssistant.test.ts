@@ -164,3 +164,25 @@ test('AI chat and ticket escalation check server document state before batching 
   assert.ok(fnCode.includes('ai.interactions.create'));
   assert.ok(fnPkg.includes('@google/genai'));
 });
+
+test('Runtime APK backend URL discovery validates public HTTPS URLs and blocks preview domains', async () => {
+  const { isValidPublicBackendUrl } = await import('../src/lib/api');
+
+  assert.equal(isValidPublicBackendUrl('https://bailen-food-hub.a.run.app/'), 'https://bailen-food-hub.a.run.app');
+  assert.equal(isValidPublicBackendUrl('https://ais-pre-abc.asia-east1.run.app'), '');
+  assert.equal(isValidPublicBackendUrl('https://ais-dev-abc.asia-east1.run.app'), '');
+  assert.equal(isValidPublicBackendUrl('http://bailen-food-hub.a.run.app'), '');
+  assert.equal(isValidPublicBackendUrl('https://localhost'), '');
+
+  const rules = readRel('firestore.rules');
+  const serverCode = readRel('server.ts');
+  const backendConn = readRel('src/lib/backendConnection.ts');
+  const wf = readRel('.github/workflows/deploy-firebase-functions.yml');
+
+  assert.ok(rules.includes("allow get: if settingId in ['launch', 'delivery_coverage', 'backend'];"));
+  assert.ok(serverCode.includes("app.get('/api/ai/health'"));
+  assert.ok(backendConn.includes('autoRegisterPublishedBackendUrlIfAdmin'));
+  assert.ok(backendConn.includes('resolveRemoteBackendUrl'));
+  assert.ok(wf.includes('firebase-tools deploy --only functions'));
+});
+

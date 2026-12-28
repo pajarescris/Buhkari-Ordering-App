@@ -45,23 +45,79 @@ export function isTransientNetworkError(err: unknown): boolean {
   return false;
 }
 
-export function getConfiguredApiBaseUrl(): string {
+const DYNAMIC_API_BASE_STORAGE_KEY = 'bfh_dynamic_api_base_url';
+
+export function isValidPublicBackendUrl(rawUrl: string): string {
+  const cleaned = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!cleaned) return '';
+  if (
+    cleaned.includes('ais-pre-') ||
+    cleaned.includes('ais-dev-')
+  ) {
+    return '';
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:') return '';
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.endsWith('.local')
+    ) {
+      return '';
+    }
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+export function getCachedDynamicApiBaseUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = window.localStorage.getItem(DYNAMIC_API_BASE_STORAGE_KEY) || '';
+    return isValidPublicBackendUrl(raw);
+  } catch {
+    return '';
+  }
+}
+
+export function setCachedDynamicApiBaseUrl(url: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const valid = isValidPublicBackendUrl(url);
+    if (valid) {
+      window.localStorage.setItem(DYNAMIC_API_BASE_STORAGE_KEY, valid);
+    } else {
+      window.localStorage.removeItem(DYNAMIC_API_BASE_STORAGE_KEY);
+    }
+  } catch {
+    // Non-fatal storage fallback
+  }
+}
+
+export function getBuildTimeApiBaseUrl(): string {
   const fromVite =
     typeof import.meta !== 'undefined' && import.meta.env
       ? String(import.meta.env.VITE_API_BASE_URL || '').trim()
       : '';
   const fromDefine =
     typeof __BFH_API_BASE_URL__ === 'string' ? __BFH_API_BASE_URL__.trim() : '';
-  const raw = (fromVite || fromDefine).replace(/\/+$/, '');
-  if (!raw || raw.includes('ais-pre-') || raw.includes('ais-dev-')) {
-    return '';
-  }
-  return raw;
+  return isValidPublicBackendUrl(fromVite || fromDefine);
 }
 
-export function resolveApiUrl(path: string): string {
+export function getConfiguredApiBaseUrl(): string {
+  return getBuildTimeApiBaseUrl() || getCachedDynamicApiBaseUrl();
+}
+
+export function resolveApiUrl(path: string, baseUrlOverride?: string): string {
   if (/^https?:\/\//i.test(path)) return path;
-  const base = getConfiguredApiBaseUrl();
+  const base =
+    (baseUrlOverride ? isValidPublicBackendUrl(baseUrlOverride) : '') ||
+    getConfiguredApiBaseUrl();
   if (base && path.startsWith('/')) {
     return `${base}${path}`;
   }
@@ -79,9 +135,16 @@ export async function apiRequest<T>(
     body?: unknown;
     requireAuth?: boolean;
     timeoutMs?: number;
+    baseUrlOverride?: string;
   } = {}
 ): Promise<T> {
-  const { method = 'GET', body, requireAuth = false, timeoutMs: customTimeoutMs } = options;
+  const {
+    method = 'GET',
+    body,
+    requireAuth = false,
+    timeoutMs: customTimeoutMs,
+    baseUrlOverride,
+  } = options;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -99,7 +162,7 @@ export async function apiRequest<T>(
 
   const maxAttempts = method === 'GET' ? 3 : 1;
   let lastError: unknown = null;
-  const targetUrl = resolveApiUrl(path);
+  const targetUrl = resolveApiUrl(path, baseUrlOverride);
 
   const timeoutMs =
     typeof customTimeoutMs === 'number' && customTimeoutMs > 0

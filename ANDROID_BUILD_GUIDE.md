@@ -42,7 +42,9 @@ You can build an installable APK for **BUHKARI HOUSE (Customer & Admin App)**, *
   - `ANDROID_DEBUG_KEYSTORE_BASE64` (optional permanent debug keystore so SHA-1 never resets even after GitHub's 7-day cache expiration)
   - `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` (for Play Store / signed release APKs)
   - `GOOGLE_SERVICES_JSON_BASE64` (base64-encoded `google-services.json` from Firebase Console if enabling native Capacitor FCM push)
-  - **Bailen AI Assistant inside standalone APKs**: Leave `site_url` blank and deploy `bailenAiAssistant` via Firebase Cloud Functions (`functions/.env` with `GEMINI_API_KEY=...`, then `firebase deploy --only functions:bailenAiAssistant`), OR enter a hosted custom backend domain in `site_url` / `VITE_API_BASE_URL` when running the APK workflow.
+  - **Bailen AI Assistant inside standalone APKs (2 easy ways):**
+    1. **Published Website Bridge (No Blaze plan or rebuild needed):** Publish your app to a public `https://` URL (e.g. Cloud Run via AI Studio **Publish**, never `ais-dev-` / `ais-pre-` preview links). Open the published site once as Admin — or paste its URL in **Admin Panel → Messages → Support Tickets → Mobile APK Connection** — and every installed Android APK automatically discovers and uses it via Firestore (`platformSettings/backend`).
+    2. **Firebase Cloud Function (`bailenAiAssistant`):** Add `FIREBASE_TOKEN` (or `FIREBASE_SERVICE_ACCOUNT`) + `GEMINI_API_KEY` to GitHub Repository Secrets and run **Deploy Firebase Cloud Functions** (or run `firebase deploy --only functions:bailenAiAssistant` locally with `functions/.env`).
 
 ---
 
