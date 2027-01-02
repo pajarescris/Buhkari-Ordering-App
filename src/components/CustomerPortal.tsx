@@ -144,7 +144,10 @@ import {
   FIELD_LIMITS,
   FLAGSHIP_STORE_ID,
   FLAGSHIP_STORE_NAME,
+  type HomepageCategoryDisplaySettings,
   type MarketplaceStore,
+  type MainProductCategory,
+  type MainSubcategory,
   type MenuCategoryItem,
   type MenuItem,
   type Order,
@@ -176,6 +179,14 @@ import {
   subscribeToAllMarketplaceProducts,
   subscribeToApprovedStores,
 } from '../lib/marketplace';
+import {
+  DEFAULT_HOMEPAGE_CATEGORY_SETTINGS,
+  DEFAULT_MAIN_CATEGORIES,
+  DEFAULT_SUBCATEGORIES,
+  subscribeToHomepageCategorySettings,
+  subscribeToMainCategories,
+  subscribeToSubcategories,
+} from '../lib/marketplaceCategories';
 import { isListingCurrentlyExpired, subscribeToAllFeaturedDishes } from '../lib/featuredMenu';
 import {
   buildStoreConversationId,
@@ -224,6 +235,9 @@ import {
 import { shouldShowStaySignedInPrompt } from '../lib/customerPersistence';
 import { PWAInstallButton } from './PWAInstallButton';
 import { MarketplaceHome } from './MarketplaceHome';
+import { ShopByCategorySection } from './ShopByCategorySection';
+import { AllCategoriesPage } from './AllCategoriesPage';
+import { CategoryListingPage } from './CategoryListingPage';
 import { StorefrontPage } from './StorefrontPage';
 import { StoreRegistrationModal } from './StoreRegistrationModal';
 import { RiderRegistrationModal } from './RiderRegistrationModal';
@@ -342,6 +356,13 @@ export function CustomerPortal({
     null
   );
   const [activeStorefrontId, setActiveStorefrontId] = useState<string | null>(null);
+  const [mainCategories, setMainCategories] = useState<MainProductCategory[]>(DEFAULT_MAIN_CATEGORIES);
+  const [mainCategoriesLoading, setMainCategoriesLoading] = useState(true);
+  const [subcategories, setSubcategories] = useState<MainSubcategory[]>(DEFAULT_SUBCATEGORIES);
+  const [homepageCategorySettings, setHomepageCategorySettings] =
+    useState<HomepageCategoryDisplaySettings>(DEFAULT_HOMEPAGE_CATEGORY_SETTINGS);
+  const [selectedMainCategoryId, setSelectedMainCategoryId] = useState<string | null>(null);
+  const [viewAllCategoriesOpen, setViewAllCategoriesOpen] = useState(false);
   const [storeConversations, setStoreConversations] = useState<StoreConversation[]>([]);
   const [activeStoreChatTarget, setActiveStoreChatTarget] = useState<CustomerMessageTarget | null>(
     null
@@ -360,6 +381,24 @@ export function CustomerPortal({
   useEffect(() => {
     const unsubStores = subscribeToApprovedStores(setApprovedStores);
     const unsubProds = subscribeToAllMarketplaceProducts(setVendorProducts);
+    const unsubMainCats = subscribeToMainCategories(
+      (cats) => {
+        setMainCategories(cats);
+        setMainCategoriesLoading(false);
+      },
+      {
+        activeOnly: true,
+        onError: () => {
+          setMainCategoriesLoading(false);
+        },
+      }
+    );
+    const unsubSubcats = subscribeToSubcategories(setSubcategories, {
+      activeOnly: true,
+    });
+    const unsubHomepageCatSettings = subscribeToHomepageCategorySettings(
+      setHomepageCategorySettings
+    );
     const unsubFeatured = subscribeToAllFeaturedDishes(
       (items) => {
         setFeaturedDishes(items);
@@ -369,13 +408,19 @@ export function CustomerPortal({
         setFeaturedLoading(false);
       }
     );
-    const readyFallback = setTimeout(() => setFeaturedLoading(false), 1800);
+    const readyFallback = setTimeout(() => {
+      setFeaturedLoading(false);
+      setMainCategoriesLoading(false);
+    }, 1800);
     const expiryClock = setInterval(() => setFeaturedNowMs(Date.now()), 30000);
     return () => {
       clearTimeout(readyFallback);
       clearInterval(expiryClock);
       unsubStores();
       unsubProds();
+      unsubMainCats();
+      unsubSubcats();
+      unsubHomepageCatSettings();
       unsubFeatured();
     };
   }, []);
@@ -384,6 +429,17 @@ export function CustomerPortal({
     () => approvedStores.find((s) => s.storeId === activeStorefrontId) || null,
     [approvedStores, activeStorefrontId]
   );
+
+  const activeMainCategory = useMemo(
+    () => mainCategories.find((c) => c.categoryId === selectedMainCategoryId && c.isActive) || null,
+    [mainCategories, selectedMainCategoryId]
+  );
+
+  useEffect(() => {
+    if (selectedMainCategoryId && !mainCategoriesLoading && !activeMainCategory) {
+      setSelectedMainCategoryId(null);
+    }
+  }, [selectedMainCategoryId, mainCategoriesLoading, activeMainCategory]);
 
   // Official BUHKARI HOUSE admin dishes: strictly published & available only
   const publishedAvailableAdminDishes = useMemo(() => {
@@ -1610,6 +1666,18 @@ export function CustomerPortal({
     }
     if (activeTab !== 'menu') {
       setActiveTab('menu');
+      return true;
+    }
+    if (activeStorefrontId) {
+      setActiveStorefrontId(null);
+      return true;
+    }
+    if (selectedMainCategoryId) {
+      setSelectedMainCategoryId(null);
+      return true;
+    }
+    if (viewAllCategoriesOpen) {
+      setViewAllCategoriesOpen(false);
       return true;
     }
     return false;
@@ -4099,9 +4167,38 @@ export function CustomerPortal({
               onOpenSellerMessages={() => onSwitchPortal('seller')}
               onChatError={(title, body) => showToast(title, body, 'error')}
             />
+          ) : activeMainCategory ? (
+            <CategoryListingPage
+              category={activeMainCategory}
+              subcategories={subcategories}
+              stores={approvedStores}
+              vendorProducts={vendorProducts}
+              loading={mainCategoriesLoading}
+              backLabel={viewAllCategoriesOpen ? 'Back to All Categories' : 'Back to Home'}
+              onBack={() => setSelectedMainCategoryId(null)}
+              onSelectStore={(store) => {
+                pushAndroidHistoryState('storefront');
+                setActiveStorefrontId(store.storeId);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onAddVendorProduct={handleAddVendorProduct}
+            />
+          ) : viewAllCategoriesOpen ? (
+            <AllCategoriesPage
+              categories={mainCategories}
+              subcategories={subcategories}
+              stores={approvedStores}
+              vendorProducts={vendorProducts}
+              onBack={() => setViewAllCategoriesOpen(false)}
+              onSelectCategory={(cat) => {
+                pushAndroidHistoryState('category_listing');
+                setSelectedMainCategoryId(cat.categoryId);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+            />
           ) : (
           <div className="space-y-6 md:space-y-8">
-            {/* Ads Image & Video Slideshow */}
+            {/* Ads Image & Video Slideshow + Delivery Information Card */}
             <AdsSlideshow
               slides={adSlides}
               activeDeliveryAreasCount={activeDeliveryAreas.length}
@@ -4116,11 +4213,31 @@ export function CustomerPortal({
               }}
             />
 
+            {/* Shop by Category — Admin-configured homepage categories + View All */}
+            <ShopByCategorySection
+              categories={mainCategories}
+              homepageSettings={homepageCategorySettings}
+              loading={mainCategoriesLoading}
+              onSelectCategory={(cat) => {
+                pushAndroidHistoryState('category_listing');
+                setViewAllCategoriesOpen(false);
+                setSelectedMainCategoryId(cat.categoryId);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onViewAllCategories={() => {
+                pushAndroidHistoryState('all_categories');
+                setSelectedMainCategoryId(null);
+                setViewAllCategoriesOpen(true);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+            />
+
             {/* Bailen Multi-Vendor Food Marketplace */}
             <MarketplaceHome
               stores={approvedStores}
               vendorProducts={vendorProducts}
               onSelectStore={(store) => {
+                pushAndroidHistoryState('storefront');
                 setActiveStorefrontId(store.storeId);
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}

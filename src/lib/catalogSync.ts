@@ -198,6 +198,18 @@ function normalizeFirestoreAdSlide(id: string, raw: Record<string, unknown>): Ad
     ...(typeof raw.originalMediaUrl === 'string' && raw.originalMediaUrl.trim()
       ? { originalMediaUrl: raw.originalMediaUrl.trim() }
       : {}),
+    ...(typeof raw.storagePath === 'string' && raw.storagePath.trim()
+      ? { storagePath: raw.storagePath.trim() }
+      : {}),
+    ...(typeof raw.videoMimeType === 'string' && raw.videoMimeType.trim()
+      ? { videoMimeType: raw.videoMimeType.trim() }
+      : {}),
+    ...(typeof raw.videoFileName === 'string' && raw.videoFileName.trim()
+      ? { videoFileName: raw.videoFileName.trim() }
+      : {}),
+    ...(Number.isFinite(Number(raw.videoSizeBytes)) && Number(raw.videoSizeBytes) > 0
+      ? { videoSizeBytes: Math.round(Number(raw.videoSizeBytes)) }
+      : {}),
     imageFitMode,
     focalPointX: Number.isFinite(rawFocalX) ? Math.min(100, Math.max(0, rawFocalX)) : 50,
     focalPointY: Number.isFinite(rawFocalY) ? Math.min(100, Math.max(0, rawFocalY)) : 50,
@@ -983,12 +995,32 @@ export async function saveAdSlideToFirestore(slide: AdSlide): Promise<void> {
     ? Math.max(0, Math.min(10000, Math.round(Number(slide.mediaHeight))))
     : 0;
 
+  const cleanStoragePath = sanitizeStr(slide.storagePath || '', 300);
+  const cleanVideoMimeType = sanitizeStr(slide.videoMimeType || '', 80);
+  const cleanVideoFileName = sanitizeStr(slide.videoFileName || '', 200);
+  const videoSizeBytes = Number.isFinite(Number(slide.videoSizeBytes))
+    ? Math.max(0, Math.round(Number(slide.videoSizeBytes)))
+    : 0;
+
   const mutableFields: Record<string, unknown> = {
     title: sanitizeStr(slide.title || '', 120),
     subtitle: sanitizeStr(slide.subtitle || '', 240),
     mediaType: slide.mediaType === 'video' ? 'video' : 'image',
     mediaUrl: sanitizeStr(slide.mediaUrl, 1000),
     originalMediaUrl: cleanOriginalUrl,
+    ...(slide.mediaType === 'video'
+      ? {
+          storagePath: cleanStoragePath,
+          videoMimeType: cleanVideoMimeType,
+          videoFileName: cleanVideoFileName,
+          videoSizeBytes,
+        }
+      : {
+          storagePath: '',
+          videoMimeType: '',
+          videoFileName: '',
+          videoSizeBytes: 0,
+        }),
     imageFitMode: fitMode,
     focalPointX: focalX,
     focalPointY: focalY,

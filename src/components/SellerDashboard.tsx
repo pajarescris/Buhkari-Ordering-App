@@ -64,6 +64,20 @@ import {
   uploadMarketplaceImage,
 } from '../lib/marketplace';
 import {
+  DEFAULT_MAIN_CATEGORIES,
+  DEFAULT_SUBCATEGORIES,
+  MAIN_CATEGORY_IDS,
+  filterSubcategoriesByParent,
+  getMainCategoryById,
+  getSubcategoryById,
+  getSubcategoryLabel,
+  resolveStoreBusinessCategories,
+  sellerRequestCategoryChange,
+  subscribeToMainCategories,
+  subscribeToSubcategories,
+  validateSellerProductCategories,
+} from '../lib/marketplaceCategories';
+import {
   reconcileSellerFeaturedSubscriptions,
   subscribeToSellerFeaturedSubscriptions,
   syncFeaturedDishesForProductChange,
@@ -89,6 +103,8 @@ import {
   STORE_CATEGORIES,
   type AppPortal,
   type DeliveryDispatch,
+  type MainProductCategory,
+  type MainSubcategory,
   type MenuCategoryItem,
   type Order,
   type ProductCustomizationGroup,
@@ -203,6 +219,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   const [orders, setOrders] = useState<Order[]>([]);
   const [products, setProducts] = useState<VendorProduct[]>([]);
   const [officialCategories, setOfficialCategories] = useState<MenuCategoryItem[]>([]);
+  const [mainCategories, setMainCategories] = useState<MainProductCategory[]>(DEFAULT_MAIN_CATEGORIES);
   const [notifications, setNotifications] = useState<SellerNotification[]>([]);
   const [storeConversations, setStoreConversations] = useState<StoreConversation[]>([]);
   const [sellerTickets, setSellerTickets] = useState<SupportTicket[]>([]);
@@ -256,6 +273,9 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   const [prodName, setProdName] = useState('');
   const [prodCategory, setProdCategory] = useState('Bukhari');
   const [prodCategoryId, setProdCategoryId] = useState('');
+  const [prodMainCategoryId, setProdMainCategoryId] = useState<string>(MAIN_CATEGORY_IDS.FOOD_RESTAURANT);
+  const [subcategories, setSubcategories] = useState<MainSubcategory[]>(DEFAULT_SUBCATEGORIES);
+  const [prodSubcategoryId, setProdSubcategoryId] = useState<string>('');
   const [prodDesc, setProdDesc] = useState('');
   const [prodPrice, setProdPrice] = useState('');
   const [prodServing, setProdServing] = useState('Good for 1');
@@ -291,6 +311,15 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   const [pinPickerOpen, setPinPickerOpen] = useState(false);
   const [uploadingStoreImg, setUploadingStoreImg] = useState<'logo' | 'cover' | null>(null);
   const [savingStore, setSavingStore] = useState(false);
+  const [requestedCategories, setRequestedCategories] = useState<string[]>([]);
+  const [categoryChangeReason, setCategoryChangeReason] = useState('');
+  const [submittingCategoryRequest, setSubmittingCategoryRequest] = useState(false);
+  const [categoryRequestOpen, setCategoryRequestOpen] = useState(false);
+
+  const activeMainCategories = useMemo(
+    () => mainCategories.filter((c) => c.isActive),
+    [mainCategories]
+  );
 
   // Sync store profile form whenever sellerStore loads/updates
   useEffect(() => {
@@ -311,6 +340,12 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     setStoreMapAddress(sellerStore.mapAddress);
     setStoreTempClosure(sellerStore.temporaryClosure);
     setStoreTempReason(sellerStore.temporaryClosureReason);
+    const currentApproved = resolveStoreBusinessCategories(sellerStore);
+    if (sellerStore.pendingCategoryRequest?.status === 'PENDING') {
+      setRequestedCategories(sellerStore.pendingCategoryRequest.requestedCategories);
+    } else {
+      setRequestedCategories(currentApproved);
+    }
   }, [sellerStore]);
 
   // Close open food card action menu on outside click or Escape
@@ -469,6 +504,15 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     const unsubCategories = subscribeToLiveCategories((cats) =>
       setOfficialCategories(cats.filter((c) => !isPermanentAllCategory(c)))
     );
+    const unsubMainCategories = subscribeToMainCategories((cats) => {
+      if (cats.length > 0) setMainCategories(cats);
+    });
+    const unsubSubcategories = subscribeToSubcategories(
+      (subs) => {
+        setSubcategories(subs);
+      },
+      { activeOnly: false }
+    );
     const unsubConvs = subscribeToSellerConversations(
       user.uid,
       sellerStore.storeId,
@@ -572,6 +616,8 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
       unsubStoreDispatches();
       unsubProducts();
       unsubCategories();
+      unsubMainCategories();
+      unsubSubcategories();
       unsubConvs();
       unsubSellerTickets();
       unsubAdminConv();
@@ -968,12 +1014,30 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     }
   };
 
+  const activeSubcategoriesForModalMain = useMemo(
+    () =>
+      filterSubcategoriesByParent(subcategories, prodMainCategoryId, {
+        activeOnly: true,
+      }),
+    [subcategories, prodMainCategoryId]
+  );
+
   const openAddProduct = () => {
     const defaultCat = activeOfficialCategories[0] || null;
+    const approvedStoreCats = resolveStoreBusinessCategories(sellerStore);
+    const defaultMainCat =
+      approvedStoreCats.find((id) => activeMainCategories.some((c) => c.categoryId === id)) ||
+      activeMainCategories[0]?.categoryId ||
+      MAIN_CATEGORY_IDS.FOOD_RESTAURANT;
+    const firstActiveSub =
+      filterSubcategoriesByParent(subcategories, defaultMainCat, { activeOnly: true })[0]
+        ?.subcategoryId || '';
     setEditingProduct(null);
     setProdName('');
     setProdCategory(defaultCat ? defaultCat.name : 'Bukhari');
     setProdCategoryId(defaultCat ? defaultCat.id : '');
+    setProdMainCategoryId(defaultMainCat);
+    setProdSubcategoryId(firstActiveSub);
     setProdDesc('');
     setProdPrice('');
     setProdServing('Good for 1');
@@ -988,10 +1052,26 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
   const openEditProduct = (product: VendorProduct) => {
     const matched = resolveDishCategory(product, activeOfficialCategories);
     const defaultCat = activeOfficialCategories[0] || null;
+    const approvedStoreCats = resolveStoreBusinessCategories(sellerStore);
+    const defaultMainCat =
+      product.productCategoryId ||
+      approvedStoreCats.find((id) => activeMainCategories.some((c) => c.categoryId === id)) ||
+      activeMainCategories[0]?.categoryId ||
+      MAIN_CATEGORY_IDS.FOOD_RESTAURANT;
+    const existingSub = getSubcategoryById(subcategories, product.subcategoryId);
+    const preservedSubId =
+      existingSub && existingSub.parentCategoryId === defaultMainCat
+        ? existingSub.subcategoryId
+        : '';
+    const firstActiveSub =
+      filterSubcategoriesByParent(subcategories, defaultMainCat, { activeOnly: true })[0]
+        ?.subcategoryId || '';
     setEditingProduct(product);
     setProdName(product.name);
     setProdCategory(matched ? matched.name : product.category || defaultCat?.name || 'Bukhari');
     setProdCategoryId(matched ? matched.id : product.categoryId || defaultCat?.id || '');
+    setProdMainCategoryId(defaultMainCat);
+    setProdSubcategoryId(preservedSubId || firstActiveSub);
     setProdDesc(product.description);
     setProdPrice(String(product.price));
     setProdServing(product.servingSize || 'Good for 1');
@@ -1020,6 +1100,19 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
   const handleSaveProductSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    const categoryError = validateSellerProductCategories({
+      mainCategoryId: prodMainCategoryId,
+      subcategoryId: prodSubcategoryId,
+      mainCategories,
+      subcategories:
+        activeSubcategoriesForModalMain.length > 0
+          ? subcategories.filter((s) => s.parentCategoryId === prodMainCategoryId)
+          : [],
+    });
+    if (categoryError) {
+      notify(categoryError, 'err');
+      return;
+    }
     setSavingProduct(true);
     try {
       const matched = resolveDishCategory(
@@ -1036,6 +1129,8 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
         name: prodName,
         category: finalCategory,
         categoryId: finalCategoryId,
+        productCategoryId: prodMainCategoryId,
+        subcategoryId: prodSubcategoryId || undefined,
         description: prodDesc,
         price: Number(prodPrice),
         servingSize: prodServing,
@@ -1083,6 +1178,8 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
         name: product.name,
         category: product.category,
         categoryId: product.categoryId,
+        productCategoryId: product.productCategoryId,
+        subcategoryId: product.subcategoryId,
         description: product.description,
         price: product.price,
         servingSize: product.servingSize,
@@ -1188,6 +1285,37 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
     setStoreLng(payload.longitude);
     setStoreMapAddress(payload.mapAddress);
     setPinPickerOpen(false);
+  };
+
+  const toggleRequestedBusinessCategory = (categoryId: string) => {
+    setRequestedCategories((prev) =>
+      prev.includes(categoryId)
+        ? prev.filter((id) => id !== categoryId)
+        : [...prev, categoryId]
+    );
+  };
+
+  const handleSubmitCategoryChangeRequest = async () => {
+    if (!sellerStore || submittingCategoryRequest) return;
+    if (requestedCategories.length === 0) {
+      notify('Select at least one business category for your request.', 'err');
+      return;
+    }
+    setSubmittingCategoryRequest(true);
+    try {
+      await sellerRequestCategoryChange({
+        store: sellerStore,
+        requestedCategories,
+        reason: categoryChangeReason,
+      });
+      setCategoryRequestOpen(false);
+      setCategoryChangeReason('');
+      notify('Category change request submitted for Admin review.');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to submit category change request.', 'err');
+    } finally {
+      setSubmittingCategoryRequest(false);
+    }
   };
 
   const storeLiveOpen = sellerStore.isOpen && !sellerStore.temporaryClosure;
@@ -2023,8 +2151,21 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                             {product.description}
                           </p>
 
-                          {(product.servingSize || activeCustomizationCount > 0) && (
-                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pt-0.5 text-[10px] sm:text-[11px] text-zinc-400">
+                          {(product.servingSize || activeCustomizationCount > 0 || product.productCategoryId) && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] sm:text-[11px] text-zinc-400">
+                              {product.productCategoryId && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-700 font-semibold truncate max-w-full">
+                                  <span>
+                                    {getMainCategoryById(mainCategories, product.productCategoryId)?.categoryIcon || '🏷️'}
+                                  </span>
+                                  <span className="truncate">
+                                    {getMainCategoryById(mainCategories, product.productCategoryId)?.categoryName || product.productCategoryId}
+                                    {getSubcategoryLabel(subcategories, product.subcategoryId)
+                                      ? ` · ${getSubcategoryLabel(subcategories, product.subcategoryId)}`
+                                      : ''}
+                                  </span>
+                                </span>
+                              )}
                               {product.servingSize && (
                                 <span className="truncate max-w-full">{product.servingSize}</span>
                               )}
@@ -2258,289 +2399,432 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
         {/* ==================== 4. STORE PROFILE TAB ==================== */}
         {activeTab === 'store' && (
-          <form onSubmit={handleSaveStoreProfile} className="space-y-6 max-w-4xl">
-            <div>
-              <h2 className="font-serif text-xl sm:text-2xl font-bold text-white">
-                Storefront Settings &amp; Availability
-              </h2>
-              <p className="text-xs text-zinc-400">
-                Keep your store details, operating hours, Bailen GPS pin, and open/closed status up
-                to date.
-              </p>
-            </div>
+          <div className="space-y-6 max-w-4xl">
+            <form onSubmit={handleSaveStoreProfile} className="space-y-6">
+              <div>
+                <h2 className="font-serif text-xl sm:text-2xl font-bold text-white">
+                  Storefront Settings &amp; Availability
+                </h2>
+                <p className="text-xs text-zinc-400">
+                  Keep your store details, operating hours, Bailen GPS pin, and open/closed status up
+                  to date.
+                </p>
+              </div>
 
-            {/* Seller Help & Tutorial Card */}
-            <div className="rounded-2xl border border-zinc-800 bg-[#141416] p-5 flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/30 text-amber-300 flex items-center justify-center shrink-0">
-                  <BookOpen className="w-5 h-5" />
+              {/* Seller Help & Tutorial Card */}
+              <div className="rounded-2xl border border-zinc-800 bg-[#141416] p-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/30 text-amber-300 flex items-center justify-center shrink-0">
+                    <BookOpen className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-sm font-bold text-white">Seller Dashboard Tutorial</h3>
+                      <span
+                        className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${
+                          sellerStore.tutorialCompleted
+                            ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                        }`}
+                      >
+                        {sellerStore.tutorialCompleted ? 'Completed' : 'Pending'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Review the interactive 9-step walkthrough of Orders, Menu, Featured Dishes,
+                      Promotions, Messages, Wallet, Sales, Store Profile, and Alerts anytime.
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-sm font-bold text-white">Seller Dashboard Tutorial</h3>
-                    <span
-                      className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md ${
-                        sellerStore.tutorialCompleted
-                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                          : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                      }`}
+                <button
+                  type="button"
+                  onClick={handleOpenManualTutorial}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-white border border-zinc-700 transition-colors"
+                >
+                  <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Seller Tutorial</span>
+                </button>
+              </div>
+
+              {/* Temporary Closure Notice Card */}
+              <div className="rounded-2xl border border-zinc-800 bg-[#141416] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-white">Temporary Closure Mode</h3>
+                    <p className="text-xs text-zinc-400">
+                      Pause incoming orders temporarily (e.g., holiday break or restocking) with a
+                      custom notice on your storefront.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold">
+                    <input
+                      type="checkbox"
+                      checked={storeTempClosure}
+                      onChange={(e) => setStoreTempClosure(e.target.checked)}
+                      className="w-4 h-4 accent-[#991B1B]"
+                    />
+                    <span>{storeTempClosure ? 'Temporarily Closed' : 'Normal Schedule'}</span>
+                  </label>
+                </div>
+
+                {storeTempClosure && (
+                  <input
+                    type="text"
+                    maxLength={200}
+                    value={storeTempReason}
+                    onChange={(e) => setStoreTempReason(e.target.value)}
+                    placeholder="e.g., Closed today for ingredients restocking. Back tomorrow at 8 AM!"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-amber-500/40 text-sm text-white"
+                  />
+                )}
+              </div>
+
+              {/* Store Branding & Info */}
+              <div className="rounded-2xl border border-zinc-800 bg-[#141416] p-5 space-y-4">
+                <div className="grid sm:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <label className="block text-xs font-medium text-zinc-300">Store Logo</label>
+                    <div className="h-32 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950">
+                      <FoodImage src={storeLogoUrl} alt="Logo" aspectClass="w-full h-full" />
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-white cursor-pointer">
+                      {uploadingStoreImg === 'logo' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      Replace Logo
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => void handleUploadStoreImage(e, 'logo')}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="block text-xs font-medium text-zinc-300">
+                      Store Cover Photo
+                    </label>
+                    <div className="h-32 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950">
+                      <FoodImage src={storeCoverUrl} alt="Cover" aspectClass="w-full h-full" />
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-white cursor-pointer">
+                      {uploadingStoreImg === 'cover' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      Replace Cover
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => void handleUploadStoreImage(e, 'cover')}
+                      />
+                    </label>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">Store Name</label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={100}
+                      value={storeName}
+                      onChange={(e) => setStoreName(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">Category</label>
+                    <select
+                      value={storeCategory}
+                      onChange={(e) => setStoreCategory(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
                     >
-                      {sellerStore.tutorialCompleted ? 'Completed' : 'Pending'}
-                    </span>
+                      {STORE_CATEGORIES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Review the interactive 9-step walkthrough of Orders, Menu, Featured Dishes,
-                    Promotions, Messages, Wallet, Sales, Store Profile, and Alerts anytime.
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={handleOpenManualTutorial}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-white border border-zinc-700 transition-colors"
-              >
-                <BookOpen className="w-3.5 h-3.5 text-amber-400" />
-                <span>Seller Tutorial</span>
-              </button>
-            </div>
 
-            {/* Temporary Closure Notice Card */}
-            <div className="rounded-2xl border border-zinc-800 bg-[#141416] p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-bold text-white">Temporary Closure Mode</h3>
-                  <p className="text-xs text-zinc-400">
-                    Pause incoming orders temporarily (e.g., holiday break or restocking) with a
-                    custom notice on your storefront.
-                  </p>
-                </div>
-                <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold">
-                  <input
-                    type="checkbox"
-                    checked={storeTempClosure}
-                    onChange={(e) => setStoreTempClosure(e.target.checked)}
-                    className="w-4 h-4 accent-[#991B1B]"
-                  />
-                  <span>{storeTempClosure ? 'Temporarily Closed' : 'Normal Schedule'}</span>
-                </label>
-              </div>
-
-              {storeTempClosure && (
-                <input
-                  type="text"
-                  maxLength={200}
-                  value={storeTempReason}
-                  onChange={(e) => setStoreTempReason(e.target.value)}
-                  placeholder="e.g., Closed today for ingredients restocking. Back tomorrow at 8 AM!"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-amber-500/40 text-sm text-white"
-                />
-              )}
-            </div>
-
-            {/* Store Branding & Info */}
-            <div className="rounded-2xl border border-zinc-800 bg-[#141416] p-5 space-y-4">
-              <div className="grid sm:grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <label className="block text-xs font-medium text-zinc-300">Store Logo</label>
-                  <div className="h-32 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950">
-                    <FoodImage src={storeLogoUrl} alt="Logo" aspectClass="w-full h-full" />
-                  </div>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-white cursor-pointer">
-                    {uploadingStoreImg === 'logo' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Upload className="w-3.5 h-3.5" />
-                    )}
-                    Replace Logo
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => void handleUploadStoreImage(e, 'logo')}
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">
+                      Description
+                    </label>
+                    <textarea
+                      rows={3}
+                      required
+                      maxLength={400}
+                      value={storeDesc}
+                      onChange={(e) => setStoreDesc(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white resize-none"
                     />
-                  </label>
-                </div>
-
-                <div className="space-y-2">
-                  <label className="block text-xs font-medium text-zinc-300">
-                    Store Cover Photo
-                  </label>
-                  <div className="h-32 rounded-xl overflow-hidden border border-zinc-800 bg-zinc-950">
-                    <FoodImage src={storeCoverUrl} alt="Cover" aspectClass="w-full h-full" />
                   </div>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-white cursor-pointer">
-                    {uploadingStoreImg === 'cover' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Upload className="w-3.5 h-3.5" />
-                    )}
-                    Replace Cover
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">
+                      Operating Hours
+                    </label>
                     <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => void handleUploadStoreImage(e, 'cover')}
+                      type="text"
+                      required
+                      maxLength={120}
+                      value={storeHours}
+                      onChange={(e) => setStoreHours(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
                     />
-                  </label>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">Store Name</label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={100}
-                    value={storeName}
-                    onChange={(e) => setStoreName(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">Category</label>
-                  <select
-                    value={storeCategory}
-                    onChange={(e) => setStoreCategory(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
-                  >
-                    {STORE_CATEGORIES.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Description
-                  </label>
-                  <textarea
-                    rows={3}
-                    required
-                    maxLength={400}
-                    value={storeDesc}
-                    onChange={(e) => setStoreDesc(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white resize-none"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Operating Hours
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={120}
-                    value={storeHours}
-                    onChange={(e) => setStoreHours(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Specialties
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={240}
-                    value={storeSpecialties}
-                    onChange={(e) => setStoreSpecialties(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Bailen Barangay
-                  </label>
-                  <select
-                    value={storeBarangay}
-                    onChange={(e) => setStoreBarangay(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
-                  >
-                    {BAILEN_BARANGAYS.map((b) => (
-                      <option key={b} value={b}>
-                        Brgy. {b}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Street Address
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={160}
-                    value={storeStreet}
-                    onChange={(e) => setStoreStreet(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Seller Contact Number (Shown to Assigned Rider)
-                  </label>
-                  <input
-                    type="tel"
-                    maxLength={30}
-                    value={storePhone}
-                    onChange={(e) => setStorePhone(e.target.value)}
-                    placeholder="e.g., 0917 123 4567"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white font-mono-num"
-                  />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Rider Pickup Instructions
-                  </label>
-                  <textarea
-                    rows={2}
-                    maxLength={240}
-                    value={storePickupInstructions}
-                    onChange={(e) => setStorePickupInstructions(e.target.value)}
-                    placeholder="e.g., Park by the side gate, show Order ID at the pickup window, call if gate is closed."
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white resize-none"
-                  />
-                </div>
-
-                <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
-                  <div className="flex items-center gap-2 text-xs text-zinc-300">
-                    <MapPin className="w-4 h-4 text-amber-400" />
-                    {storeLat !== null && storeLng !== null
-                      ? `GPS Pin: ${storeLat.toFixed(5)}, ${storeLng.toFixed(5)}`
-                      : 'No GPS pin set yet'}
                   </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">
+                      Specialties
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={240}
+                      value={storeSpecialties}
+                      onChange={(e) => setStoreSpecialties(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">
+                      Bailen Barangay
+                    </label>
+                    <select
+                      value={storeBarangay}
+                      onChange={(e) => setStoreBarangay(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
+                    >
+                      {BAILEN_BARANGAYS.map((b) => (
+                        <option key={b} value={b}>
+                          Brgy. {b}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">
+                      Street Address
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={160}
+                      value={storeStreet}
+                      onChange={(e) => setStoreStreet(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">
+                      Seller Contact Number (Shown to Assigned Rider)
+                    </label>
+                    <input
+                      type="tel"
+                      maxLength={30}
+                      value={storePhone}
+                      onChange={(e) => setStorePhone(e.target.value)}
+                      placeholder="e.g., 0917 123 4567"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white font-mono-num"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">
+                      Rider Pickup Instructions
+                    </label>
+                    <textarea
+                      rows={2}
+                      maxLength={240}
+                      value={storePickupInstructions}
+                      onChange={(e) => setStorePickupInstructions(e.target.value)}
+                      placeholder="e.g., Park by the side gate, show Order ID at the pickup window, call if gate is closed."
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white resize-none"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+                    <div className="flex items-center gap-2 text-xs text-zinc-300">
+                      <MapPin className="w-4 h-4 text-amber-400" />
+                      {storeLat !== null && storeLng !== null
+                        ? `GPS Pin: ${storeLat.toFixed(5)}, ${storeLng.toFixed(5)}`
+                        : 'No GPS pin set yet'}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPinPickerOpen(true)}
+                      className="px-3.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-white"
+                    >
+                      Update Map Pin
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex justify-end pt-2">
                   <button
-                    type="button"
-                    onClick={() => setPinPickerOpen(true)}
-                    className="px-3.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-white"
+                    type="submit"
+                    disabled={savingStore || uploadingStoreImg !== null}
+                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-sm font-semibold disabled:opacity-60"
                   >
-                    Update Map Pin
+                    {savingStore && <Loader2 className="w-4 h-4 animate-spin" />}
+                    Save Store Profile
                   </button>
                 </div>
               </div>
+            </form>
 
-              <div className="flex justify-end pt-2">
+            {/* Business Categories & Admin-Approval Change Request Card */}
+            <div className="rounded-2xl border border-zinc-800 bg-[#141416] p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Tag className="w-4 h-4 text-amber-400" />
+                    Marketplace Business Categories
+                  </h3>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Approved homepage categories where your store appears. Adding or removing
+                    store categories requires Admin approval.
+                  </p>
+                </div>
                 <button
-                  type="submit"
-                  disabled={savingStore || uploadingStoreImg !== null}
-                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-sm font-semibold disabled:opacity-60"
+                  type="button"
+                  onClick={() => setCategoryRequestOpen((prev) => !prev)}
+                  className="px-3.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-amber-300 border border-zinc-700 transition-colors"
                 >
-                  {savingStore && <Loader2 className="w-4 h-4 animate-spin" />}
-                  Save Store Profile
+                  {categoryRequestOpen ? 'Hide Request Editor' : 'Request Category Change'}
                 </button>
               </div>
+
+              {/* Approved Categories Badges */}
+              <div className="flex flex-wrap gap-2">
+                {resolveStoreBusinessCategories(sellerStore).map((catId) => {
+                  const cat = getMainCategoryById(mainCategories, catId);
+                  return (
+                    <span
+                      key={catId}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-950 border border-zinc-700 text-xs font-semibold text-zinc-100"
+                    >
+                      <span>{cat?.categoryIcon || '🏷️'}</span>
+                      <span>{cat?.categoryName || catId}</span>
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    </span>
+                  );
+                })}
+              </div>
+
+              {/* Pending / Rejected Request Status Banner */}
+              {sellerStore.pendingCategoryRequest?.status === 'PENDING' && (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-950/25 p-3.5 text-xs space-y-1.5">
+                  <p className="font-bold text-amber-200 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5" />
+                    Category Change Request Pending Admin Review
+                  </p>
+                  <p className="text-amber-100/80">
+                    Requested:{' '}
+                    {sellerStore.pendingCategoryRequest.requestedCategories
+                      .map((id) => getMainCategoryById(mainCategories, id)?.categoryName || id)
+                      .join(', ')}
+                  </p>
+                </div>
+              )}
+
+              {sellerStore.pendingCategoryRequest?.status === 'REJECTED' && (
+                <div className="rounded-xl border border-red-500/40 bg-red-950/25 p-3.5 text-xs space-y-1">
+                  <p className="font-bold text-red-200">
+                    Previous Category Request Not Approved
+                  </p>
+                  {sellerStore.pendingCategoryRequest.rejectionReason && (
+                    <p className="text-red-100/80">
+                      Reason: {sellerStore.pendingCategoryRequest.rejectionReason}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {categoryRequestOpen && (
+                <div className="pt-2 border-t border-zinc-800 space-y-3">
+                  <p className="text-xs font-semibold text-zinc-200">
+                    Select categories you want your store approved for:
+                  </p>
+                  <div className="grid sm:grid-cols-2 gap-2">
+                    {activeMainCategories.map((cat) => {
+                      const checked = requestedCategories.includes(cat.categoryId);
+                      return (
+                        <button
+                          key={cat.categoryId}
+                          type="button"
+                          onClick={() => toggleRequestedBusinessCategory(cat.categoryId)}
+                          className={`flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                            checked
+                              ? 'border-amber-400 bg-amber-500/15 text-white'
+                              : 'border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-700'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 text-xs font-semibold min-w-0 truncate">
+                            <span>{cat.categoryIcon}</span>
+                            <span className="truncate">{cat.categoryName}</span>
+                          </span>
+                          <span
+                            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                              checked
+                                ? 'bg-amber-400 border-amber-400 text-zinc-950'
+                                : 'border-zinc-700 bg-zinc-900 text-transparent'
+                            }`}
+                          >
+                            <Check className="w-3 h-3 stroke-[3]" />
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-300 mb-1">
+                      Note / Reason for Admin (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={240}
+                      value={categoryChangeReason}
+                      onChange={(e) => setCategoryChangeReason(e.target.value)}
+                      placeholder="e.g., Added fresh seafood section to our store"
+                      className="w-full px-3.5 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white"
+                    />
+                  </div>
+
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCategoryRequestOpen(false)}
+                      className="px-3.5 py-2 rounded-xl border border-zinc-700 text-xs font-medium text-zinc-300 hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submittingCategoryRequest || requestedCategories.length === 0}
+                      onClick={() => void handleSubmitCategoryChangeRequest()}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs font-semibold disabled:opacity-50"
+                    >
+                      {submittingCategoryRequest && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      Submit Category Change Request
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-          </form>
+          </div>
         )}
 
         {/* ==================== 5. DEDICATED SELLER MESSAGES TAB ==================== */}
@@ -3040,7 +3324,7 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
 
                 <div>
                   <label className="block text-xs font-medium text-zinc-300 mb-1">
-                    Category (Admin Official List) *
+                    Dish / Menu Category (Storefront Filter) *
                   </label>
                   <select
                     required
@@ -3068,6 +3352,80 @@ export function SellerDashboard({ onSwitchPortal }: SellerDashboardProps) {
                       </option>
                     ))}
                   </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1">
+                    Main Product Category *
+                  </label>
+                  <select
+                    required
+                    value={prodMainCategoryId}
+                    onChange={(e) => {
+                      const nextMain = e.target.value;
+                      setProdMainCategoryId(nextMain);
+                      const nextSubs = filterSubcategoriesByParent(subcategories, nextMain, {
+                        activeOnly: true,
+                      });
+                      setProdSubcategoryId(nextSubs[0]?.subcategoryId || '');
+                    }}
+                    className="w-full px-3.5 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white"
+                  >
+                    {!activeMainCategories.some((c) => c.categoryId === prodMainCategoryId) &&
+                      prodMainCategoryId && (
+                        <option value={prodMainCategoryId}>
+                          {getMainCategoryById(mainCategories, prodMainCategoryId)?.categoryName ||
+                            prodMainCategoryId}{' '}
+                          (Inactive)
+                        </option>
+                      )}
+                    {activeMainCategories.map((c) => (
+                      <option key={c.categoryId} value={c.categoryId}>
+                        {c.categoryIcon} {c.categoryName}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[10px] text-zinc-500 mt-1">
+                    Places this product inside the matching Homepage Shop-by-Category listing.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1">
+                    Subcategory {activeSubcategoriesForModalMain.length > 0 ? '*' : '(Optional)'}
+                  </label>
+                  <select
+                    required={activeSubcategoriesForModalMain.length > 0}
+                    disabled={activeSubcategoriesForModalMain.length === 0 && !prodSubcategoryId}
+                    value={prodSubcategoryId}
+                    onChange={(e) => setProdSubcategoryId(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-sm text-white disabled:opacity-60"
+                  >
+                    {activeSubcategoriesForModalMain.length === 0 && !prodSubcategoryId ? (
+                      <option value="">No subcategories configured for this category</option>
+                    ) : (
+                      <>
+                        {!activeSubcategoriesForModalMain.some(
+                          (s) => s.subcategoryId === prodSubcategoryId
+                        ) &&
+                          prodSubcategoryId && (
+                            <option value={prodSubcategoryId}>
+                              {getSubcategoryLabel(subcategories, prodSubcategoryId) ||
+                                prodSubcategoryId}{' '}
+                              (Inactive)
+                            </option>
+                          )}
+                        {activeSubcategoriesForModalMain.map((sub) => (
+                          <option key={sub.subcategoryId} value={sub.subcategoryId}>
+                            {sub.subcategoryName}
+                          </option>
+                        ))}
+                      </>
+                    )}
+                  </select>
+                  <p className="text-[10px] text-zinc-500 mt-1">
+                    Filtered automatically by Main Product Category for easier customer discovery.
+                  </p>
                 </div>
 
                 <div>

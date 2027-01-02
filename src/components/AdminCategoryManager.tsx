@@ -47,6 +47,7 @@ import {
   type MenuItem,
   type VendorProduct,
 } from '../types';
+import { AdminMainCategoriesPanel } from './AdminMainCategoriesPanel';
 import { FoodImage } from './FoodImage';
 
 interface AdminCategoryManagerProps {
@@ -74,6 +75,7 @@ export function AdminCategoryManager({ onNotify }: AdminCategoryManagerProps) {
   const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
   const [products, setProducts] = useState<VendorProduct[]>([]);
   const [featuredDishes, setFeaturedDishes] = useState<FeaturedDishListing[]>([]);
+  const [mainTab, setMainTab] = useState<'featured_menu' | 'shop_by_category'>('featured_menu');
   const [loading, setLoading] = useState(true);
 
   const autoSeedTriggeredRef = useRef(false);
@@ -493,6 +495,43 @@ export function AdminCategoryManager({ onNotify }: AdminCategoryManagerProps) {
 
   return (
     <div className="space-y-6">
+      {/* Scope Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-4">
+        <div className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-1">
+          <button
+            type="button"
+            onClick={() => setMainTab('featured_menu')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              mainTab === 'featured_menu'
+                ? 'bg-[#991B1B] text-white'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Featured Menu Dish Tabs
+          </button>
+          <button
+            type="button"
+            onClick={() => setMainTab('shop_by_category')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              mainTab === 'shop_by_category'
+                ? 'bg-[#991B1B] text-white'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Shop by Category (Homepage)
+          </button>
+        </div>
+        <span className="text-[11px] text-zinc-500">
+          {mainTab === 'featured_menu'
+            ? 'Controls dish tabs inside Featured Menu & Storefront menus'
+            : 'Controls the 4+ main category icons on the Customer Homepage'}
+        </span>
+      </div>
+
+      {mainTab === 'shop_by_category' ? (
+        <AdminMainCategoriesPanel products={products} onNotify={onNotify} />
+      ) : (
+        <>
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
@@ -1190,6 +1229,8 @@ export function AdminCategoryManager({ onNotify }: AdminCategoryManagerProps) {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

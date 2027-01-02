@@ -30,6 +30,7 @@ import {
 } from './sellerLegal';
 import {
   FIELD_LIMITS,
+  type CategoryApprovalStatus,
   type MarketplaceStore,
   type ProductCustomizationGroup,
   type SellerNotification,
@@ -37,11 +38,56 @@ import {
   type StoreApplication,
   type StoreApplicationStatus,
   type StoreApprovalStatus,
+  type StoreCategoryChangeRequest,
   type StoreCustomerMessage,
   type StoreReview,
   type VendorCategory,
   type VendorProduct,
 } from '../types';
+
+function normalizeCatIdArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const id = sanitizeStr(String(item || ''), 128);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function normalizeCatApprovalStatus(
+  value: unknown,
+  fallback: CategoryApprovalStatus = 'APPROVED'
+): CategoryApprovalStatus {
+  const upper = String(value || '').trim().toUpperCase();
+  if (upper === 'APPROVED' || upper === 'PENDING' || upper === 'REJECTED') {
+    return upper;
+  }
+  return fallback;
+}
+
+function normalizeCatChangeReq(raw: unknown): StoreCategoryChangeRequest | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const requestedCategories = normalizeCatIdArray(obj.requestedCategories);
+  if (requestedCategories.length === 0) return null;
+  return {
+    requestedCategories,
+    reason: sanitizeStr(String(obj.reason || ''), 240),
+    status: normalizeCatApprovalStatus(obj.status, 'PENDING'),
+    requestedAtMs: Number(obj.requestedAtMs || 0),
+    reviewedAtMs:
+      typeof obj.reviewedAtMs === 'number' && Number.isFinite(obj.reviewedAtMs)
+        ? obj.reviewedAtMs
+        : null,
+    reviewedByAdminUid: sanitizeStr(String(obj.reviewedByAdminUid || ''), 128),
+    rejectionReason: sanitizeStr(String(obj.rejectionReason || ''), 240),
+  };
+}
 
 // === Normalizers ===
 
@@ -85,6 +131,12 @@ export function normalizeFirestoreStore(
     name: String(raw.name || ''),
     description: String(raw.description || ''),
     category: String(raw.category || 'Filipino Cuisine'),
+    businessCategories: normalizeCatIdArray(raw.businessCategories),
+    categoryApprovalStatus: normalizeCatApprovalStatus(
+      raw.categoryApprovalStatus,
+      normalizeStoreApprovalStatus(raw.approvalStatus) === 'APPROVED' ? 'APPROVED' : 'PENDING'
+    ),
+    pendingCategoryRequest: normalizeCatChangeReq(raw.pendingCategoryRequest),
     specialties: String(raw.specialties || ''),
     province: String(raw.province || BAILEN_PROVINCE),
     city: String(raw.city || BAILEN_MUNICIPALITY),
@@ -161,6 +213,11 @@ export function normalizeFirestoreStoreApplication(
     storeName: String(raw.storeName || ''),
     storeDescription: String(raw.storeDescription || ''),
     storeCategory: String(raw.storeCategory || 'Filipino Cuisine'),
+    businessCategories: normalizeCatIdArray(raw.businessCategories),
+    categoryApprovalStatus: normalizeCatApprovalStatus(
+      raw.categoryApprovalStatus,
+      normalizeApplicationStatus(raw.status) === 'APPROVED' ? 'APPROVED' : 'PENDING'
+    ),
     barangay: String(raw.barangay || ''),
     streetAddress: String(raw.streetAddress || ''),
     completeAddress: String(raw.completeAddress || ''),
@@ -202,6 +259,12 @@ export function normalizeFirestoreVendorProduct(
     category: String(raw.category || 'Main Dishes'),
     ...(typeof raw.categoryId === 'string' && raw.categoryId.trim()
       ? { categoryId: raw.categoryId.trim() }
+      : {}),
+    ...(typeof raw.productCategoryId === 'string' && raw.productCategoryId.trim()
+      ? { productCategoryId: raw.productCategoryId.trim() }
+      : {}),
+    ...(typeof raw.subcategoryId === 'string' && raw.subcategoryId.trim()
+      ? { subcategoryId: raw.subcategoryId.trim() }
       : {}),
     description: String(raw.description || ''),
     price: Number(raw.price ?? 0),
@@ -490,6 +553,7 @@ export interface SubmitStoreApplicationInput {
   storeName: string;
   storeDescription: string;
   storeCategory: string;
+  businessCategories: string[];
   barangay: string;
   streetAddress: string;
   latitude: number;
@@ -521,7 +585,11 @@ export async function submitStoreApplication(
   const mobileNumber = sanitizeStr(input.mobileNumber, 20);
   const email = sanitizeStr(input.email, 160).toLowerCase();
   const storeDescription = sanitizeStr(input.storeDescription, 400);
-  const storeCategory = sanitizeStr(input.storeCategory, 60);
+  const businessCategories = normalizeCatIdArray(input.businessCategories);
+  if (businessCategories.length === 0) {
+    throw new Error('Please select at least one category that applies to your store.');
+  }
+  const storeCategory = sanitizeStr(input.storeCategory, 60) || 'Food & Restaurant';
   const streetAddress = sanitizeStr(input.streetAddress, 160);
   const operatingHours = sanitizeStr(input.operatingHours, 120);
   const specialties = sanitizeStr(input.specialties, 240);
@@ -590,6 +658,8 @@ export async function submitStoreApplication(
     name: storeName,
     description: storeDescription,
     category: storeCategory,
+    businessCategories,
+    categoryApprovalStatus: 'PENDING',
     specialties,
     province: BAILEN_PROVINCE,
     city: BAILEN_MUNICIPALITY,
@@ -635,6 +705,8 @@ export async function submitStoreApplication(
     storeName,
     storeDescription,
     storeCategory,
+    businessCategories,
+    categoryApprovalStatus: 'PENDING',
     barangay: canonicalBarangay,
     streetAddress,
     completeAddress,
@@ -1212,6 +1284,7 @@ export async function adminApproveStoreApplication(params: {
   const userRef = doc(db, 'users', store.ownerUid);
 
   const batch = writeBatch(db);
+  const resolvedCategories = normalizeCatIdArray(store.businessCategories);
   batch.update(storeRef, {
     approvalStatus: 'APPROVED',
     isActive: true,
@@ -1220,6 +1293,8 @@ export async function adminApproveStoreApplication(params: {
     temporaryClosureReason: '',
     rejectionReason: '',
     additionalDocsNote: '',
+    categoryApprovalStatus: 'APPROVED',
+    ...(resolvedCategories.length > 0 ? { businessCategories: resolvedCategories } : {}),
     approvedAt: serverTimestamp(),
     approvedByAdminUid: adminUid,
     updatedAt: serverTimestamp(),
@@ -1228,6 +1303,8 @@ export async function adminApproveStoreApplication(params: {
   if (application) {
     batch.update(doc(db, 'storeApplications', application.applicationId), {
       status: 'APPROVED',
+      categoryApprovalStatus: 'APPROVED',
+      ...(resolvedCategories.length > 0 ? { businessCategories: resolvedCategories } : {}),
       rejectionReason: '',
       additionalDocsRequest: '',
       reviewedByAdminUid: adminUid,
@@ -1503,6 +1580,7 @@ export async function adminUpdateStoreInfo(
     name: string;
     description: string;
     category: string;
+    businessCategories?: string[];
     specialties: string;
     operatingHours: string;
     ownerPhone: string;
@@ -1518,11 +1596,13 @@ export async function adminUpdateStoreInfo(
     `${patch.streetAddress}, Brgy. ${canonicalBarangay}, ${BAILEN_MUNICIPALITY}, ${BAILEN_PROVINCE}`,
     260
   );
+  const cleanBizCats = patch.businessCategories ? normalizeCatIdArray(patch.businessCategories) : null;
   try {
     await updateDoc(doc(db, 'stores', storeId), {
       name: sanitizeStr(patch.name, 100),
       description: sanitizeStr(patch.description, 400),
       category: sanitizeStr(patch.category, 60),
+      ...(cleanBizCats && cleanBizCats.length > 0 ? { businessCategories: cleanBizCats } : {}),
       specialties: sanitizeStr(patch.specialties, 240),
       operatingHours: sanitizeStr(patch.operatingHours, 120),
       ownerPhone: sanitizeStr(patch.ownerPhone, 20),
@@ -1666,6 +1746,8 @@ export async function sellerSaveProduct(params: {
   name: string;
   category: string;
   categoryId?: string;
+  productCategoryId?: string;
+  subcategoryId?: string;
   description: string;
   price: number;
   servingSize: string;
@@ -1681,6 +1763,9 @@ export async function sellerSaveProduct(params: {
   const cleanName = sanitizeStr(params.name, 100);
   const cleanCategory = sanitizeStr(params.category, 40) || 'Main Dishes';
   const cleanCategoryId = sanitizeStr(params.categoryId || '', 128);
+  const cleanProductCategoryId = sanitizeStr(params.productCategoryId || '', 128);
+  const cleanSubcategoryId =
+    params.subcategoryId !== undefined ? sanitizeStr(params.subcategoryId || '', 128) : undefined;
   const cleanDesc = sanitizeStr(params.description, 300);
   const cleanPrice = Number(Number(params.price).toFixed(2));
   const cleanServing = sanitizeStr(params.servingSize || 'Good for 1', 60) || 'Good for 1';
@@ -1697,6 +1782,8 @@ export async function sellerSaveProduct(params: {
     name: cleanName,
     category: cleanCategory,
     ...(cleanCategoryId ? { categoryId: cleanCategoryId } : {}),
+    ...(cleanProductCategoryId ? { productCategoryId: cleanProductCategoryId } : {}),
+    ...(cleanSubcategoryId !== undefined ? { subcategoryId: cleanSubcategoryId } : {}),
     description: cleanDesc,
     price: cleanPrice,
     servingSize: cleanServing,

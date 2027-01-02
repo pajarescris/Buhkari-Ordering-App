@@ -251,6 +251,33 @@ export function formatUserFriendlyError(error: unknown): string {
   if (combined.includes('too-many-requests')) {
     return 'Too many attempts right now. Please wait a minute and try again.';
   }
+  if (combined.includes('storage/unauthorized')) {
+    return 'Upload permission denied by Firebase Storage. Please sign in with your verified Admin account and ensure Firebase Storage rules allow advertisements/videos/.';
+  }
+  if (combined.includes('storage/unauthenticated')) {
+    return 'Your Admin session has expired. Please sign in again before uploading.';
+  }
+  if (combined.includes('storage/canceled')) {
+    return 'Upload was cancelled before completion.';
+  }
+  if (combined.includes('storage/quota-exceeded')) {
+    return 'Firebase Storage quota has been reached. Please free up storage space or upgrade your plan.';
+  }
+  if (combined.includes('storage/retry-limit-exceeded')) {
+    return 'Upload timed out due to a slow or unstable network connection. Please try again.';
+  }
+  if (combined.includes('storage/invalid-checksum')) {
+    return 'The uploaded file did not match the checksum. Please try uploading again.';
+  }
+  if (combined.includes('storage/object-not-found')) {
+    return 'The requested file could not be found in Firebase Storage.';
+  }
+  if (combined.includes('storage/bucket-not-found') || combined.includes('storage/project-not-found')) {
+    return 'Firebase Storage is not configured for this project. Please verify Firebase Storage is enabled in Firebase Console.';
+  }
+  if (combined.includes('storage/unknown')) {
+    return 'Firebase Storage encountered an unexpected upload error. Please check your connection and Storage setup.';
+  }
   if (combined.includes('network-request-failed')) {
     return 'Network connection error. Please check your internet connection and try again.';
   }

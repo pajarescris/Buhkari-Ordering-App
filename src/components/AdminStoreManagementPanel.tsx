@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   Clock,
   Edit3,
   ExternalLink,
   Eye,
   FileText,
+  Layers,
   Loader2,
   MapPin,
   Megaphone,
@@ -17,6 +19,7 @@ import {
   Sparkles,
   Star,
   Store,
+  Tag,
   X,
   XCircle,
 } from 'lucide-react';
@@ -36,18 +39,29 @@ import {
   subscribeToAllStoreApplicationsAdmin,
   subscribeToAllStoresAdmin,
 } from '../lib/marketplace';
+import {
+  DEFAULT_MAIN_CATEGORIES,
+  adminReviewCategoryChangeRequest,
+  adminUpdateStoreBusinessCategories,
+  getMainCategoryById,
+  resolveStoreBusinessCategories,
+  subscribeToMainCategories,
+} from '../lib/marketplaceCategories';
 import { adminReinstateSuspendedStore } from '../lib/sellerGovernance';
 import {
   STORE_CATEGORIES,
+  type MainProductCategory,
   type MarketplaceStore,
   type StoreApplication,
 } from '../types';
+import { AdminMainCategoriesPanel } from './AdminMainCategoriesPanel';
 import { FoodImage } from './FoodImage';
 
 type StoreFilter =
   | 'all'
   | 'pending'
   | 'docs_requested'
+  | 'category_requests'
   | 'approved'
   | 'featured'
   | 'suspended_inactive'
@@ -91,8 +105,11 @@ export function AdminStoreManagementPanel({
 }: AdminStoreManagementPanelProps) {
   const [stores, setStores] = useState<MarketplaceStore[]>([]);
   const [applications, setApplications] = useState<StoreApplication[]>([]);
+  const [mainCategories, setMainCategories] = useState<MainProductCategory[]>(DEFAULT_MAIN_CATEGORIES);
+  const [viewMode, setViewMode] = useState<'stores' | 'main_categories'>('stores');
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<StoreFilter>(initialFilter || 'all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
 
   const [selectedStoreId, setSelectedStoreId] = useState<string | null>(null);
@@ -106,6 +123,11 @@ export function AdminStoreManagementPanel({
   const [activePrompt, setActivePrompt] = useState<'reject' | 'docs' | 'suspend' | 'edit' | null>(
     null
   );
+
+  // Business Category Admin Controls
+  const [editBusinessCategories, setEditBusinessCategories] = useState<string[]>([]);
+  const [categoryRejectReason, setCategoryRejectReason] = useState('');
+  const [showCategoryRejectInput, setShowCategoryRejectInput] = useState(false);
 
   // Featured controls
   const [featuredPriorityInput, setFeaturedPriorityInput] = useState('10');
@@ -148,9 +170,13 @@ export function AdminStoreManagementPanel({
       },
       () => setLoading(false)
     );
+    const unsubMainCats = subscribeToMainCategories((cats) => {
+      if (cats.length > 0) setMainCategories(cats);
+    });
     return () => {
       unsubStores();
       unsubApps();
+      unsubMainCats();
     };
   }, []);
 
@@ -167,6 +193,7 @@ export function AdminStoreManagementPanel({
   const counts = useMemo(() => {
     let pending = 0;
     let docsRequested = 0;
+    let categoryRequests = 0;
     let approved = 0;
     let featured = 0;
     let suspendedInactive = 0;
@@ -175,6 +202,7 @@ export function AdminStoreManagementPanel({
     for (const s of stores) {
       const app = appByStoreId.get(s.storeId);
       if (app?.status === 'DOCS_REQUESTED') docsRequested += 1;
+      if (s.pendingCategoryRequest?.status === 'PENDING') categoryRequests += 1;
       if (s.approvalStatus === 'PENDING') pending += 1;
       else if (s.approvalStatus === 'APPROVED' && s.isActive) {
         approved += 1;
@@ -185,7 +213,15 @@ export function AdminStoreManagementPanel({
         rejected += 1;
       }
     }
-    return { pending, docsRequested, approved, featured, suspendedInactive, rejected };
+    return {
+      pending,
+      docsRequested,
+      categoryRequests,
+      approved,
+      featured,
+      suspendedInactive,
+      rejected,
+    };
   }, [stores, appByStoreId]);
 
   useEffect(() => {
@@ -198,6 +234,9 @@ export function AdminStoreManagementPanel({
       const app = appByStoreId.get(s.storeId);
       if (filter === 'pending' && s.approvalStatus !== 'PENDING') return false;
       if (filter === 'docs_requested' && app?.status !== 'DOCS_REQUESTED') return false;
+      if (filter === 'category_requests' && s.pendingCategoryRequest?.status !== 'PENDING') {
+        return false;
+      }
       if (filter === 'approved' && !(s.approvalStatus === 'APPROVED' && s.isActive)) return false;
       if (filter === 'featured' && !isStoreFeaturedOnHomepage(s)) return false;
       if (
@@ -209,6 +248,11 @@ export function AdminStoreManagementPanel({
       }
       if (filter === 'rejected' && s.approvalStatus !== 'REJECTED') return false;
 
+      if (categoryFilter !== 'all') {
+        const cats = resolveStoreBusinessCategories(s);
+        if (!cats.includes(categoryFilter)) return false;
+      }
+
       if (!q) return true;
       return (
         s.name.toLowerCase().includes(q) ||
@@ -218,7 +262,7 @@ export function AdminStoreManagementPanel({
         s.ownerEmail.toLowerCase().includes(q)
       );
     });
-  }, [stores, appByStoreId, filter, search]);
+  }, [stores, appByStoreId, filter, categoryFilter, search]);
 
   const selectedStore = useMemo(
     () => stores.find((s) => s.storeId === selectedStoreId) || null,
@@ -232,6 +276,9 @@ export function AdminStoreManagementPanel({
     setRejectReason('');
     setDocsNote('');
     setSuspendReason('');
+    setCategoryRejectReason('');
+    setShowCategoryRejectInput(false);
+    setEditBusinessCategories(resolveStoreBusinessCategories(store));
     setFeedback(null);
     setFeaturedPriorityInput(String(store.featuredPriority || 10));
     setEditName(store.name);
@@ -271,6 +318,9 @@ export function AdminStoreManagementPanel({
     setRejectReason('');
     setDocsNote('');
     setSuspendReason('');
+    setCategoryRejectReason('');
+    setShowCategoryRejectInput(false);
+    setEditBusinessCategories(resolveStoreBusinessCategories(matchedStore));
     setFeedback(null);
     setFeaturedPriorityInput(String(matchedStore.featuredPriority || 10));
     setEditName(matchedStore.name);
@@ -283,6 +333,14 @@ export function AdminStoreManagementPanel({
     setEditStreet(matchedStore.streetAddress);
     onConsumeDeepLink?.();
   }, [initialStoreId, initialApplicationId, stores, applications, onConsumeDeepLink]);
+
+  const toggleEditBusinessCategory = (categoryId: string) => {
+    setEditBusinessCategories((prev) =>
+      prev.includes(categoryId)
+        ? prev.filter((id) => id !== categoryId)
+        : [...prev, categoryId]
+    );
+  };
 
   const runAction = async (key: string, fn: () => Promise<void>, successMsg: string) => {
     setBusyAction(key);
@@ -337,110 +395,167 @@ export function AdminStoreManagementPanel({
             Store &amp; Marketplace Management
           </h2>
           <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
-            Review Bailen food store applications, verify permits, control Featured Stores, and
-            manage seller statuses.
+            Review Bailen food store applications, manage Homepage Main Categories, verify seller
+            categories, and control Featured Stores.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setBroadcastOpen(true)}
-          disabled={counts.approved === 0}
-          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs sm:text-sm font-semibold disabled:opacity-40 transition-colors"
-        >
-          <Megaphone className="w-4 h-4" />
-          Announce to Sellers ({counts.approved})
-        </button>
-      </div>
-
-      {/* KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Pending Approval</span>
-            <Clock className="w-4 h-4 text-amber-400" />
-          </div>
-          <p className="mt-2 text-2xl font-bold text-amber-300 tabular-nums">{counts.pending}</p>
-        </div>
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Approved &amp; Live</span>
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
-          </div>
-          <p className="mt-2 text-2xl font-bold text-emerald-300 tabular-nums">{counts.approved}</p>
-        </div>
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Featured Stores</span>
-            <Sparkles className="w-4 h-4 text-amber-400" />
-          </div>
-          <p className="mt-2 text-2xl font-bold text-white tabular-nums">{counts.featured}</p>
-        </div>
-        <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Suspended / Inactive</span>
-            <PauseCircle className="w-4 h-4 text-red-400" />
-          </div>
-          <p className="mt-2 text-2xl font-bold text-zinc-300 tabular-nums">
-            {counts.suspendedInactive}
-          </p>
-        </div>
-      </div>
-
-      {feedback && !selectedStore && (
-        <div
-          className={`rounded-xl border px-4 py-3 text-xs sm:text-sm flex items-center justify-between gap-3 ${
-            feedback.kind === 'ok'
-              ? 'border-emerald-500/40 bg-emerald-950/35 text-emerald-200'
-              : 'border-red-500/40 bg-red-950/40 text-red-200'
-          }`}
-        >
-          <span>{feedback.text}</span>
-          <button type="button" onClick={() => setFeedback(null)} className="text-current opacity-70 hover:opacity-100">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
-
-      {/* Filter & Search Bar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-          {(
-            [
-              ['all', `All (${stores.length})`],
-              ['pending', `Pending (${counts.pending})`],
-              ['docs_requested', `Docs Req (${counts.docsRequested})`],
-              ['approved', `Approved (${counts.approved})`],
-              ['featured', `Featured (${counts.featured})`],
-              ['suspended_inactive', `Suspended/Inactive (${counts.suspendedInactive})`],
-              ['rejected', `Rejected (${counts.rejected})`],
-            ] as [StoreFilter, string][]
-          ).map(([key, label]) => (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-1">
             <button
-              key={key}
               type="button"
-              onClick={() => setFilter(key)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
-                filter === key
+              onClick={() => setViewMode('stores')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                viewMode === 'stores'
                   ? 'bg-[#991B1B] text-white'
-                  : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200 border border-zinc-800'
+                  : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
-              {label}
+              <Store className="w-3.5 h-3.5" />
+              <span>Stores ({stores.length})</span>
             </button>
-          ))}
-        </div>
-
-        <div className="relative w-full lg:w-72">
-          <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search store, owner, barangay..."
-            className="w-full pl-9 pr-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
-          />
+            <button
+              type="button"
+              onClick={() => setViewMode('main_categories')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                viewMode === 'main_categories'
+                  ? 'bg-[#991B1B] text-white'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Main Categories ({mainCategories.length})</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBroadcastOpen(true)}
+            disabled={counts.approved === 0}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs sm:text-sm font-semibold disabled:opacity-40 transition-colors"
+          >
+            <Megaphone className="w-4 h-4" />
+            Announce ({counts.approved})
+          </button>
         </div>
       </div>
+
+      {viewMode === 'main_categories' ? (
+        <AdminMainCategoriesPanel
+          stores={stores}
+          onNotify={(text, tone) =>
+            setFeedback({ kind: tone === 'error' ? 'err' : 'ok', text })
+          }
+        />
+      ) : (
+        <>
+          {/* KPI Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
+              <div className="flex items-center justify-between text-xs text-zinc-400">
+                <span>Pending Approval</span>
+                <Clock className="w-4 h-4 text-amber-400" />
+              </div>
+              <p className="mt-2 text-2xl font-bold text-amber-300 tabular-nums">{counts.pending}</p>
+            </div>
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
+              <div className="flex items-center justify-between text-xs text-zinc-400">
+                <span>Approved &amp; Live</span>
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              </div>
+              <p className="mt-2 text-2xl font-bold text-emerald-300 tabular-nums">{counts.approved}</p>
+            </div>
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
+              <div className="flex items-center justify-between text-xs text-zinc-400">
+                <span>Category Requests</span>
+                <Tag className="w-4 h-4 text-amber-400" />
+              </div>
+              <p className="mt-2 text-2xl font-bold text-amber-300 tabular-nums">
+                {counts.categoryRequests}
+              </p>
+            </div>
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
+              <div className="flex items-center justify-between text-xs text-zinc-400">
+                <span>Suspended / Inactive</span>
+                <PauseCircle className="w-4 h-4 text-red-400" />
+              </div>
+              <p className="mt-2 text-2xl font-bold text-zinc-300 tabular-nums">
+                {counts.suspendedInactive}
+              </p>
+            </div>
+          </div>
+
+          {feedback && !selectedStore && (
+            <div
+              className={`rounded-xl border px-4 py-3 text-xs sm:text-sm flex items-center justify-between gap-3 ${
+                feedback.kind === 'ok'
+                  ? 'border-emerald-500/40 bg-emerald-950/35 text-emerald-200'
+                  : 'border-red-500/40 bg-red-950/40 text-red-200'
+              }`}
+            >
+              <span>{feedback.text}</span>
+              <button type="button" onClick={() => setFeedback(null)} className="text-current opacity-70 hover:opacity-100">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Filter & Search Bar */}
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                {(
+                  [
+                    ['all', `All (${stores.length})`],
+                    ['pending', `Pending (${counts.pending})`],
+                    ['docs_requested', `Docs Req (${counts.docsRequested})`],
+                    ['category_requests', `Cat Requests (${counts.categoryRequests})`],
+                    ['approved', `Approved (${counts.approved})`],
+                    ['featured', `Featured (${counts.featured})`],
+                    ['suspended_inactive', `Suspended/Inactive (${counts.suspendedInactive})`],
+                    ['rejected', `Rejected (${counts.rejected})`],
+                  ] as [StoreFilter, string][]
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setFilter(key)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
+                      filter === key
+                        ? 'bg-[#991B1B] text-white'
+                        : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200 border border-zinc-800'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                <select
+                  aria-label="Filter stores by Main Category"
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 focus:outline-none focus:border-amber-400"
+                >
+                  <option value="all">All Categories</option>
+                  {mainCategories.map((cat) => (
+                    <option key={cat.categoryId} value={cat.categoryId}>
+                      {cat.categoryIcon} {cat.categoryName}
+                    </option>
+                  ))}
+                </select>
+                <div className="relative w-full lg:w-64">
+                  <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Search store, owner, barangay..."
+                    className="w-full pl-9 pr-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
 
       {/* Store List */}
       {loading ? (
@@ -510,6 +625,27 @@ export function AdminStoreManagementPanel({
                   </div>
 
                   <p className="text-xs text-zinc-300 line-clamp-2">{store.description}</p>
+
+                  {/* Main Business Category Badges & Pending Category Request Indicator */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {resolveStoreBusinessCategories(store).map((catId) => {
+                      const cat = getMainCategoryById(mainCategories, catId);
+                      return (
+                        <span
+                          key={catId}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-950 border border-zinc-800 text-[10px] font-semibold text-zinc-200"
+                        >
+                          <span>{cat?.categoryIcon || '🏷️'}</span>
+                          <span>{cat?.categoryName || catId}</span>
+                        </span>
+                      );
+                    })}
+                    {store.pendingCategoryRequest?.status === 'PENDING' && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-[10px] font-bold text-amber-300">
+                        Category Request Pending
+                      </span>
+                    )}
+                  </div>
 
                   <div className="text-[11px] text-zinc-400 flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span>Owner: {store.ownerName}</span>
@@ -643,6 +779,8 @@ export function AdminStoreManagementPanel({
             );
           })}
         </div>
+      )}
+        </>
       )}
 
       {/* Store Detail & Governance Modal */}
@@ -820,6 +958,183 @@ export function AdminStoreManagementPanel({
                     <p className="text-amber-100 mt-0.5">{selectedApp.additionalDocsResponseNote}</p>
                   </div>
                 )}
+              </div>
+
+              {/* Admin Business Categories & Pending Change Request Review */}
+              <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Tag className="w-4 h-4 text-amber-400" />
+                    <h4 className="text-sm font-semibold text-white">
+                      Marketplace Business Categories
+                    </h4>
+                  </div>
+                  <span className="text-[11px] font-medium text-zinc-400">
+                    Status: {selectedStore.categoryApprovalStatus || 'PENDING'}
+                  </span>
+                </div>
+
+                {/* Pending Seller Category Change Request Banner */}
+                {selectedStore.pendingCategoryRequest?.status === 'PENDING' && (
+                  <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 space-y-3">
+                    <div className="space-y-1">
+                      <p className="text-xs font-bold text-amber-200 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5" />
+                        Seller Requested Updated Business Categories
+                      </p>
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {selectedStore.pendingCategoryRequest.requestedCategories.map((catId) => {
+                          const cat = getMainCategoryById(mainCategories, catId);
+                          return (
+                            <span
+                              key={catId}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-950 border border-amber-400/40 text-xs font-semibold text-amber-200"
+                            >
+                              <span>{cat?.categoryIcon || '🏷️'}</span>
+                              <span>{cat?.categoryName || catId}</span>
+                            </span>
+                          );
+                        })}
+                      </div>
+                      {selectedStore.pendingCategoryRequest.reason && (
+                        <p className="text-xs text-amber-100/80 pt-1">
+                          Seller note: {selectedStore.pendingCategoryRequest.reason}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          void runAction(
+                            'approve_cat_req',
+                            async () => {
+                              await adminReviewCategoryChangeRequest({
+                                store: selectedStore,
+                                approve: true,
+                                adminUid,
+                                categories: mainCategories,
+                              });
+                              setEditBusinessCategories(
+                                selectedStore.pendingCategoryRequest?.requestedCategories || []
+                              );
+                            },
+                            `Approved updated business categories for "${selectedStore.name}".`
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Approve Category Request
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowCategoryRejectInput((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 text-xs font-semibold"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        Decline Request
+                      </button>
+                    </div>
+
+                    {showCategoryRejectInput && (
+                      <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                        <input
+                          type="text"
+                          value={categoryRejectReason}
+                          onChange={(e) => setCategoryRejectReason(e.target.value)}
+                          placeholder="Reason for declining category request..."
+                          className="flex-1 px-3 py-2 rounded-lg bg-zinc-950 border border-red-500/40 text-xs text-white"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void runAction(
+                              'reject_cat_req',
+                              () =>
+                                adminReviewCategoryChangeRequest({
+                                  store: selectedStore,
+                                  approve: false,
+                                  adminUid,
+                                  rejectionReason: categoryRejectReason,
+                                  categories: mainCategories,
+                                }),
+                              `Declined category change request for "${selectedStore.name}".`
+                            )
+                          }
+                          className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold shrink-0"
+                        >
+                          Confirm Decline
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Direct Admin Category Assignment Checkboxes */}
+                <div className="space-y-2">
+                  <p className="text-[11px] text-zinc-400">
+                    Assign or adjust the approved categories for this store (changes take effect
+                    immediately on Customer Homepage Category pages):
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {mainCategories.map((cat) => {
+                      const checked = editBusinessCategories.includes(cat.categoryId);
+                      return (
+                        <button
+                          key={cat.categoryId}
+                          type="button"
+                          onClick={() => toggleEditBusinessCategory(cat.categoryId)}
+                          className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                            checked
+                              ? 'border-amber-400 bg-amber-500/15 text-white'
+                              : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0 truncate font-medium">
+                            <span>{cat.categoryIcon}</span>
+                            <span className="truncate">{cat.categoryName}</span>
+                          </span>
+                          <span
+                            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                              checked
+                                ? 'bg-amber-400 border-amber-400 text-zinc-950'
+                                : 'border-zinc-700 bg-zinc-900 text-transparent'
+                            }`}
+                          >
+                            <Check className="w-3 h-3 stroke-[3]" />
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={busyAction !== null || editBusinessCategories.length === 0}
+                      onClick={() =>
+                        void runAction(
+                          'save_store_categories',
+                          () =>
+                            adminUpdateStoreBusinessCategories({
+                              store: selectedStore,
+                              businessCategories: editBusinessCategories,
+                              application: selectedApp,
+                              categories: mainCategories,
+                            }),
+                          `Updated business categories for "${selectedStore.name}".`
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-semibold border border-zinc-700 disabled:opacity-50"
+                    >
+                      Save Store Categories ({editBusinessCategories.length})
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {/* Featured Store Controls (Only when APPROVED & Active) */}

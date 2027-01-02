@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { UploadTask } from 'firebase/storage';
 import {
+  AlertCircle,
   CheckCircle2,
   Crop,
   Edit3,
@@ -9,12 +11,26 @@ import {
   Image as ImageIcon,
   Loader2,
   Monitor,
+  Pause,
+  Play,
   Plus,
+  RefreshCw,
   Smartphone,
   Trash2,
   Upload,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-react';
 import { apiRequest, isNativeBundledApp } from '../lib/api';
+import {
+  deleteAdVideoFromFirebaseStorage,
+  formatAdMediaBytes,
+  MAX_AD_VIDEO_BYTES,
+  resolveSelectedAdMediaKind,
+  uploadAdVideoToFirebaseStorage,
+  validateAdVideoFile,
+} from '../lib/adMedia';
 import { IMAGE_PRESETS, sanitizeStr } from '../lib/catalog';
 import {
   deleteAdSlideFromFirestore,
@@ -43,6 +59,10 @@ interface SlideFormState {
   mediaType: AdSlideMediaType;
   mediaUrl: string;
   originalMediaUrl: string;
+  storagePath: string;
+  videoMimeType: string;
+  videoFileName: string;
+  videoSizeBytes?: number;
   imageFitMode: AdSlideFitMode;
   focalPointX: number;
   focalPointY: number;
@@ -61,6 +81,10 @@ const EMPTY_SLIDE_FORM: SlideFormState = {
   mediaType: 'image',
   mediaUrl: '',
   originalMediaUrl: '',
+  storagePath: '',
+  videoMimeType: '',
+  videoFileName: '',
+  videoSizeBytes: undefined,
   imageFitMode: 'auto',
   focalPointX: 50,
   focalPointY: 50,
@@ -74,7 +98,12 @@ const EMPTY_SLIDE_FORM: SlideFormState = {
 };
 
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
-const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
+const MAX_VIDEO_BYTES = MAX_AD_VIDEO_BYTES;
+
+interface VideoUploadStatus {
+  state: 'ready' | 'uploading' | 'success' | 'error';
+  message: string;
+}
 
 function formatFitLabel(mode?: AdSlideFitMode): string {
   if (mode === 'cover') return 'Cover';
@@ -88,6 +117,14 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
   const [editingSlide, setEditingSlide] = useState<AdSlide | null>(null);
   const [form, setForm] = useState<SlideFormState>(EMPTY_SLIDE_FORM);
   const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [videoUploadStatus, setVideoUploadStatus] = useState<VideoUploadStatus | null>(null);
+  const [pendingVideoFile, setPendingVideoFile] = useState<File | null>(null);
+  const [videoPreviewUrl, setVideoPreviewUrl] = useState<string>('');
+  const [isPreviewVideoPlaying, setIsPreviewVideoPlaying] = useState(false);
+  const [isPreviewVideoMuted, setIsPreviewVideoMuted] = useState(true);
+  const [previewVideoError, setPreviewVideoError] = useState<string | null>(null);
+  const [failedInventoryVideoKeys, setFailedInventoryVideoKeys] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [previewViewport, setPreviewViewport] = useState<'mobile' | 'desktop'>('mobile');
@@ -104,6 +141,10 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
     fallbackUrl: '',
   });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const uploadInFlightRef = useRef(false);
+  const activeUploadTaskRef = useRef<UploadTask | null>(null);
+  const unsavedUploadedVideoPathRef = useRef<string | null>(null);
 
   const firestoreLiveRef = useRef(false);
 
@@ -142,7 +183,51 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
     return () => unsub();
   }, [loadSlides]);
 
-  const resetForm = () => {
+  useEffect(() => {
+    return () => {
+      if (videoPreviewUrl) {
+        URL.revokeObjectURL(videoPreviewUrl);
+      }
+    };
+  }, [videoPreviewUrl]);
+
+  const clearPendingLocalVideo = useCallback(() => {
+    setPendingVideoFile(null);
+    setVideoPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return '';
+    });
+    setIsPreviewVideoPlaying(false);
+    setPreviewVideoError(null);
+  }, []);
+
+  const cleanupUnsavedUploadedVideo = useCallback(() => {
+    const unsavedPath = unsavedUploadedVideoPathRef.current;
+    if (unsavedPath) {
+      unsavedUploadedVideoPathRef.current = null;
+      void deleteAdVideoFromFirebaseStorage(unsavedPath);
+    }
+  }, []);
+
+  const resetForm = (options?: { keepUnsavedVideo?: boolean }) => {
+    if (activeUploadTaskRef.current) {
+      try {
+        activeUploadTaskRef.current.cancel();
+      } catch {
+        // Ignore cancel failure during reset
+      }
+      activeUploadTaskRef.current = null;
+    }
+    uploadInFlightRef.current = false;
+    setUploadingMedia(false);
+    setUploadProgress(0);
+    setVideoUploadStatus(null);
+    clearPendingLocalVideo();
+    if (!options?.keepUnsavedVideo) {
+      cleanupUnsavedUploadedVideo();
+    } else {
+      unsavedUploadedVideoPathRef.current = null;
+    }
     setEditingSlide(null);
     setForm(EMPTY_SLIDE_FORM);
     setStorageNote(null);
@@ -152,6 +237,17 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
   };
 
   const handleEditSlide = (slide: AdSlide) => {
+    cleanupUnsavedUploadedVideo();
+    clearPendingLocalVideo();
+    setUploadProgress(0);
+    setVideoUploadStatus(
+      slide.mediaType === 'video' && slide.mediaUrl
+        ? {
+            state: 'success',
+            message: 'Loaded existing video advertisement. Play, replace, or update details below.',
+          }
+        : null
+    );
     setEditingSlide(slide);
     setStorageNote(
       slide.originalMediaUrl ? 'Original high-res image preserved in Firebase Storage.' : null
@@ -162,6 +258,10 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
       mediaType: slide.mediaType === 'video' ? 'video' : 'image',
       mediaUrl: slide.mediaUrl || '',
       originalMediaUrl: slide.originalMediaUrl || '',
+      storagePath: slide.storagePath || '',
+      videoMimeType: slide.videoMimeType || '',
+      videoFileName: slide.videoFileName || '',
+      videoSizeBytes: slide.videoSizeBytes,
       imageFitMode:
         slide.imageFitMode === 'cover' || slide.imageFitMode === 'contain'
           ? slide.imageFitMode
@@ -179,37 +279,151 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const uploadSelectedVideoToStorage = useCallback(
+    async (fileToUpload: File) => {
+      if (uploadInFlightRef.current) {
+        return null;
+      }
+
+      uploadInFlightRef.current = true;
+      setUploadingMedia(true);
+      setUploadProgress(0);
+      setVideoUploadStatus({
+        state: 'uploading',
+        message: 'Uploading video to Firebase Storage (advertisements/videos/)...',
+      });
+
+      try {
+        const result = await uploadAdVideoToFirebaseStorage(fileToUpload, {
+          onProgress: (pct) => {
+            setUploadProgress(pct);
+            setVideoUploadStatus({
+              state: 'uploading',
+              message:
+                pct >= 100
+                  ? 'Finalizing video download URL...'
+                  : `Uploading video to Firebase Storage... ${pct}%`,
+            });
+          },
+          onTaskCreated: (task) => {
+            activeUploadTaskRef.current = task;
+          },
+        });
+
+        cleanupUnsavedUploadedVideo();
+        unsavedUploadedVideoPathRef.current = result.storagePath;
+
+        clearPendingLocalVideo();
+        setForm((prev) => ({
+          ...prev,
+          mediaType: 'video',
+          mediaUrl: result.downloadUrl,
+          originalMediaUrl: '',
+          storagePath: result.storagePath,
+          videoMimeType: result.contentType,
+          videoFileName: result.fileName,
+          videoSizeBytes: result.sizeBytes,
+          mediaWidth: undefined,
+          mediaHeight: undefined,
+        }));
+        setUploadProgress(100);
+        setVideoUploadStatus({
+          state: 'success',
+          message: `Uploaded ${result.fileName} (${formatAdMediaBytes(result.sizeBytes)}) to Firebase Storage. Click Save Ad Slide below to publish.`,
+        });
+        onNotify('Video uploaded to Firebase Storage successfully.');
+        return result;
+      } catch (err) {
+        const friendlyMessage = formatUserFriendlyError(err);
+        setVideoUploadStatus({
+          state: 'error',
+          message: friendlyMessage,
+        });
+        onNotify(friendlyMessage, 'error');
+        return null;
+      } finally {
+        uploadInFlightRef.current = false;
+        activeUploadTaskRef.current = null;
+        setUploadingMedia(false);
+      }
+    },
+    [cleanupUnsavedUploadedVideo, clearPendingLocalVideo, onNotify]
+  );
+
+  const handleCancelVideoUpload = () => {
+    if (activeUploadTaskRef.current) {
+      try {
+        activeUploadTaskRef.current.cancel();
+      } catch {
+        // Ignore cancel failure
+      }
+    }
+  };
+
+  const handleRemoveSelectedVideo = () => {
+    if (uploadingMedia) return;
+    cleanupUnsavedUploadedVideo();
+    clearPendingLocalVideo();
+    setUploadProgress(0);
+    setVideoUploadStatus(null);
+    setForm((prev) => ({
+      ...prev,
+      mediaUrl: '',
+      storagePath: '',
+      videoMimeType: '',
+      videoFileName: '',
+      videoSizeBytes: undefined,
+    }));
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const handleTogglePreviewVideoPlayback = () => {
+    const videoEl = previewVideoRef.current;
+    if (!videoEl) return;
+    if (videoEl.paused || videoEl.ended) {
+      videoEl.play().catch((err) => {
+        setPreviewVideoError(
+          err instanceof Error && err.message
+            ? `Unable to play video preview: ${err.message}`
+            : 'Unable to play video preview in this browser.'
+        );
+      });
+    } else {
+      videoEl.pause();
+    }
+  };
+
   const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const mime = file.type.toLowerCase();
-    const isImage = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mime);
-    const isVideo = ['video/mp4', 'video/webm'].includes(mime);
-
-    if (!isImage && !isVideo) {
-      onNotify(
-        'Unsupported file format. Upload JPG, PNG, WebP images or MP4, WebM videos.',
-        'error'
-      );
+    if (uploadInFlightRef.current || uploadingMedia) {
+      onNotify('A video upload is already in progress. Please wait or cancel it first.', 'error');
       e.target.value = '';
       return;
     }
 
-    if (isImage && file.size > MAX_IMAGE_BYTES) {
-      onNotify('Ad image must be 15 MB or smaller.', 'error');
+    const kind = resolveSelectedAdMediaKind(file);
+
+    if (kind === 'unsupported') {
+      const msg =
+        'Unsupported file format. Upload JPG, PNG, WebP images or MP4, WebM, MOV, M4V videos.';
+      onNotify(msg, 'error');
+      setVideoUploadStatus({ state: 'error', message: msg });
       e.target.value = '';
       return;
     }
 
-    if (isVideo && file.size > MAX_VIDEO_BYTES) {
-      onNotify('Ad video must be 20 MB or smaller.', 'error');
-      e.target.value = '';
-      return;
-    }
-
-    // Open interactive crop, positioning, and auto-optimization tool for images before publishing
-    if (isImage) {
+    if (kind === 'image') {
+      if (file.size > MAX_IMAGE_BYTES) {
+        onNotify('Ad image must be 15 MB or smaller.', 'error');
+        e.target.value = '';
+        return;
+      }
+      clearPendingLocalVideo();
+      setVideoUploadStatus(null);
       setCropperState({
         isOpen: true,
         file,
@@ -220,51 +434,43 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
       return;
     }
 
-    setUploadingMedia(true);
-    try {
-      if (isNativeBundledApp()) {
-        onNotify(
-          'To add a video slide from the Android app, paste a direct HTTPS MP4/WebM URL or upload the video from the web Admin Dashboard.',
-          'error'
-        );
-        return;
-      }
-
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read selected file.'));
-        reader.readAsDataURL(file);
-      });
-
-      const uploaded = await apiRequest<{
-        mediaUrl?: string;
-        url?: string;
-        mediaType?: AdSlideMediaType;
-      }>('/api/admin/ads/upload-media', {
-        method: 'POST',
-        body: { dataUrl, filename: file.name },
-        requireAuth: true,
-      });
-
-      const uploadedUrl = String(uploaded?.mediaUrl || uploaded?.url || '').trim();
-      if (!uploadedUrl) {
-        throw new Error('Server did not return a valid media URL for the uploaded file.');
-      }
-      const nextMediaType: AdSlideMediaType = uploaded?.mediaType === 'video' ? 'video' : 'image';
-
-      setForm((prev) => ({
-        ...prev,
-        mediaUrl: uploadedUrl,
-        mediaType: nextMediaType,
-      }));
-      onNotify('Video ad uploaded. Click Save Ad Slide to publish.');
-    } catch (err) {
-      onNotify(formatUserFriendlyError(err), 'error');
-    } finally {
-      setUploadingMedia(false);
+    const validation = validateAdVideoFile(file);
+    if (!validation.ok) {
+      const errMsg = validation.error || 'Invalid video file.';
+      setVideoUploadStatus({ state: 'error', message: errMsg });
+      onNotify(errMsg, 'error');
       e.target.value = '';
+      return;
     }
+
+    cleanupUnsavedUploadedVideo();
+    const localPreviewUrl = URL.createObjectURL(file);
+    setVideoPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return localPreviewUrl;
+    });
+    setPendingVideoFile(file);
+    setPreviewVideoError(null);
+    setIsPreviewVideoPlaying(false);
+    setUploadProgress(0);
+    setStorageNote(null);
+    setForm((prev) => ({
+      ...prev,
+      mediaType: 'video',
+      mediaUrl: '',
+      originalMediaUrl: '',
+      storagePath: '',
+      videoMimeType: validation.contentType,
+      videoFileName: validation.cleanFileName,
+      videoSizeBytes: validation.sizeBytes,
+      mediaWidth: undefined,
+      mediaHeight: undefined,
+    }));
+    setVideoUploadStatus({
+      state: 'ready',
+      message: `Preview ready: ${validation.cleanFileName} (${formatAdMediaBytes(validation.sizeBytes)}). Play/pause to inspect, then click Upload Video or Save Ad Slide.`,
+    });
+    e.target.value = '';
   };
 
   const handleOpenCropEditorForCurrent = () => {
@@ -312,8 +518,30 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
 
   const handleSaveSlide = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanedUrl = sanitizeStr(form.mediaUrl, 1000);
-    if (!cleanedUrl) {
+    if (saving || uploadingMedia || uploadInFlightRef.current) return;
+
+    let resolvedMediaUrl = sanitizeStr(form.mediaUrl, 1000);
+    let resolvedStoragePath = sanitizeStr(form.storagePath, 300);
+    let resolvedVideoMime = sanitizeStr(form.videoMimeType, 80);
+    let resolvedVideoFileName = sanitizeStr(form.videoFileName, 200);
+    let resolvedVideoSizeBytes = form.videoSizeBytes;
+    let resolvedMediaType: AdSlideMediaType = form.mediaType;
+
+    // If admin selected a local video file and clicked Save directly, upload it to Firebase Storage first
+    if (pendingVideoFile && !resolvedMediaUrl) {
+      const uploadedVideo = await uploadSelectedVideoToStorage(pendingVideoFile);
+      if (!uploadedVideo) {
+        return;
+      }
+      resolvedMediaType = 'video';
+      resolvedMediaUrl = sanitizeStr(uploadedVideo.downloadUrl, 1000);
+      resolvedStoragePath = sanitizeStr(uploadedVideo.storagePath, 300);
+      resolvedVideoMime = sanitizeStr(uploadedVideo.contentType, 80);
+      resolvedVideoFileName = sanitizeStr(uploadedVideo.fileName, 200);
+      resolvedVideoSizeBytes = uploadedVideo.sizeBytes;
+    }
+
+    if (!resolvedMediaUrl) {
       onNotify('Please upload an image or video, or choose a media URL first.', 'error');
       return;
     }
@@ -327,11 +555,19 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
       const payload = {
         title: sanitizeStr(form.title, 120),
         subtitle: sanitizeStr(form.subtitle, 240),
-        mediaType: form.mediaType,
-        mediaUrl: cleanedUrl,
+        mediaType: resolvedMediaType,
+        mediaUrl: resolvedMediaUrl,
         ...(cleanedOriginalUrl ? { originalMediaUrl: cleanedOriginalUrl } : {}),
-        ...(form.mediaType === 'image'
+        ...(resolvedMediaType === 'video'
           ? {
+              ...(resolvedStoragePath ? { storagePath: resolvedStoragePath } : {}),
+              ...(resolvedVideoMime ? { videoMimeType: resolvedVideoMime } : {}),
+              ...(resolvedVideoFileName ? { videoFileName: resolvedVideoFileName } : {}),
+              ...(resolvedVideoSizeBytes && resolvedVideoSizeBytes > 0
+                ? { videoSizeBytes: resolvedVideoSizeBytes }
+                : {}),
+            }
+          : {
               imageFitMode: form.imageFitMode,
               focalPointX: Math.round(Math.min(100, Math.max(0, form.focalPointX))),
               focalPointY: Math.round(Math.min(100, Math.max(0, form.focalPointY))),
@@ -339,8 +575,7 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
               ...(form.mediaHeight && form.mediaHeight > 0
                 ? { mediaHeight: form.mediaHeight }
                 : {}),
-            }
-          : {}),
+            }),
         ctaLabel: sanitizeStr(form.ctaLabel, 40),
         ctaTarget: form.ctaTarget,
         durationSeconds: duration,
@@ -360,6 +595,16 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
       };
 
       await saveAdSlideToFirestore(slideToSave);
+
+      // If an existing video slide's media changed, clean up the replaced Firebase Storage video
+      if (
+        editingSlide &&
+        editingSlide.mediaType === 'video' &&
+        editingSlide.mediaUrl &&
+        editingSlide.mediaUrl !== resolvedMediaUrl
+      ) {
+        void deleteAdVideoFromFirebaseStorage(editingSlide.storagePath || editingSlide.mediaUrl);
+      }
 
       if (!isNativeBundledApp()) {
         try {
@@ -388,7 +633,7 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
       );
 
       await Promise.all([loadSlides(), onRefreshCatalog()]);
-      resetForm();
+      resetForm({ keepUnsavedVideo: true });
     } catch (err) {
       onNotify(formatUserFriendlyError(err), 'error');
     } finally {
@@ -444,6 +689,9 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
     setBusyId(slide.id);
     try {
       await deleteAdSlideFromFirestore(slide.id);
+      if (slide.mediaType === 'video' || slide.storagePath) {
+        void deleteAdVideoFromFirebaseStorage(slide.storagePath || slide.mediaUrl);
+      }
       if (!isNativeBundledApp()) {
         try {
           await apiRequest<{ ok: boolean }>(`/api/admin/ads/${slide.id}`, {
@@ -455,7 +703,7 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
         }
       }
       if (editingSlide?.id === slide.id) {
-        resetForm();
+        resetForm({ keepUnsavedVideo: true });
       }
       await Promise.all([loadSlides(), onRefreshCatalog()]);
       onNotify('Deleted ad slide.');
@@ -467,6 +715,10 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
   };
 
   const activeCount = slides.filter((s) => s.isActive).length;
+  const effectiveVideoPreviewUrl = videoPreviewUrl || form.mediaUrl.trim();
+  const hasAnyPreviewMedia = Boolean(
+    form.mediaType === 'video' ? effectiveVideoPreviewUrl : form.mediaUrl.trim()
+  );
   const hasPreviewOverlay = Boolean(
     form.title.trim() ||
       form.subtitle.trim() ||
@@ -483,7 +735,7 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
               {editingSlide ? 'Edit Ad Slide' : 'Add Ad Image or Video'}
             </h1>
             <p className="text-xs text-zinc-500 mt-1">
-              Upload any portrait, square, or landscape ad (JPG, PNG, WebP up to 15 MB) to crop, set its focus area, and auto-optimize, or upload a video (MP4/WebM up to 20 MB).
+              Upload any portrait, square, or landscape ad (JPG, PNG, WebP up to 15 MB) to crop, set its focus area, and auto-optimize, or upload a video (MP4, WebM, MOV, M4V up to {formatAdMediaBytes(MAX_VIDEO_BYTES)}).
             </p>
           </div>
 
@@ -496,20 +748,20 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp,video/mp4,video/webm"
+                accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime,video/x-m4v,video/*,.mp4,.webm,.mov,.m4v,.ogv"
                 onChange={handleFileSelected}
                 className="hidden"
               />
               <button
                 type="button"
-                disabled={uploadingMedia}
+                disabled={uploadingMedia || saving}
                 onClick={() => fileInputRef.current?.click()}
                 className="w-full min-h-[48px] px-4 py-3 rounded-xl border border-dashed border-zinc-300 hover:border-[#991B1B] bg-zinc-50 hover:bg-red-50/40 text-xs font-semibold text-zinc-700 flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
               >
                 {uploadingMedia ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin text-[#991B1B]" />
-                    <span>Uploading media...</span>
+                    <span>Uploading video... {uploadProgress}%</span>
                   </>
                 ) : (
                   <>
@@ -518,6 +770,63 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
                   </>
                 )}
               </button>
+
+              {uploadingMedia && (
+                <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-zinc-800">
+                      Uploading to Firebase Storage...
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono-num font-bold text-[#991B1B]">
+                        {uploadProgress}%
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleCancelVideoUpload}
+                        className="px-2 py-0.5 rounded-md border border-zinc-300 bg-white text-[11px] font-semibold text-zinc-700 hover:bg-zinc-100 inline-flex items-center gap-1"
+                      >
+                        <X className="w-3 h-3" />
+                        <span>Cancel</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-valuenow={uploadProgress}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    className="w-full h-2 rounded-full bg-zinc-200 overflow-hidden"
+                  >
+                    <div
+                      className="h-full bg-[#991B1B] transition-all duration-200"
+                      style={{ width: `${Math.min(100, Math.max(0, uploadProgress))}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {videoUploadStatus && videoUploadStatus.state !== 'uploading' && (
+                <div
+                  className={`rounded-xl border px-3 py-2 text-[11px] font-medium flex items-start gap-2 ${
+                    videoUploadStatus.state === 'error'
+                      ? 'bg-red-50 border-red-200 text-[#991B1B]'
+                      : videoUploadStatus.state === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}
+                >
+                  {videoUploadStatus.state === 'error' ? (
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  ) : videoUploadStatus.state === 'success' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  ) : (
+                    <Film className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  )}
+                  <span className="leading-snug">{videoUploadStatus.message}</span>
+                </div>
+              )}
+
               {storageNote && (
                 <p className="text-[11px] text-emerald-700 font-medium">{storageNote}</p>
               )}
@@ -527,8 +836,9 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
+                disabled={uploadingMedia}
                 onClick={() => setForm((f) => ({ ...f, mediaType: 'image' }))}
-                className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60 ${
                   form.mediaType === 'image'
                     ? 'bg-[#141416] text-white border-[#141416]'
                     : 'bg-white text-zinc-700 border-zinc-200 hover:bg-zinc-50'
@@ -539,8 +849,9 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
               </button>
               <button
                 type="button"
+                disabled={uploadingMedia}
                 onClick={() => setForm((f) => ({ ...f, mediaType: 'video' }))}
-                className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60 ${
                   form.mediaType === 'video'
                     ? 'bg-[#141416] text-white border-[#141416]'
                     : 'bg-white text-zinc-700 border-zinc-200 hover:bg-zinc-50'
@@ -555,19 +866,22 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
             <label className="block space-y-1">
               <span className="text-xs font-medium text-zinc-700">Media URL *</span>
               <input
-                required
+                required={!pendingVideoFile}
                 maxLength={1000}
                 placeholder="Upload a file above or paste an HTTPS image/video URL"
                 value={form.mediaUrl}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextUrl = e.target.value;
+                  setPreviewVideoError(null);
                   setForm((f) => ({
                     ...f,
-                    mediaUrl: e.target.value,
+                    mediaUrl: nextUrl,
                     originalMediaUrl: '',
+                    storagePath: '',
                     mediaWidth: undefined,
                     mediaHeight: undefined,
-                  }))
-                }
+                  }));
+                }}
                 className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-zinc-200 text-xs focus:outline-none focus:border-[#991B1B]"
               />
             </label>
@@ -582,20 +896,28 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
                   <button
                     key={preset.label}
                     type="button"
-                    onClick={() =>
+                    disabled={uploadingMedia}
+                    onClick={() => {
+                      cleanupUnsavedUploadedVideo();
+                      clearPendingLocalVideo();
+                      setVideoUploadStatus(null);
                       setForm((f) => ({
                         ...f,
                         mediaType: 'image',
                         mediaUrl: preset.url,
                         originalMediaUrl: '',
+                        storagePath: '',
+                        videoMimeType: '',
+                        videoFileName: '',
+                        videoSizeBytes: undefined,
                         imageFitMode: 'auto',
                         focalPointX: 50,
                         focalPointY: 50,
                         mediaWidth: undefined,
                         mediaHeight: undefined,
-                      }))
-                    }
-                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-colors ${
+                      }));
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-colors disabled:opacity-60 ${
                       form.mediaUrl === preset.url
                         ? 'bg-red-50 border-[#991B1B] text-[#991B1B]'
                         : 'bg-zinc-50 border-zinc-200 text-zinc-700 hover:bg-zinc-100'
@@ -607,14 +929,54 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
               </div>
             </div>
 
-            {/* Live Customer Ads Display Box Preview + Quick Framing Controls */}
-            {(form.mediaUrl || '').trim() && (
+            {/* Live Customer Ads Display Box Preview + Quick Framing & Video Controls */}
+            {hasAnyPreviewMedia && (
               <div className="space-y-2.5 rounded-2xl border border-zinc-200 bg-zinc-50/70 p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-zinc-700">
-                    Customer Ads Box Preview
+                    {form.mediaType === 'video' ? 'Video Ad Preview' : 'Customer Ads Box Preview'}
                   </span>
-                  {form.mediaType === 'image' && (
+                  {form.mediaType === 'video' ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {pendingVideoFile && !form.mediaUrl.trim() && (
+                        <button
+                          type="button"
+                          disabled={uploadingMedia || saving}
+                          onClick={() => {
+                            if (pendingVideoFile) {
+                              void uploadSelectedVideoToStorage(pendingVideoFile);
+                            }
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
+                        >
+                          {uploadingMedia ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Upload className="w-3 h-3" />
+                          )}
+                          <span>{uploadingMedia ? `${uploadProgress}%` : 'Upload Video'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={uploadingMedia || saving}
+                        onClick={() => fileInputRef.current?.click()}
+                        className="px-2.5 py-1.5 rounded-lg bg-white border border-zinc-300 hover:border-[#991B1B] text-[11px] font-semibold text-zinc-800 inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
+                      >
+                        <RefreshCw className="w-3 h-3 text-[#991B1B]" />
+                        <span>Replace Video</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={uploadingMedia || saving}
+                        onClick={handleRemoveSelectedVideo}
+                        className="px-2.5 py-1.5 rounded-lg bg-white border border-red-200 hover:bg-red-50 text-[11px] font-semibold text-[#991B1B] inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Remove</span>
+                      </button>
+                    </div>
+                  ) : (
                     <div className="flex items-center gap-1.5">
                       <div className="inline-flex rounded-lg bg-zinc-200/75 p-0.5 gap-0.5">
                         <button
@@ -665,14 +1027,32 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
                   } rounded-xl overflow-hidden bg-[#141416] border border-zinc-300 relative`}
                 >
                   {form.mediaType === 'video' ? (
-                    <video
-                      key={form.mediaUrl}
-                      src={form.mediaUrl}
-                      controls
-                      muted
-                      playsInline
-                      className="w-full h-full object-cover"
-                    />
+                    previewVideoError ? (
+                      <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center text-zinc-200 gap-1.5">
+                        <AlertCircle className="w-6 h-6 text-amber-300" />
+                        <p className="text-xs font-semibold">Video preview could not load</p>
+                        <p className="text-[11px] text-zinc-400 max-w-xs">{previewVideoError}</p>
+                      </div>
+                    ) : (
+                      <video
+                        ref={previewVideoRef}
+                        key={effectiveVideoPreviewUrl}
+                        src={effectiveVideoPreviewUrl}
+                        controls
+                        muted={isPreviewVideoMuted}
+                        playsInline
+                        preload="metadata"
+                        onPlay={() => setIsPreviewVideoPlaying(true)}
+                        onPause={() => setIsPreviewVideoPlaying(false)}
+                        onEnded={() => setIsPreviewVideoPlaying(false)}
+                        onError={() =>
+                          setPreviewVideoError(
+                            'Your browser cannot decode this video format or URL. Try an H.264 MP4 or WebM file.'
+                          )
+                        }
+                        className="w-full h-full object-cover"
+                      />
+                    )
                   ) : (
                     <>
                       <AdMediaFrame
@@ -714,7 +1094,53 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
                   )}
                 </div>
 
-                {form.mediaType === 'image' && (
+                {form.mediaType === 'video' ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-600">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        disabled={Boolean(previewVideoError)}
+                        onClick={handleTogglePreviewVideoPlayback}
+                        className="px-2.5 py-1 rounded-lg bg-[#141416] text-white text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                      >
+                        {isPreviewVideoPlaying ? (
+                          <>
+                            <Pause className="w-3 h-3" />
+                            <span>Pause</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3 h-3" />
+                            <span>Play</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(previewVideoError)}
+                        onClick={() => setIsPreviewVideoMuted((prev) => !prev)}
+                        className="px-2 py-1 rounded-lg bg-white border border-zinc-200 text-zinc-700 text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                      >
+                        {isPreviewVideoMuted ? (
+                          <>
+                            <VolumeX className="w-3 h-3" />
+                            <span>Muted</span>
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="w-3 h-3" />
+                            <span>Sound On</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <span className="truncate text-zinc-500">
+                      {form.videoFileName ? `${form.videoFileName}` : 'Video Ad'}
+                      {form.videoSizeBytes ? ` · ${formatAdMediaBytes(form.videoSizeBytes)}` : ''}
+                      {form.mediaUrl.trim() ? ' · Cloud Ready' : ' · Local Preview'}
+                    </span>
+                  </div>
+                ) : (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-600">
                     <span>
                       Fit:{' '}
@@ -851,18 +1277,29 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
                 disabled={saving || uploadingMedia}
                 className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-[#991B1B] text-white text-sm font-bold hover:bg-[#7F1D1D] disabled:opacity-50 inline-flex items-center justify-center gap-2"
               >
-                {saving ? (
+                {saving || uploadingMedia ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <Plus className="w-4 h-4" />
                 )}
-                <span>{editingSlide ? 'Update Slide' : 'Save Ad Slide'}</span>
+                <span>
+                  {uploadingMedia
+                    ? `Uploading ${uploadProgress}%...`
+                    : pendingVideoFile && !form.mediaUrl.trim()
+                    ? editingSlide
+                      ? 'Upload & Update Slide'
+                      : 'Upload & Save Ad Slide'
+                    : editingSlide
+                    ? 'Update Slide'
+                    : 'Save Ad Slide'}
+                </span>
               </button>
               {editingSlide && (
                 <button
                   type="button"
-                  onClick={resetForm}
-                  className="min-h-[46px] px-4 py-2.5 rounded-xl border border-zinc-200 text-sm font-semibold text-zinc-700 hover:bg-zinc-50"
+                  disabled={uploadingMedia || saving}
+                  onClick={() => resetForm()}
+                  className="min-h-[46px] px-4 py-2.5 rounded-xl border border-zinc-200 text-sm font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
                 >
                   Cancel
                 </button>
@@ -913,13 +1350,27 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
                 >
                   <div className="w-full sm:w-40 aspect-[16/10] rounded-xl overflow-hidden bg-[#141416] shrink-0 relative border border-zinc-200">
                     {slide.mediaType === 'video' ? (
-                      <video
-                        src={slide.mediaUrl}
-                        muted
-                        playsInline
-                        preload="metadata"
-                        className="w-full h-full object-cover"
-                      />
+                      failedInventoryVideoKeys[`${slide.id}::${slide.mediaUrl}`] ? (
+                        <div className="w-full h-full flex flex-col items-center justify-center p-2 text-center text-zinc-300 gap-1">
+                          <Film className="w-5 h-5 text-amber-300" />
+                          <span className="text-[10px] font-medium">Video unavailable</span>
+                        </div>
+                      ) : (
+                        <video
+                          key={slide.mediaUrl}
+                          src={slide.mediaUrl}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          onError={() =>
+                            setFailedInventoryVideoKeys((prev) => ({
+                              ...prev,
+                              [`${slide.id}::${slide.mediaUrl}`]: true,
+                            }))
+                          }
+                          className="w-full h-full object-cover"
+                        />
+                      )
                     ) : (
                       <AdMediaFrame
                         src={slide.mediaUrl}
@@ -961,7 +1412,30 @@ export function AdminAdsManager({ onNotify, onRefreshCatalog }: AdminAdsManagerP
                         {slide.isActive && <CheckCircle2 className="w-3.5 h-3.5" />}
                         {slide.isActive ? 'Live' : 'Hidden'}
                       </span>
-                      {slide.mediaType === 'image' && (
+                      {slide.mediaType === 'video' ? (
+                        <>
+                          {slide.videoSizeBytes ? (
+                            <>
+                              <span aria-hidden="true" className="text-zinc-300">
+                                ·
+                              </span>
+                              <span className="text-zinc-500 font-mono-num">
+                                {formatAdMediaBytes(slide.videoSizeBytes)}
+                              </span>
+                            </>
+                          ) : null}
+                          {slide.storagePath && (
+                            <>
+                              <span aria-hidden="true" className="text-zinc-300">
+                                ·
+                              </span>
+                              <span className="text-emerald-700 font-medium">
+                                Cloud Video
+                              </span>
+                            </>
+                          )}
+                        </>
+                      ) : (
                         <>
                           <span aria-hidden="true" className="text-zinc-300">
                             ·

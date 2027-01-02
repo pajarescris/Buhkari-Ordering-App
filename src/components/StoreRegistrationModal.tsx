@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Building2,
+  Check,
   CheckCircle2,
   Clock,
   FileText,
@@ -28,12 +29,23 @@ import {
   uploadMarketplaceImage,
 } from '../lib/marketplace';
 import {
+  DEFAULT_MAIN_CATEGORIES,
+  getMainCategoryById,
+  subscribeToMainCategories,
+  validateSellerRegistrationCategories,
+} from '../lib/marketplaceCategories';
+import {
   DEFAULT_SELLER_TERMS_DOC,
   SELLER_TERMS_CHECKBOX_LABEL,
   canSubmitSellerRegistration,
   subscribeToPublishedSellerTerms,
 } from '../lib/sellerLegal';
-import { STORE_CATEGORIES, type SellerTermsVersion, type StoreApplication } from '../types';
+import {
+  STORE_CATEGORIES,
+  type MainProductCategory,
+  type SellerTermsVersion,
+  type StoreApplication,
+} from '../types';
 import { DeliveryLocationPickerModal, type ConfirmedPinPayload } from './DeliveryMapPicker';
 import { FoodImage } from './FoodImage';
 
@@ -98,6 +110,8 @@ export function StoreRegistrationModal({
   const [email, setEmail] = useState('');
   const [storeDescription, setStoreDescription] = useState('');
   const [storeCategory, setStoreCategory] = useState<string>(STORE_CATEGORIES[0]);
+  const [mainCategories, setMainCategories] = useState<MainProductCategory[]>(DEFAULT_MAIN_CATEGORIES);
+  const [selectedBusinessCategories, setSelectedBusinessCategories] = useState<string[]>([]);
   const [barangay, setBarangay] = useState<string>(BAILEN_BARANGAYS[0]);
   const [streetAddress, setStreetAddress] = useState('');
   const [operatingHours, setOperatingHours] = useState('8:00 AM – 9:00 PM Daily');
@@ -133,7 +147,16 @@ export function StoreRegistrationModal({
     const unsub = subscribeToPublishedSellerTerms((doc) => {
       setPublishedTerms(doc);
     });
-    return () => unsub();
+    const unsubCats = subscribeToMainCategories(
+      (cats) => {
+        if (cats.length > 0) setMainCategories(cats);
+      },
+      { activeOnly: true }
+    );
+    return () => {
+      unsub();
+      unsubCats();
+    };
   }, []);
 
   useEffect(() => {
@@ -195,6 +218,15 @@ export function StoreRegistrationModal({
     setPinOpen(false);
   };
 
+  const toggleBusinessCategory = (categoryId: string) => {
+    setError('');
+    setSelectedBusinessCategories((prev) =>
+      prev.includes(categoryId)
+        ? prev.filter((id) => id !== categoryId)
+        : [...prev, categoryId]
+    );
+  };
+
   const handleSubmitApplication = async (e: FormEvent) => {
     e.preventDefault();
     if (!user) {
@@ -202,6 +234,11 @@ export function StoreRegistrationModal({
       return;
     }
     setError('');
+    const categoryError = validateSellerRegistrationCategories(selectedBusinessCategories);
+    if (categoryError) {
+      setError(categoryError);
+      return;
+    }
     if (latitude === null || longitude === null) {
       setError('Please pin your exact store location on the Bailen map before submitting.');
       return;
@@ -221,6 +258,10 @@ export function StoreRegistrationModal({
       return;
     }
 
+    const primaryMainCategoryName =
+      getMainCategoryById(mainCategories, selectedBusinessCategories[0])?.categoryName ||
+      storeCategory;
+
     setSubmitting(true);
     try {
       await submitStoreApplication({
@@ -230,7 +271,8 @@ export function StoreRegistrationModal({
         email,
         storeName,
         storeDescription,
-        storeCategory,
+        storeCategory: primaryMainCategoryName || storeCategory,
+        businessCategories: selectedBusinessCategories,
         barangay,
         streetAddress,
         latitude,
@@ -733,6 +775,30 @@ export function StoreRegistrationModal({
                         <span className="text-zinc-500 block">Food Types & Specialties</span>
                         <span className="text-zinc-200 font-medium">{latestApp.specialties}</span>
                       </div>
+                      {(sellerStore?.businessCategories?.length || latestApp.businessCategories?.length) ? (
+                        <div className="sm:col-span-2 pt-1 border-t border-zinc-800/70">
+                          <span className="text-zinc-500 block mb-1.5">
+                            Selected Business Categories ({sellerStore?.categoryApprovalStatus || latestApp.categoryApprovalStatus || 'PENDING'})
+                          </span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {(sellerStore?.businessCategories?.length
+                              ? sellerStore.businessCategories
+                              : latestApp.businessCategories || []
+                            ).map((catId) => {
+                              const cat = getMainCategoryById(mainCategories, catId);
+                              return (
+                                <span
+                                  key={catId}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-zinc-200 text-[11px] font-medium"
+                                >
+                                  <span>{cat?.categoryIcon || '🏷️'}</span>
+                                  <span>{cat?.categoryName || catId}</span>
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ) : null}
                     </div>
                   )}
                 </>
@@ -820,7 +886,7 @@ export function StoreRegistrationModal({
 
                 <div>
                   <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Store Category *
+                    Primary Store Style
                   </label>
                   <select
                     value={storeCategory}
@@ -833,6 +899,78 @@ export function StoreRegistrationModal({
                       </option>
                     ))}
                   </select>
+                </div>
+
+                {/* Required Main Product Categories Multi-Select */}
+                <div className="sm:col-span-2 rounded-xl border border-amber-500/30 bg-zinc-900/60 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-white">
+                        What categories do you sell? *
+                      </h3>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Select all categories that apply to your store.
+                      </p>
+                    </div>
+                    <span
+                      className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg border ${
+                        selectedBusinessCategories.length > 0
+                          ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                          : 'bg-zinc-950 border-zinc-700 text-zinc-400'
+                      }`}
+                    >
+                      {selectedBusinessCategories.length} selected
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[340px] overflow-y-auto pr-1">
+                    {mainCategories
+                      .filter((c) => c.isActive)
+                      .map((cat) => {
+                        const checked = selectedBusinessCategories.includes(cat.categoryId);
+                        return (
+                          <button
+                            key={cat.categoryId}
+                            type="button"
+                            role="checkbox"
+                            aria-checked={checked}
+                            onClick={() => toggleBusinessCategory(cat.categoryId)}
+                            className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors ${
+                              checked
+                                ? 'border-amber-400 bg-amber-500/15 text-white'
+                                : 'border-zinc-800 bg-zinc-950/80 text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className="w-9 h-9 rounded-lg bg-zinc-900 border border-zinc-800 flex items-center justify-center text-lg shrink-0"
+                                aria-hidden="true"
+                              >
+                                {cat.categoryIcon}
+                              </span>
+                              <span className="text-xs sm:text-sm font-semibold truncate">
+                                {cat.categoryName}
+                              </span>
+                            </div>
+                            <span
+                              className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                                checked
+                                  ? 'bg-amber-400 border-amber-400 text-zinc-950'
+                                  : 'bg-zinc-900 border-zinc-700 text-transparent'
+                              }`}
+                            >
+                              <Check className="w-3.5 h-3.5 stroke-[3]" />
+                            </span>
+                          </button>
+                        );
+                      })}
+                  </div>
+
+                  {selectedBusinessCategories.length === 0 && (
+                    <p className="text-[11px] text-amber-300/90">
+                      Required: Select at least one marketplace category for Admin verification.
+                    </p>
+                  )}
                 </div>
 
                 <div className="sm:col-span-2">

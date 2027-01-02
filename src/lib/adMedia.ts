@@ -1,6 +1,13 @@
-import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
+import {
+  deleteObject,
+  getDownloadURL,
+  ref as storageRef,
+  uploadBytes,
+  uploadBytesResumable,
+  type UploadTask,
+} from 'firebase/storage';
 import { saveMediaAssetDataUrl } from './catalogSync';
-import { storage } from './firebase';
+import { auth, storage } from './firebase';
 import type { AdSlideFitMode } from '../types';
 
 export type AdCropPresetId =
@@ -388,6 +395,375 @@ export async function uploadOptimizedAdAssetToFirestore(
   rendered: RenderedAdImage
 ): Promise<string> {
   return saveMediaAssetDataUrl('adimg', rendered.dataUrl, rendered.mimeType);
+}
+
+export const MAX_AD_VIDEO_BYTES = 50 * 1024 * 1024;
+export const AD_VIDEO_STORAGE_FOLDER = 'advertisements/videos';
+export const SUPPORTED_AD_VIDEO_MIME_TYPES = [
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/x-m4v',
+  'video/ogg',
+] as const;
+export const SUPPORTED_AD_VIDEO_EXTENSIONS = ['mp4', 'webm', 'mov', 'm4v', 'ogv'] as const;
+
+export type SupportedAdVideoExtension = (typeof SUPPORTED_AD_VIDEO_EXTENSIONS)[number];
+
+export interface AdVideoValidationResult {
+  ok: boolean;
+  error?: string;
+  contentType: string;
+  extension: SupportedAdVideoExtension;
+  cleanFileName: string;
+  sizeBytes: number;
+}
+
+export interface UploadedAdVideoResult {
+  downloadUrl: string;
+  storagePath: string;
+  fileName: string;
+  contentType: string;
+  sizeBytes: number;
+  uploadedAtIso: string;
+}
+
+export function formatAdMediaBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function extractFileExtension(fileName?: string): string {
+  const match = /\.([a-z0-9]+)$/i.exec(String(fileName || '').trim());
+  return match ? match[1].toLowerCase() : '';
+}
+
+function matchVideoFormat(
+  mimeRaw: string,
+  extRaw: string
+): { contentType: string; extension: SupportedAdVideoExtension } | null {
+  const mime = mimeRaw.trim().toLowerCase();
+  const ext = extRaw.trim().toLowerCase();
+
+  if (
+    mime === 'video/mp4' ||
+    mime === 'video/mp4v-es' ||
+    mime === 'application/mp4' ||
+    (!mime && ext === 'mp4')
+  ) {
+    return { contentType: 'video/mp4', extension: 'mp4' };
+  }
+  if (mime === 'video/x-m4v' || mime === 'video/m4v' || (!mime && ext === 'm4v')) {
+    return { contentType: 'video/x-m4v', extension: 'm4v' };
+  }
+  if (mime === 'video/webm' || (!mime && ext === 'webm')) {
+    return { contentType: 'video/webm', extension: 'webm' };
+  }
+  if (mime === 'video/quicktime' || (!mime && ext === 'mov')) {
+    return { contentType: 'video/quicktime', extension: 'mov' };
+  }
+  if (mime === 'video/ogg' || mime === 'application/ogg' || (!mime && ext === 'ogv')) {
+    return { contentType: 'video/ogg', extension: 'ogv' };
+  }
+
+  // Mobile Android/iOS pickers sometimes emit generic application/octet-stream for valid video files
+  if (mime === 'application/octet-stream') {
+    if (ext === 'mp4') return { contentType: 'video/mp4', extension: 'mp4' };
+    if (ext === 'm4v') return { contentType: 'video/x-m4v', extension: 'm4v' };
+    if (ext === 'webm') return { contentType: 'video/webm', extension: 'webm' };
+    if (ext === 'mov') return { contentType: 'video/quicktime', extension: 'mov' };
+    if (ext === 'ogv') return { contentType: 'video/ogg', extension: 'ogv' };
+  }
+
+  return null;
+}
+
+export function resolveSelectedAdMediaKind(file: {
+  name?: string;
+  type?: string;
+}): 'image' | 'video' | 'unsupported' {
+  const mime = String(file.type || '').trim().toLowerCase();
+  const ext = extractFileExtension(file.name);
+
+  if (
+    ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mime) ||
+    (!mime && ['jpg', 'jpeg', 'png', 'webp'].includes(ext)) ||
+    (mime === 'application/octet-stream' && ['jpg', 'jpeg', 'png', 'webp'].includes(ext))
+  ) {
+    return 'image';
+  }
+
+  if (matchVideoFormat(mime, ext)) {
+    return 'video';
+  }
+
+  return 'unsupported';
+}
+
+export function validateAdVideoFile(
+  file: { name?: string; type?: string; size?: number } | null | undefined
+): AdVideoValidationResult {
+  if (!file) {
+    return {
+      ok: false,
+      error: 'Please select a video file first.',
+      contentType: 'video/mp4',
+      extension: 'mp4',
+      cleanFileName: 'video.mp4',
+      sizeBytes: 0,
+    };
+  }
+
+  const mime = String(file.type || '').trim().toLowerCase();
+  const ext = extractFileExtension(file.name);
+  const matched = matchVideoFormat(mime, ext);
+
+  if (!matched) {
+    return {
+      ok: false,
+      error:
+        'Unsupported video format. Please select an MP4, WebM, MOV, or M4V video file for reliable Android and web playback.',
+      contentType: mime || 'video/mp4',
+      extension: 'mp4',
+      cleanFileName: String(file.name || 'video.mp4'),
+      sizeBytes: Number(file.size || 0),
+    };
+  }
+
+  const sizeBytes = Number(file.size || 0);
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    return {
+      ok: false,
+      error: 'The selected video file is empty (0 bytes) or unreadable. Please choose another video.',
+      contentType: matched.contentType,
+      extension: matched.extension,
+      cleanFileName: String(file.name || `ad_video.${matched.extension}`),
+      sizeBytes: 0,
+    };
+  }
+
+  if (sizeBytes > MAX_AD_VIDEO_BYTES) {
+    return {
+      ok: false,
+      error: `Selected video is ${formatAdMediaBytes(sizeBytes)}. Maximum allowed video size is ${formatAdMediaBytes(MAX_AD_VIDEO_BYTES)}.`,
+      contentType: matched.contentType,
+      extension: matched.extension,
+      cleanFileName: String(file.name || `ad_video.${matched.extension}`),
+      sizeBytes,
+    };
+  }
+
+  const rawBase = String(file.name || `ad_video.${matched.extension}`).trim();
+  const cleanFileName = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || `ad_video.${matched.extension}`;
+
+  return {
+    ok: true,
+    contentType: matched.contentType,
+    extension: matched.extension,
+    cleanFileName,
+    sizeBytes,
+  };
+}
+
+export function buildAdVideoStoragePath(
+  originalName: string,
+  extension: SupportedAdVideoExtension
+): string {
+  const safeStem =
+    String(originalName || '')
+      .replace(/\.[^.]+$/, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 48) || 'ad_video';
+  const rand = Math.random().toString(36).slice(2, 8);
+  const fileName = `ad_vid_${safeStem}_${Date.now().toString(36)}_${rand}.${extension}`;
+  return `${AD_VIDEO_STORAGE_FOLDER}/${fileName}`;
+}
+
+export function extractAdVideoStoragePathFromUrl(urlOrPath?: string | null): string | null {
+  const trimmed = String(urlOrPath || '').trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith(`${AD_VIDEO_STORAGE_FOLDER}/`)) {
+    return trimmed.split(/[?#]/)[0];
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const objectMarker = '/o/';
+    const markerIndex = parsed.pathname.indexOf(objectMarker);
+    if (markerIndex !== -1) {
+      const encodedObjectPath = parsed.pathname.slice(markerIndex + objectMarker.length);
+      const decodedPath = decodeURIComponent(encodedObjectPath);
+      if (decodedPath.startsWith(`${AD_VIDEO_STORAGE_FOLDER}/`)) {
+        return decodedPath;
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+export function isRenderableAdMediaUrl(url: string, isNativeApp = false): boolean {
+  const trimmed = typeof url === 'string' ? url.trim() : '';
+  if (!trimmed) return false;
+  if (/^fsmedia:\/\/[a-zA-Z0-9_-]{1,128}$/.test(trimmed)) return true;
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) return true;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    // Relative Express /uploads/ paths do not exist inside standalone Capacitor Android APKs
+    if (isNativeApp && trimmed.startsWith('/uploads/')) {
+      return false;
+    }
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export async function uploadAdVideoToFirebaseStorage(
+  file: File,
+  options?: {
+    onProgress?: (percent: number) => void;
+    onTaskCreated?: (task: UploadTask) => void;
+  }
+): Promise<UploadedAdVideoResult> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    const authErr = new Error(
+      'Your Admin session is not signed in to Firebase. Please sign in again before uploading videos.'
+    ) as Error & { code?: string };
+    authErr.code = 'storage/unauthenticated';
+    throw authErr;
+  }
+
+  const validation = validateAdVideoFile(file);
+  if (!validation.ok) {
+    throw new Error(validation.error || 'Invalid video file.');
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const offlineErr = new Error(
+      'You are offline. Please connect to the internet and try uploading the video again.'
+    ) as Error & { code?: string };
+    offlineErr.code = 'storage/retry-limit-exceeded';
+    throw offlineErr;
+  }
+
+  const storagePath = buildAdVideoStoragePath(validation.cleanFileName, validation.extension);
+  const objectRef = storageRef(storage, storagePath);
+
+  options?.onProgress?.(0);
+
+  const task = uploadBytesResumable(objectRef, file, {
+    contentType: validation.contentType,
+    cacheControl: 'public,max-age=31536000',
+    customMetadata: {
+      originalFileName: validation.cleanFileName,
+      uploadedByUid: currentUser.uid,
+    },
+  });
+
+  options?.onTaskCreated?.(task);
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let lastBytesTransferred = -1;
+    let lastProgressAt = Date.now();
+    const STALL_TIMEOUT_MS = 60_000;
+
+    const cleanup = () => {
+      globalThis.clearInterval(watchdogId);
+    };
+
+    const failWith = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const watchdogId = globalThis.setInterval(() => {
+      if (settled) return;
+      if (Date.now() - lastProgressAt >= STALL_TIMEOUT_MS) {
+        try {
+          task.cancel();
+        } catch {
+          // Ignore cancel error after timeout
+        }
+        const timeoutErr = new Error(
+          'Video upload timed out because no upload progress was received for 60 seconds. Please check your connection and try again.'
+        ) as Error & { code?: string };
+        timeoutErr.code = 'storage/retry-limit-exceeded';
+        failWith(timeoutErr);
+      }
+    }, 5_000);
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (snapshot.bytesTransferred !== lastBytesTransferred) {
+          lastBytesTransferred = snapshot.bytesTransferred;
+          lastProgressAt = Date.now();
+        }
+        if (snapshot.totalBytes > 0) {
+          const pct = Math.min(99, Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
+          options?.onProgress?.(pct);
+        }
+      },
+      (err) => {
+        failWith(err);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      }
+    );
+  });
+
+  const downloadUrl = String(await getDownloadURL(task.snapshot.ref)).trim();
+  if (!downloadUrl) {
+    throw new Error('Firebase Storage completed the upload but did not return a download URL.');
+  }
+
+  options?.onProgress?.(100);
+  return {
+    downloadUrl,
+    storagePath,
+    fileName: validation.cleanFileName,
+    contentType: validation.contentType,
+    sizeBytes: validation.sizeBytes,
+    uploadedAtIso: new Date().toISOString(),
+  };
+}
+
+export async function deleteAdVideoFromFirebaseStorage(pathOrUrl?: string | null): Promise<boolean> {
+  const storagePath = extractAdVideoStoragePathFromUrl(pathOrUrl);
+  if (!storagePath) return false;
+  try {
+    await deleteObject(storageRef(storage, storagePath));
+    return true;
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (code === 'storage/object-not-found') {
+      return false;
+    }
+    console.warn('Firebase Storage ad video cleanup note:', err);
+    return false;
+  }
 }
 
 /**

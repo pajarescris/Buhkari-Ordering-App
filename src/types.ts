@@ -780,6 +780,10 @@ export interface AdSlide {
   mediaType: AdSlideMediaType;
   mediaUrl: string;
   originalMediaUrl?: string;
+  storagePath?: string;
+  videoMimeType?: string;
+  videoFileName?: string;
+  videoSizeBytes?: number;
   imageFitMode?: AdSlideFitMode;
   focalPointX?: number;
   focalPointY?: number;
@@ -965,6 +969,49 @@ export type StoreApplicationStatus =
   | 'REJECTED'
   | 'DOCS_REQUESTED';
 
+export type CategoryApprovalStatus = 'APPROVED' | 'PENDING' | 'REJECTED';
+
+export interface MainProductCategory {
+  categoryId: string;
+  categoryName: string;
+  categoryIcon: string;
+  isActive: boolean;
+  displayOrder: number;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
+}
+
+export interface MainSubcategory {
+  subcategoryId: string;
+  parentCategoryId: string;
+  subcategoryName: string;
+  isActive: boolean;
+  displayOrder: number;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
+}
+
+export interface HomepageCategoryDisplaySettings {
+  settingId: 'homepage_categories';
+  maxHomepageCategories: number;
+  hiddenHomepageCategoryIds: string[];
+  homepageCategoryOrder: string[];
+  showViewAllButton: boolean;
+  seeded12DefaultsAtMs: number;
+  updatedByAdminUid: string;
+  updatedAt?: TimestampLike;
+}
+
+export interface StoreCategoryChangeRequest {
+  requestedCategories: string[];
+  reason: string;
+  status: CategoryApprovalStatus;
+  requestedAtMs: number;
+  reviewedAtMs?: number | null;
+  reviewedByAdminUid?: string;
+  rejectionReason?: string;
+}
+
 export const STORE_CATEGORIES: string[] = [
   'Arabic & Biryani',
   'Filipino Cuisine',
@@ -987,6 +1034,9 @@ export interface MarketplaceStore {
   name: string;
   description: string;
   category: string;
+  businessCategories?: string[];
+  categoryApprovalStatus?: CategoryApprovalStatus;
+  pendingCategoryRequest?: StoreCategoryChangeRequest | null;
   specialties: string;
   province: string;
   city: string;
@@ -1042,6 +1092,8 @@ export interface StoreApplication {
   storeName: string;
   storeDescription: string;
   storeCategory: string;
+  businessCategories?: string[];
+  categoryApprovalStatus?: CategoryApprovalStatus;
   barangay: string;
   streetAddress: string;
   completeAddress: string;
@@ -1072,6 +1124,8 @@ export interface VendorProduct extends MenuItem {
   storeId: string;
   storeName: string;
   ownerUid: string;
+  productCategoryId?: string;
+  subcategoryId?: string;
   orderCount?: number;
   isHidden?: boolean;
   isDeleted?: boolean;

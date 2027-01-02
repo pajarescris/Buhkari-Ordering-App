@@ -1135,6 +1135,10 @@
         "mediaType": { "type": "string", "enum": ["image", "video"] },
         "mediaUrl": { "type": "string", "minLength": 1, "maxLength": 1000 },
         "originalMediaUrl": { "type": "string", "maxLength": 1000 },
+        "storagePath": { "type": "string", "maxLength": 300 },
+        "videoMimeType": { "type": "string", "maxLength": 80 },
+        "videoFileName": { "type": "string", "maxLength": 200 },
+        "videoSizeBytes": { "type": "number" },
         "imageFitMode": { "type": "string", "enum": ["auto", "cover", "contain"] },
         "focalPointX": { "type": "number" },
         "focalPointY": { "type": "number" },
@@ -1353,6 +1357,9 @@
         "name": { "type": "string", "minLength": 2, "maxLength": 100 },
         "description": { "type": "string", "minLength": 4, "maxLength": 400 },
         "category": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "businessCategories": { "type": "array", "items": { "type": "string", "maxLength": 128 } },
+        "categoryApprovalStatus": { "type": "string", "enum": ["APPROVED", "PENDING", "REJECTED"] },
+        "pendingCategoryRequest": { "type": "object" },
         "specialties": { "type": "string", "maxLength": 240 },
         "province": { "type": "string", "maxLength": 80 },
         "city": { "type": "string", "maxLength": 80 },
@@ -1421,6 +1428,8 @@
         "storeName": { "type": "string", "minLength": 2, "maxLength": 100 },
         "storeDescription": { "type": "string", "minLength": 4, "maxLength": 400 },
         "storeCategory": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "businessCategories": { "type": "array", "items": { "type": "string", "maxLength": 128 } },
+        "categoryApprovalStatus": { "type": "string", "enum": ["APPROVED", "PENDING", "REJECTED"] },
         "barangay": { "type": "string", "maxLength": 80 },
         "streetAddress": { "type": "string", "minLength": 2, "maxLength": 160 },
         "completeAddress": { "type": "string", "minLength": 4, "maxLength": 260 },
@@ -1467,6 +1476,8 @@
         "name": { "type": "string", "minLength": 2, "maxLength": 100 },
         "category": { "type": "string", "minLength": 2, "maxLength": 40 },
         "categoryId": { "type": "string", "maxLength": 128 },
+        "productCategoryId": { "type": "string", "maxLength": 128 },
+        "subcategoryId": { "type": "string", "maxLength": 128 },
         "description": { "type": "string", "minLength": 4, "maxLength": 300 },
         "price": { "type": "number" },
         "servingSize": { "type": "string", "minLength": 1, "maxLength": 60 },
@@ -1503,6 +1514,53 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "storeId", "ownerUid", "name", "sortOrder", "isActive", "createdAt", "updatedAt"]
+    },
+    "MainProductCategory": {
+      "title": "MainProductCategory",
+      "description": "Top-level marketplace storefront product & seller category under /marketplaceCategories/{categoryId}. Publicly readable; Admin-only write.",
+      "type": "object",
+      "properties": {
+        "categoryId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "categoryName": { "type": "string", "minLength": 2, "maxLength": 50 },
+        "categoryIcon": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "isActive": { "type": "boolean" },
+        "displayOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["categoryId", "categoryName", "categoryIcon", "isActive", "displayOrder", "createdAt", "updatedAt"]
+    },
+    "MainSubcategory": {
+      "title": "MainSubcategory",
+      "description": "Marketplace subcategory linked to a parent MainProductCategory under /marketplaceSubcategories/{subcategoryId}. Publicly readable; Admin-only write.",
+      "type": "object",
+      "properties": {
+        "subcategoryId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "parentCategoryId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subcategoryName": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "isActive": { "type": "boolean" },
+        "displayOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["subcategoryId", "parentCategoryId", "subcategoryName", "isActive", "displayOrder", "createdAt", "updatedAt"]
+    },
+    "HomepageCategoryDisplaySettings": {
+      "title": "HomepageCategoryDisplaySettings",
+      "description": "Admin-managed homepage Shop by Category visibility, count, and View All settings under /platformSettings/homepage_categories.",
+      "type": "object",
+      "properties": {
+        "settingId": { "type": "string", "enum": ["homepage_categories"] },
+        "maxHomepageCategories": { "type": "number" },
+        "hiddenHomepageCategoryIds": { "type": "array" },
+        "homepageCategoryOrder": { "type": "array" },
+        "showViewAllButton": { "type": "boolean" },
+        "seeded12DefaultsAtMs": { "type": "number" },
+        "updatedByAdminUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["settingId", "maxHomepageCategories", "hiddenHomepageCategoryIds", "homepageCategoryOrder", "showViewAllButton", "seeded12DefaultsAtMs", "updatedByAdminUid", "updatedAt"]
     },
     "StoreReview": {
       "title": "StoreReview",
@@ -2875,6 +2933,14 @@
       "schema": { "$ref": "#/entities/VendorCategory" },
       "description": "Food categories created and managed by individual approved store sellers."
     },
+    "/marketplaceCategories/{categoryId}": {
+      "schema": { "$ref": "#/entities/MainProductCategory" },
+      "description": "12+ Official Bailen Food Hub storefront categories managed by Admin."
+    },
+    "/marketplaceSubcategories/{subcategoryId}": {
+      "schema": { "$ref": "#/entities/MainSubcategory" },
+      "description": "Marketplace subcategories mapped to parent main product categories, managed by Admin."
+    },
     "/storeReviews/{reviewId}": {
       "schema": { "$ref": "#/entities/StoreReview" },
       "description": "Customer reviews and ratings for approved marketplace stores."
@@ -2977,7 +3043,7 @@
     },
     "/platformSettings/{settingId}": {
       "schema": { "$ref": "#/entities/PlatformLaunchSettings" },
-      "description": "Global platform settings ('launch', 'delivery_coverage', 'backend') readable publicly via doc get and writable strictly by authorized Admins."
+      "description": "Global platform settings ('launch', 'delivery_coverage', 'backend', 'homepage_categories') readable publicly via doc get and writable strictly by authorized Admins."
     },
     "/riderApplications/{applicationId}": {
       "schema": { "$ref": "#/entities/RiderApplication" },

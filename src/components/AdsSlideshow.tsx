@@ -11,6 +11,8 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { isRenderableAdMediaUrl } from '../lib/adMedia';
+import { isNativeBundledApp } from '../lib/api';
 import { FOOD_IMAGES } from '../lib/catalog';
 import { FSMEDIA_PREFIX, resolveMediaAssetUrl } from '../lib/catalogSync';
 import type { AdSlide, AdSlideCtaTarget } from '../types';
@@ -89,31 +91,18 @@ const DEFAULT_SHOWCASE_SLIDES: AdSlide[] = [
   },
 ];
 
-function isRenderableMediaUrl(url: string): boolean {
-  const trimmed = typeof url === 'string' ? url.trim() : '';
-  if (!trimmed) return false;
-  if (/^fsmedia:\/\/[a-zA-Z0-9_-]{1,128}$/.test(trimmed)) return true;
-  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) return true;
-  if (trimmed.startsWith('/')) return true;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-  } catch {
-    return false;
-  }
-}
-
 export function AdsSlideshow({
   slides,
   activeDeliveryAreasCount,
   onNavigateCta,
 }: AdsSlideshowProps) {
+  const nativeApp = isNativeBundledApp();
   const activeSlides = useMemo(() => {
     const valid = (Array.isArray(slides) ? slides : []).filter(
-      (s) => s && s.isActive && isRenderableMediaUrl(s.mediaUrl)
+      (s) => s && s.isActive && isRenderableAdMediaUrl(s.mediaUrl, nativeApp)
     );
     return valid.length > 0 ? valid : DEFAULT_SHOWCASE_SLIDES;
-  }, [slides]);
+  }, [slides, nativeApp]);
 
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
@@ -270,14 +259,16 @@ export function AdsSlideshow({
             </div>
           ) : (
             <video
-              key={currentSlide.id}
+              key={currentMediaKey}
               ref={videoRef}
               src={currentSlide.mediaUrl}
               autoPlay
               muted={isMuted}
               playsInline
               loop={!hasMultipleSlides}
-              preload="metadata"
+              preload="auto"
+              controlsList="nodownload"
+              disablePictureInPicture
               onEnded={() => {
                 if (hasMultipleSlides) goNext();
               }}
